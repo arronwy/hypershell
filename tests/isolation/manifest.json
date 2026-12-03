@@ -1,0 +1,50 @@
+{
+  "schema": 2,
+  "scope": "Linux Process v1 SDK, resource enforcement and native setup validation",
+  "checks": [
+    {
+      "id": "P01",
+      "assertion": "Same-path authorized file, read-only protection and hidden synthetic sibling"
+    },
+    {
+      "id": "P02",
+      "assertion": "Ordinary identity, private PID, Job cwd and environment, umask and scratch cleanup"
+    },
+    {
+      "id": "P03",
+      "assertion": "The built-in policy reaches a host loopback listener, explicit offline policy allows a socketpair and denies Internet socket creation, and an unsupported egress policy stops before execution"
+    },
+    {
+      "id": "P04",
+      "assertion": "Job additional_deny restricts fsync on an owned fixture without changing the declaration"
+    },
+    {
+      "id": "P05",
+      "assertion": "Trusted explicit policy selection and refusal when a deferred control is required"
+    },
+    {
+      "id": "P06",
+      "assertion": "Installed memory and swap limits are reported, effective memory changes alter both digests, and a deferred disk quota changes only the declaration digest"
+    },
+    {
+      "id": "F01",
+      "assertion": "Injected setup stages report failure and the launcher continues accepting jobs"
+    },
+    {
+      "id": "F02",
+      "assertion": "Cgroup attach failure reaps the owned job before returning"
+    },
+    {
+      "id": "F03",
+      "assertion": "Real Landlock and seccomp install failures stop before the marker"
+    },
+    {
+      "id": "F04",
+      "assertion": "Finite binary output exceeds the capture budget and cleanup remains confirmed"
+    },
+    {
+      "id": "F05",
+      "assertion": "An ordinary sleeping job times out and is reaped"
+    }
+  ]
+}

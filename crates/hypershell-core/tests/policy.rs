@@ -1,0 +1,550 @@
+use hypershell_core::policy::{
+    v1::DevicesDefault, CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
+    PolicyDeclaration, PolicyError,
+};
+use hypershell_core::{
+    backend::{
+        Backend, BackendDescriptor, BackendProbe, BackendRegistry, Boundary, ControlSupport,
+        PreparationReport, PreparedTask, TaskControl, TaskOutcome,
+    },
+    execution::{
+        CleanupScope, ExecutionBackend, ExecutionError, JobSpec, Runtime, TerminationReason,
+    },
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "hypershell-policy-v1-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("work")).unwrap();
+        fs::create_dir(path.join("work/limited")).unwrap();
+        fs::create_dir(path.join("outside")).unwrap();
+        Self(path)
+    }
+
+    fn context(&self) -> CompileContext {
+        CompileContext {
+            workspace: fs::canonicalize(self.0.join("work")).unwrap(),
+            job_scratch: self.0.clone(),
+            agent_root: PathBuf::new(),
+            uid: 0,
+        }
+    }
+
+    fn source() -> String {
+        let bundled = include_str!("../../../profiles/python-code.toml");
+        let start = bundled.find("read_only = ").unwrap();
+        let end = start + bundled[start..].find('\n').unwrap();
+        let mut source = bundled.to_owned();
+        source.replace_range(start..end, "read_only = []");
+        source
+            .lines()
+            .filter(|line| !line.starts_with("read_only_if_exists = "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn declaration() -> PolicyDeclaration {
+        PolicyDeclaration::parse(&Self::source()).unwrap()
+    }
+
+    fn optional_readonly(paths: &[&str]) -> String {
+        Self::source().replace(
+            "read_only = []",
+            &format!("read_only = []\nread_only_if_exists = {paths:?}"),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn linux_device_paths_are_compiled_separately_from_file_grants() {
+    let fixture = Fixture::new();
+    let mut source = Fixture::source().parse::<toml::Value>().unwrap();
+    let filesystem = source["filesystem"].as_table_mut().unwrap();
+    filesystem.insert("devices_default".into(), "deny".into());
+    filesystem.insert(
+        "devices_allow".into(),
+        toml::Value::Array(vec!["/dev/zero".into(), "/dev/null".into()]),
+    );
+    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "test",
+            &declaration,
+            &fixture.context(),
+            0,
+            &JobRestrictions::default(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.fs().devices_default(), DevicesDefault::Deny);
+    assert_eq!(
+        snapshot.fs().devices_allow(),
+        [PathBuf::from("/dev/null"), PathBuf::from("/dev/zero")],
+    );
+    assert!(snapshot.fs().readonly().is_empty());
+    assert!(snapshot
+        .fs()
+        .writable()
+        .iter()
+        .all(|path| !path.starts_with("/dev")));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_device_tree_is_reserved_after_binding_and_alias_resolution() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.agent_root = PathBuf::from("/dev");
+    std::os::unix::fs::symlink("/dev", context.workspace.join("alias")).unwrap();
+    let compiler = PolicyCompiler::new(None);
+
+    for path in ["${AGENT_ROOT}/null", "${WORKSPACE}/alias/null"] {
+        let source = Fixture::optional_readonly(&[path]);
+        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let error = compiler
+            .prepare(
+                "test",
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, PolicyError::Invalid(msg) if msg.starts_with("filesystem.read_only_if_exists:"))
+        );
+    }
+
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: None,
+            read_write: None,
+            deny: vec![context.workspace.join("alias").to_str().unwrap().into()],
+        }),
+        ..JobRestrictions::default()
+    };
+    let error = compiler
+        .prepare("test", &Fixture::declaration(), &context, 0, &job)
+        .unwrap_err();
+    assert!(matches!(error, PolicyError::Invalid(msg) if msg.starts_with("job.filesystem.deny:")));
+}
+
+#[test]
+fn required_binding_errors_precede_native_preparation() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.workspace = PathBuf::new();
+    let error = PolicyCompiler::new(None)
+        .prepare(
+            "test",
+            &Fixture::declaration(),
+            &context,
+            0,
+            &JobRestrictions::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("WORKSPACE"));
+    assert!(fs::read_dir(&fixture.0).unwrap().count() == 2);
+}
+
+#[test]
+fn unused_default_cwd_requires_no_binding_and_task_expression_is_expanded() {
+    let fixture = Fixture::new();
+    let source = Fixture::source().replace(
+        "working_directory = \"${WORKSPACE}\"",
+        "working_directory = \"${AGENT_ROOT}\"",
+    );
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let context = fixture.context();
+    let compiler = PolicyCompiler::new(None);
+    assert!(compiler
+        .prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions::default()
+        )
+        .is_err());
+    let snapshot = compiler
+        .prepare_with_cwd(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions::default(),
+            Some(Path::new("${WORKSPACE}/limited")),
+        )
+        .unwrap();
+    assert_eq!(
+        snapshot.task_policy().unwrap().cwd,
+        context.workspace.join("limited")
+    );
+}
+
+#[test]
+fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let declaration = Fixture::declaration();
+    let compiler = PolicyCompiler::new(None);
+    let grant = |path: PathBuf| JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: None,
+            read_write: Some(vec![path.to_str().unwrap().to_owned()]),
+            deny: vec![],
+        }),
+        ..JobRestrictions::default()
+    };
+    let limited = context.workspace.join("limited");
+    let snapshot = compiler
+        .prepare("test", &declaration, &context, 0, &grant(limited.clone()))
+        .unwrap();
+    assert_eq!(snapshot.fs().writable(), [limited]);
+    let outside = fs::canonicalize(fixture.0.join("outside")).unwrap();
+    assert!(matches!(
+        compiler.prepare("test", &declaration, &context, 0, &grant(outside)),
+        Err(PolicyError::Invalid(_)),
+    ));
+}
+
+#[test]
+fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.agent_root = fixture.0.join("outside");
+    let present = context.agent_root.join("present");
+    let child = present.join("file");
+    let missing = context.agent_root.join("missing");
+    let denied = context.agent_root.join("denied");
+    fs::create_dir(&present).unwrap();
+    fs::write(&child, b"data").unwrap();
+    fs::create_dir(&denied).unwrap();
+
+    let source = Fixture::optional_readonly(&[
+        "${AGENT_ROOT}/present",
+        "${AGENT_ROOT}/missing",
+        "${AGENT_ROOT}/denied",
+    ])
+    .replace("\ndeny = []", &format!("\ndeny = [{denied:?}]"));
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    assert!(declaration.active_bindings().contains(&"AGENT_ROOT"));
+    let compiler = PolicyCompiler::new(None);
+    let snapshot = compiler
+        .prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions::default(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.fs().readonly(), std::slice::from_ref(&present));
+    assert_eq!(snapshot.fs().active_readonly_if_exists(), [present]);
+    assert_eq!(
+        snapshot.fs().missing_readonly_if_exists(),
+        std::slice::from_ref(&missing)
+    );
+
+    let job = |paths: &[&Path]| JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: Some(
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+            ),
+            read_write: None,
+            deny: vec![],
+        }),
+        ..JobRestrictions::default()
+    };
+    let snapshot = compiler
+        .prepare("test", &declaration, &context, 0, &job(&[&child, &missing]))
+        .unwrap();
+    assert_eq!(snapshot.fs().readonly(), std::slice::from_ref(&child));
+    assert_eq!(snapshot.fs().active_readonly_if_exists(), [child]);
+    assert_eq!(snapshot.fs().missing_readonly_if_exists(), [missing]);
+    assert!(matches!(
+        compiler.prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &job(&[&context.agent_root])
+        ),
+        Err(PolicyError::Invalid(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_readonly_rejects_failed_traversal_and_dangling_symlinks() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    fs::write(context.workspace.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("missing", context.workspace.join("dangling")).unwrap();
+    let compiler = PolicyCompiler::new(None);
+
+    for (suffix, expected_error) in [
+        ("file/child", std::io::ErrorKind::NotADirectory),
+        ("dangling", std::io::ErrorKind::NotFound),
+        ("dangling/child", std::io::ErrorKind::NotFound),
+    ] {
+        let source = Fixture::optional_readonly(&[&format!("${{WORKSPACE}}/{suffix}")]);
+        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let error = compiler
+            .prepare(
+                "test",
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PolicyError::Io { path, source }
+                if path == context.workspace.join(suffix) && source.kind() == expected_error
+        ));
+    }
+}
+
+#[test]
+fn required_deferred_domain_fails_preparation_but_preserves_declaration() {
+    let fixture = Fixture::new();
+    let source = Fixture::source().replace(
+        "\"capabilities.linux\", \"syscalls\"]",
+        "\"capabilities.linux\", \"syscalls\", \"resources\"]",
+    );
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    assert_eq!(declaration.document_hash().len(), 64);
+    assert!(matches!(
+        PolicyCompiler::new(None).prepare(
+            "test",
+            &declaration,
+            &fixture.context(),
+            0,
+            &JobRestrictions::default()
+        ),
+        Err(PolicyError::Unsupported(_)),
+    ));
+}
+
+#[derive(Debug)]
+struct MockPlan {
+    report: PreparationReport,
+    effective: serde_json::Value,
+    discarded: Arc<AtomicU32>,
+}
+
+impl PreparedTask for MockPlan {
+    fn report(&self) -> &PreparationReport {
+        &self.report
+    }
+
+    fn effective_policy(&self) -> &serde_json::Value {
+        &self.effective
+    }
+
+    fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
+        control.mark_started(42);
+        Ok(TaskOutcome {
+            pid: Some(42),
+            reason: TerminationReason::Exited { code: 0 },
+            exit_code: 0,
+            stdout: b"mock".to_vec(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            queue_duration: Duration::ZERO,
+            cleanup_completed: true,
+            details: serde_json::Value::Null,
+        })
+    }
+
+    fn discard(self: Box<Self>) -> Result<(), ExecutionError> {
+        self.discarded.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct MockBackend(Arc<AtomicU32>);
+
+impl Backend for MockBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: "linux.process",
+            boundary: Boundary::Process,
+            cleanup_scope: CleanupScope::ProcessTree,
+        }
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        Ok(BackendProbe {
+            controls: [
+                "identity",
+                "filesystem",
+                "isolation",
+                "capabilities.linux",
+                "syscalls",
+            ]
+            .into_iter()
+            .map(|name| (name.to_owned(), ControlSupport::Equivalent))
+            .collect(),
+            blockers: Vec::new(),
+            details: serde_json::Value::Null,
+        })
+    }
+
+    fn prepare(&self, _: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        let descriptor = self.descriptor();
+        Ok(Box::new(MockPlan {
+            report: PreparationReport {
+                backend: descriptor.id,
+                cleanup_scope: descriptor.cleanup_scope,
+                controls: self.probe()?.controls,
+                details: serde_json::Value::Null,
+            },
+            effective: serde_json::json!({"revision": 1}),
+            discarded: Arc::clone(&self.0),
+        }))
+    }
+}
+
+#[test]
+fn runtime_shares_hash_and_lifecycle_without_a_native_backend() {
+    let fixture = Fixture::new();
+    let source = Fixture::source()
+        .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
+        .replace(", \"${SANDBOX_TMP}\"", "");
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = Arc::new(
+        PolicyCompiler::new(None)
+            .prepare(
+                "test",
+                &declaration,
+                &fixture.context(),
+                7,
+                &JobRestrictions::default(),
+            )
+            .unwrap(),
+    );
+    let discarded = Arc::new(AtomicU32::new(0));
+    let registry =
+        BackendRegistry::new(vec![Arc::new(MockBackend(Arc::clone(&discarded)))]).unwrap();
+    let runtime = Runtime::new(registry).unwrap();
+    let first = runtime
+        .prepare(&JobSpec::new(Arc::clone(&snapshot), ["one"]))
+        .unwrap();
+    let second = runtime
+        .prepare(&JobSpec::new(snapshot, ["two", "argument"]))
+        .unwrap();
+    assert_eq!(first.policy_hash(), second.policy_hash());
+    assert_eq!(second.document_hash(), declaration.document_hash());
+    let policy_hash = second.policy_hash().to_owned();
+    first.discard().unwrap();
+    let handle = runtime.execute(second).unwrap();
+    let result = runtime.wait(&handle, Duration::from_secs(1)).unwrap();
+    assert_eq!(result.profile_hash, policy_hash);
+    assert_eq!(result.generation, 7);
+    assert_eq!(result.stdout, b"mock");
+    assert!(result.enforcement_installed && result.workload_executed && result.reaped);
+    assert_eq!(discarded.load(Ordering::Relaxed), 1);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
+    let fixture = Fixture::new();
+    let compiler = PolicyCompiler::new(None);
+    let registry =
+        BackendRegistry::new(vec![Arc::new(MockBackend(Arc::new(AtomicU32::new(0))))]).unwrap();
+    let runtime = Runtime::new(registry).unwrap();
+
+    for selected in ["linux.process", "auto"] {
+        let source = Fixture::source()
+            .replace(
+                "backend = \"linux.process\"",
+                &format!("backend = {selected:?}"),
+            )
+            .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
+            .replace(", \"${SANDBOX_TMP}\"", "");
+        for (section, value, field) in [
+            ("[execution]", "exec_paths = []", "execution.exec_paths"),
+            (
+                "[execution]",
+                "allow_child_processes = false",
+                "execution.allow_child_processes = false",
+            ),
+        ] {
+            let restricted = source.replace(section, &format!("{section}\n{value}"));
+            let declaration = PolicyDeclaration::parse(&restricted).unwrap();
+            let snapshot = compiler
+                .prepare(
+                    "test",
+                    &declaration,
+                    &fixture.context(),
+                    0,
+                    &JobRestrictions::default(),
+                )
+                .unwrap();
+            let error = runtime
+                .prepare(&JobSpec::new(Arc::new(snapshot), ["one"]))
+                .err()
+                .expect("an unsupported operation must reject the task");
+            assert!(
+                matches!(error, ExecutionError::Unsupported(ref reason)
+                if reason == &format!("linux.process cannot enforce {field}")),
+                "{error}"
+            );
+        }
+    }
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let git = context.workspace.join(".git");
+    fs::create_dir(&git).unwrap();
+    let declaration = PolicyDeclaration::parse(include_str!(
+        "../../../profiles/windows/tool-execution.toml"
+    ))
+    .unwrap();
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: Some(Vec::new()),
+            read_write: None,
+            deny: Vec::new(),
+        }),
+        ..JobRestrictions::default()
+    };
+    let snapshot = PolicyCompiler::new(None)
+        .prepare("windows-review", &declaration, &context, 0, &job)
+        .unwrap();
+    assert!(snapshot.fs().readonly().contains(&git));
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+}

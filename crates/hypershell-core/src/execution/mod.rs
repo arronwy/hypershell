@@ -1,0 +1,758 @@
+//! Control-plane lifecycle shared by the CLI and the later SDK server.
+//!
+//! A backend owns a persistent launcher. Job threads only submit prepared
+//! plans and collect results; they never fork or apply restrictions themselves.
+
+mod python;
+use crate::{
+    backend::{
+        BackendRegistry, Boundary, PreparationReport, PreparedTask, Stage, TaskControl,
+        TaskOutcome, TaskSignal, TaskStop,
+    },
+    policy::PolicySnapshot,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+pub use python::{PoolInfo, PythonJob};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    ffi::OsString,
+    fmt, io,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// Captured output is always bounded, including policies without a requested
+/// output limit. Explicit smaller policy/job budgets take precedence.
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct JobSpec {
+    pub snapshot: Arc<PolicySnapshot>,
+    pub argv: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<OsString, OsString>,
+    /// `None` inherits the policy limit; a value can only tighten it.
+    pub timeout: Option<Duration>,
+    /// `None` inherits the policy limit or the capture safety budget.
+    pub max_output_bytes: Option<u64>,
+    pub python: Option<PythonJob>,
+    pub pool: Option<String>,
+    /// Optional finite stdin payload materialized as the child's fd 0.
+    pub stdin: Option<Vec<u8>>,
+    /// Run the job on an interactive terminal: the backend allocates a
+    /// PTY, the payload owns it as its controlling terminal, and the
+    /// caller forwards input and mirrors output while the job runs.
+    /// Only honored when no output limit is declared and stdio is not a
+    /// socket capability (the backend keeps managed capture there).
+    pub interactive_stdio: bool,
+}
+
+impl JobSpec {
+    pub fn new<I, S>(snapshot: Arc<PolicySnapshot>, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        Self {
+            snapshot,
+            argv: argv.into_iter().map(Into::into).collect(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout: None,
+            max_output_bytes: None,
+            python: None,
+            pool: None,
+            stdin: None,
+            interactive_stdio: false,
+        }
+    }
+}
+
+/// IDs are minted by the runtime, not deserialized from an untrusted result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct JobId(u64);
+
+impl fmt::Display for JobId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub enum JobState {
+    Accepted,
+    Prepared,
+    Running,
+    Exited,
+    TimedOut,
+    CpuLimit,
+    Oom,
+    OutputLimit,
+    Killed,
+    Revoked,
+    SetupFailed,
+    RuntimeError,
+    Denied,
+    Reaped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub enum TerminationReason {
+    Exited { code: i32 },
+    Signaled { signal: i32 },
+    Timeout,
+    CpuLimit,
+    Oom,
+    OutputLimit,
+    Killed,
+    Revoked,
+    SetupFailed { stage: Stage, errno: i32 },
+    RuntimeError { message: String },
+    Denied { mechanism: String },
+}
+
+impl TerminationReason {
+    fn state(&self) -> JobState {
+        match self {
+            Self::Exited { .. } | Self::Signaled { .. } => JobState::Exited,
+            Self::Timeout => JobState::TimedOut,
+            Self::CpuLimit => JobState::CpuLimit,
+            Self::Oom => JobState::Oom,
+            Self::OutputLimit => JobState::OutputLimit,
+            Self::Killed => JobState::Killed,
+            Self::Revoked => JobState::Revoked,
+            Self::SetupFailed { .. } => JobState::SetupFailed,
+            Self::RuntimeError { .. } => JobState::RuntimeError,
+            Self::Denied { .. } => JobState::Denied,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ExecutionError {
+    Rejected(String),
+    Unsupported(String),
+    ExecutableNotFound,
+    ExecutableDenied,
+    Io(io::Error),
+    WorkerStopped,
+    WaitTimeout,
+    UnknownJob,
+    WrongBackend,
+    InvalidTermination,
+    RuntimeStopped,
+    ShutdownFailed {
+        jobs: Vec<JobId>,
+        collector_failed: bool,
+    },
+}
+
+impl ExecutionError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::ExecutableNotFound => 127,
+            Self::Rejected(_) | Self::Unsupported(_) | Self::ExecutableDenied => 126,
+            _ => 125,
+        }
+    }
+}
+
+impl fmt::Display for ExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(message) => write!(formatter, "job rejected: {message}"),
+            Self::Unsupported(message) => write!(formatter, "execution unavailable: {message}"),
+            Self::ExecutableNotFound => formatter.write_str("executable not found"),
+            Self::ExecutableDenied => formatter.write_str("execution of the requested program is denied"),
+            Self::Io(error) => error.fmt(formatter),
+            Self::WorkerStopped => formatter.write_str("launcher thread has stopped"),
+            Self::WaitTimeout => formatter.write_str("wait budget expired; job continues running"),
+            Self::UnknownJob => formatter.write_str("unknown job or released job handle"),
+            Self::WrongBackend => {
+                formatter.write_str("job belongs to a different execution backend")
+            }
+            Self::InvalidTermination => {
+                formatter.write_str("control-plane termination must be killed or revoked")
+            }
+            Self::RuntimeStopped => formatter.write_str("execution runtime has stopped"),
+            Self::ShutdownFailed { jobs, collector_failed } => write!(
+                formatter,
+                "runtime shutdown could not confirm cleanup: jobs={jobs:?}, collector_failed={collector_failed}"
+            ),
+        }
+    }
+}
+
+impl Error for ExecutionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ExecutionError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Scope is an explicit backend guarantee, not an inference from job completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub enum CleanupScope {
+    ProcessTree,
+    ProcessGroup,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CleanupReport {
+    pub scope: CleanupScope,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobResult {
+    pub id: JobId,
+    pub pid: Option<u32>,
+    pub generation: u64,
+    pub profile_hash: String,
+    pub reason: TerminationReason,
+    pub exit_code: i32,
+    #[serde(serialize_with = "serialize_output")]
+    pub stdout: Vec<u8>,
+    #[serde(serialize_with = "serialize_output")]
+    pub stderr: Vec<u8>,
+    pub elapsed: Duration,
+    pub preparation_duration: Duration,
+    pub queue_duration: Duration,
+    pub max_output_bytes: u64,
+    /// False means an infrastructure failure prevented confirmation of full
+    /// cleanup. A completed result must not imply that descendants were reaped.
+    pub reaped: bool,
+    pub cleanup: CleanupReport,
+    pub state_history: Vec<JobState>,
+    pub enforcement_installed: bool,
+    pub workload_executed: bool,
+    pub cgroup_stats: Option<serde_json::Value>,
+    pub enforcement: PreparationReport,
+    pub execution: serde_json::Value,
+}
+
+fn serialize_output<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&STANDARD.encode(bytes))
+}
+
+/// A prepared plan cannot be substituted across backend instances.
+#[derive(Debug)]
+pub struct PreparedJob {
+    owner: u64,
+    id: JobId,
+    plan: Box<dyn PreparedTask>,
+    generation: u64,
+    document_hash: String,
+    policy_hash: String,
+    accepted: Instant,
+    prepared: Instant,
+    timeout: Option<Duration>,
+    max_output_bytes: u64,
+    interactive_stdio: bool,
+}
+
+impl PreparedJob {
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+    pub fn state(&self) -> JobState {
+        JobState::Prepared
+    }
+    pub fn enforcement_report(&self) -> &PreparationReport {
+        self.plan.report()
+    }
+    pub fn policy_hash(&self) -> &str {
+        &self.policy_hash
+    }
+    pub fn document_hash(&self) -> &str {
+        &self.document_hash
+    }
+    /// Abort before execution and report resource cleanup failures.
+    pub fn discard(self) -> Result<(), ExecutionError> {
+        self.plan.discard()
+    }
+}
+
+struct JobProgress {
+    history: Vec<JobState>,
+    result: Option<JobResult>,
+}
+
+struct JobShared {
+    id: JobId,
+    owner: u64,
+    control: Arc<TaskControl>,
+    progress: Mutex<JobProgress>,
+    completed: Condvar,
+}
+
+impl JobShared {
+    fn sync_running(&self, progress: &mut JobProgress) {
+        if self.control.started_pid().is_some()
+            && progress.history.last() == Some(&JobState::Prepared)
+        {
+            progress.history.push(JobState::Running);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct JobHandle {
+    shared: Arc<JobShared>,
+}
+
+impl fmt::Debug for JobHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JobHandle")
+            .field("id", &self.id())
+            .field("pid", &self.pid())
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl JobHandle {
+    pub fn id(&self) -> JobId {
+        self.shared.id
+    }
+    pub fn pid(&self) -> Option<u32> {
+        self.shared.control.started_pid()
+    }
+    /// The interactive terminal the backend attached, if the job is one.
+    pub fn terminal(&self) -> Option<Arc<dyn super::backend::JobTerminal>> {
+        self.shared.control.terminal()
+    }
+    pub fn state(&self) -> JobState {
+        let mut progress = lock(&self.shared.progress);
+        self.shared.sync_running(&mut progress);
+        *progress
+            .history
+            .last()
+            .expect("job always has accepted state")
+    }
+    pub fn history(&self) -> Vec<JobState> {
+        let mut progress = lock(&self.shared.progress);
+        self.shared.sync_running(&mut progress);
+        progress.history.clone()
+    }
+    pub fn result(&self) -> Option<JobResult> {
+        lock(&self.shared.progress).result.clone()
+    }
+    /// Forward a supported control signal through this job's owning launcher.
+    pub fn signal(&self, signal: TaskSignal) -> Result<(), ExecutionError> {
+        let progress = lock(&self.shared.progress);
+        if progress.result.is_some() {
+            return Err(ExecutionError::UnknownJob);
+        }
+        self.shared.control.request_signal(signal);
+        Ok(())
+    }
+}
+
+pub trait ExecutionBackend: Send + Sync {
+    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError>;
+    fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError>;
+    /// This is a waiting budget. Expiry does not change the job deadline.
+    fn wait(&self, job: &JobHandle, timeout: Duration) -> Result<JobResult, ExecutionError>;
+    fn terminate(&self, job_id: JobId, reason: TerminationReason) -> Result<(), ExecutionError>;
+}
+
+pub struct Runtime {
+    owner: u64,
+    backends: BackendRegistry,
+    jobs: Mutex<HashMap<JobId, Weak<JobShared>>>,
+    collectors: Mutex<Vec<JoinHandle<()>>>,
+    failed_jobs: Arc<Mutex<Vec<JobId>>>,
+    collector_failed: AtomicBool,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[allow(deprecated)] // Keep compatibility with the declared Rust 1.85 MSRV.
+fn next_id() -> Result<u64, ExecutionError> {
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| ExecutionError::RuntimeStopped)
+}
+
+impl Runtime {
+    pub fn new(backends: BackendRegistry) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            owner: next_id()?,
+            backends,
+            jobs: Mutex::new(HashMap::new()),
+            collectors: Mutex::new(Vec::new()),
+            failed_jobs: Arc::new(Mutex::new(Vec::new())),
+            collector_failed: AtomicBool::new(false),
+        })
+    }
+
+    fn wait_inner(
+        &self,
+        job: &JobHandle,
+        timeout: Option<Duration>,
+    ) -> Result<JobResult, ExecutionError> {
+        if job.shared.owner != self.owner {
+            return Err(ExecutionError::WrongBackend);
+        }
+        let deadline = timeout
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| ExecutionError::Rejected("wait budget overflows clock".into()))
+            })
+            .transpose()?;
+        let mut progress = lock(&job.shared.progress);
+        loop {
+            job.shared.sync_running(&mut progress);
+            if let Some(result) = &progress.result {
+                return Ok(result.clone());
+            }
+            if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(ExecutionError::WaitTimeout);
+                };
+                let (next, _) = job
+                    .shared
+                    .completed
+                    .wait_timeout(progress, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                progress = next;
+            } else {
+                progress = job
+                    .shared
+                    .completed
+                    .wait(progress)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
+    pub fn run(&self, job: JobSpec) -> Result<JobResult, ExecutionError> {
+        let prepared = self.prepare(&job)?;
+        let handle = self.execute(prepared)?;
+        self.wait_inner(&handle, None)
+    }
+
+    pub fn backends(&self) -> &BackendRegistry {
+        &self.backends
+    }
+
+    pub fn shutdown(self) -> Result<(), ExecutionError> {
+        self.stop_collectors()
+    }
+
+    pub fn signal(&self, handle: &JobHandle, signal: TaskSignal) -> Result<(), ExecutionError> {
+        if handle.shared.owner != self.owner {
+            return Err(ExecutionError::WrongBackend);
+        }
+        handle.signal(signal)
+    }
+
+    fn stop_collectors(&self) -> Result<(), ExecutionError> {
+        for shared in lock(&self.jobs).values().filter_map(Weak::upgrade) {
+            shared.control.request_stop(TaskStop::Killed);
+        }
+        let mut failed = self.collector_failed.load(Ordering::Acquire);
+        for collector in lock(&self.collectors).drain(..) {
+            failed |= collector.join().is_err();
+        }
+        self.collector_failed.store(failed, Ordering::Release);
+        let jobs = lock(&self.failed_jobs).clone();
+        if failed || !jobs.is_empty() {
+            Err(ExecutionError::ShutdownFailed {
+                jobs,
+                collector_failed: failed,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ExecutionBackend for Runtime {
+    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
+        let accepted = Instant::now();
+        if job.pool.is_some() {
+            return Err(ExecutionError::Unsupported(
+                "reusable worker pools are deferred".into(),
+            ));
+        }
+        match &job.python {
+            Some(_) if !job.argv.is_empty() => {
+                return Err(ExecutionError::Rejected(
+                    "argv and Python task are mutually exclusive".into(),
+                ));
+            }
+            None if job.argv.first().is_none_or(|program| program.is_empty()) => {
+                return Err(ExecutionError::Rejected("executable is required".into()));
+            }
+            _ => {}
+        }
+        let limits = job.snapshot.limits();
+        let timeout = narrow(
+            job.timeout,
+            limits.timeout_ms().map(Duration::from_millis),
+            "timeout",
+        )?;
+        if timeout.is_some_and(|value| value.is_zero() || accepted.checked_add(value).is_none()) {
+            return Err(ExecutionError::Rejected(
+                "timeout must be positive and fit the monotonic clock".into(),
+            ));
+        }
+        let max_output_bytes = narrow(
+            job.max_output_bytes,
+            limits.max_output_bytes(),
+            "max_output_bytes",
+        )?
+        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+        if max_output_bytes == 0 || usize::try_from(max_output_bytes).is_err() {
+            return Err(ExecutionError::Rejected(
+                "output budget must be positive and fit usize".into(),
+            ));
+        }
+        let runtime = &job.snapshot.declaration().runtime;
+        let boundary = match runtime.minimum_boundary.as_str() {
+            "guest_kernel" => Boundary::GuestKernel,
+            _ => Boundary::Process,
+        };
+        let backend = self
+            .backends
+            .select(
+                &runtime.backend,
+                &runtime.preferred_backends,
+                boundary,
+                &runtime.required_controls,
+            )
+            .map_err(ExecutionError::Unsupported)?;
+        let descriptor = backend.descriptor();
+        if let Some(field) = job
+            .snapshot
+            .declaration()
+            .unsupported_operation(descriptor.id)
+        {
+            return Err(ExecutionError::Unsupported(format!(
+                "{} cannot enforce {field}",
+                descriptor.id
+            )));
+        }
+        let id = JobId(next_id()?);
+        let plan = backend.prepare(job)?;
+        let report = plan.report();
+        if report.backend != descriptor.id || report.cleanup_scope != descriptor.cleanup_scope {
+            plan.discard()?;
+            return Err(ExecutionError::Rejected(
+                "prepared plan does not match the selected backend".into(),
+            ));
+        }
+        if let Some(missing) = runtime.required_controls.iter().find(|name| {
+            !report
+                .controls
+                .get(name.as_str())
+                .is_some_and(|state| state.satisfies())
+        }) {
+            plan.discard()?;
+            return Err(ExecutionError::Unsupported(format!(
+                "prepared plan cannot enforce required control {missing}"
+            )));
+        }
+        let policy_hash = job
+            .snapshot
+            .effective_hash(descriptor.id, plan.effective_policy());
+        Ok(PreparedJob {
+            owner: self.owner,
+            id,
+            plan,
+            generation: job.snapshot.generation(),
+            document_hash: job.snapshot.document_hash().to_owned(),
+            policy_hash,
+            accepted,
+            prepared: Instant::now(),
+            timeout,
+            max_output_bytes,
+            interactive_stdio: job.interactive_stdio,
+        })
+    }
+
+    fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError> {
+        if job.owner != self.owner {
+            return Err(ExecutionError::WrongBackend);
+        }
+        let control = Arc::new(TaskControl::new(
+            job.timeout,
+            job.max_output_bytes as usize,
+            job.interactive_stdio,
+        ));
+        let shared = Arc::new(JobShared {
+            id: job.id,
+            owner: self.owner,
+            control,
+            progress: Mutex::new(JobProgress {
+                history: vec![JobState::Accepted, JobState::Prepared],
+                result: None,
+            }),
+            completed: Condvar::new(),
+        });
+        let mut jobs = lock(&self.jobs);
+        jobs.retain(|_, shared| shared.strong_count() > 0);
+        jobs.insert(job.id, Arc::downgrade(&shared));
+        drop(jobs);
+        let collector_shared = Arc::clone(&shared);
+        let failed_jobs = Arc::clone(&self.failed_jobs);
+        let collector = thread::Builder::new()
+            .name(format!("hypershell-job-{}", job.id))
+            .spawn(move || collect(collector_shared, job, failed_jobs))?;
+        let mut collectors = lock(&self.collectors);
+        let mut index = 0;
+        while index < collectors.len() {
+            if collectors[index].is_finished() {
+                // The launcher boundary catches unwind so infrastructure
+                // failures are delivered as results to waiting callers.
+                if collectors.swap_remove(index).join().is_err() {
+                    self.collector_failed.store(true, Ordering::Release);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        collectors.push(collector);
+        Ok(JobHandle { shared })
+    }
+
+    fn wait(&self, job: &JobHandle, timeout: Duration) -> Result<JobResult, ExecutionError> {
+        self.wait_inner(job, Some(timeout))
+    }
+
+    fn terminate(&self, job_id: JobId, reason: TerminationReason) -> Result<(), ExecutionError> {
+        let reason = match reason {
+            TerminationReason::Killed => TaskStop::Killed,
+            TerminationReason::Revoked => TaskStop::Revoked,
+            _ => return Err(ExecutionError::InvalidTermination),
+        };
+        let shared = lock(&self.jobs)
+            .get(&job_id)
+            .and_then(Weak::upgrade)
+            .ok_or(ExecutionError::UnknownJob)?;
+        if lock(&shared.progress).result.is_none() {
+            shared.control.request_stop(reason);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Drop cannot return a diagnostic; explicit shutdown reports failures.
+        let _ = self.stop_collectors();
+    }
+}
+
+fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<JobId>>>) {
+    let scope = job.plan.report().cleanup_scope;
+    let enforcement = job.plan.report().clone();
+    let begin = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.plan.execute(Arc::clone(&shared.control))
+    }))
+    .unwrap_or(Err(ExecutionError::WorkerStopped));
+    let outcome = result.unwrap_or_else(|error| TaskOutcome {
+        pid: shared.control.started_pid(),
+        reason: TerminationReason::RuntimeError {
+            message: error.to_string(),
+        },
+        exit_code: error.exit_code(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        elapsed: begin.elapsed(),
+        queue_duration: Duration::ZERO,
+        cleanup_completed: false,
+        details: serde_json::Value::Null,
+    });
+    let reaped = outcome.cleanup_completed && scope == CleanupScope::ProcessTree;
+    if !outcome.cleanup_completed {
+        lock(&failed_jobs).push(job.id);
+    }
+    let mut progress = lock(&shared.progress);
+    shared.sync_running(&mut progress);
+    record_terminal(&mut progress.history, &outcome.reason, reaped);
+    progress.result = Some(JobResult {
+        id: job.id,
+        pid: outcome.pid,
+        generation: job.generation,
+        profile_hash: job.policy_hash,
+        exit_code: outcome.exit_code,
+        reason: outcome.reason,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        elapsed: outcome.elapsed,
+        preparation_duration: job.prepared.duration_since(job.accepted),
+        queue_duration: outcome.queue_duration,
+        max_output_bytes: job.max_output_bytes,
+        reaped,
+        cleanup: CleanupReport {
+            scope,
+            completed: outcome.cleanup_completed,
+        },
+        state_history: progress.history.clone(),
+        enforcement_installed: shared.control.started_pid().is_some(),
+        workload_executed: shared.control.started_pid().is_some(),
+        cgroup_stats: outcome
+            .details
+            .get("cgroup_stats")
+            .cloned()
+            .filter(|value| !value.is_null()),
+        enforcement,
+        execution: outcome.details,
+    });
+    shared.completed.notify_all();
+}
+
+fn record_terminal(history: &mut Vec<JobState>, reason: &TerminationReason, reaped: bool) {
+    history.push(reason.state());
+    if reaped {
+        history.push(JobState::Reaped);
+    }
+}
+
+fn narrow<T: Ord + Copy>(
+    requested: Option<T>,
+    policy: Option<T>,
+    field: &str,
+) -> Result<Option<T>, ExecutionError> {
+    match (requested, policy) {
+        (Some(requested), Some(policy)) if requested > policy => Err(ExecutionError::Rejected(
+            format!("job {field} would broaden the policy limit"),
+        )),
+        (Some(value), _) | (None, Some(value)) => Ok(Some(value)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
