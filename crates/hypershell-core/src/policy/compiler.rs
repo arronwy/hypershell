@@ -1,0 +1,809 @@
+use super::{
+    v1::{DevicesDefault, PolicyDocumentV1},
+    *,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    fs,
+    hash::{BuildHasher, RandomState},
+    path::{Component, Path},
+};
+
+const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
+
+impl PolicyCompiler {
+    pub(crate) fn load(&self, name: &str) -> Result<String, PolicyError> {
+        validate_profile_name(name).map_err(invalid)?;
+        if let Some(text) = self.builtins.get(name) {
+            return Ok(text.clone());
+        }
+        let directory = self
+            .user_dir
+            .as_ref()
+            .ok_or_else(|| invalid(format!("unknown profile {name}")))?;
+        let root = canonical(directory)?;
+        let path = canonical(&root.join(format!("{name}.toml")))?;
+        if !path.starts_with(&root) {
+            return Err(invalid("user profile symlink escapes its registry"));
+        }
+        fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })
+    }
+
+    /// A successful registration freezes the declaration and receives an
+    /// instance-local ID. Pure validation and preparation never allocate IDs.
+    pub fn next_registration(&mut self) -> Result<u64, PolicyError> {
+        let generation = self.next_generation;
+        self.next_generation = generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("policy generation exhausted"))?;
+        Ok(generation)
+    }
+
+    pub fn prepare(
+        &self,
+        name: &str,
+        declaration: &PolicyDeclaration,
+        context: &CompileContext,
+        generation: u64,
+        job: &JobRestrictions,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        self.prepare_with_cwd(name, declaration, context, generation, job, None)
+    }
+
+    pub fn prepare_with_cwd(
+        &self,
+        name: &str,
+        declaration: &PolicyDeclaration,
+        context: &CompileContext,
+        generation: u64,
+        job: &JobRestrictions,
+        cwd: Option<&Path>,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let document = declaration.document();
+        validate_required_controls(document)?;
+        let drop = checked_set("job.capability_drop", &job.capability_drop, |name| {
+            name == "ALL" || v1::is_known_linux_capability(name)
+        })?;
+        if drop.contains("ALL") && drop.len() != 1 {
+            return Err(invalid("job.capability_drop: ALL must appear alone"));
+        }
+        checked_set(
+            "job.additional_deny",
+            &job.additional_deny,
+            hypershell_policy::syscalls::is_known_syscall,
+        )?;
+        if !document.syscalls.notify.is_empty() {
+            return Err(unsupported("syscalls.notify is deferred"));
+        }
+
+        let cwd = match cwd {
+            Some(path)
+                if path.is_absolute()
+                    && path.components().all(|part| {
+                        matches!(
+                            part,
+                            Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+                        )
+                    }) =>
+            {
+                TaskDirectory::Literal(path)
+            }
+            Some(path) => {
+                let expression = path
+                    .to_str()
+                    .filter(|text| variable_path(text).is_some() && v1::valid_path_expression(text))
+                    .ok_or_else(|| {
+                        invalid("job.cwd must be an absolute path or a trusted path expression")
+                    })?;
+                TaskDirectory::Expression(expression)
+            }
+            None => TaskDirectory::Expression(&document.identity.working_directory),
+        };
+        let bindings = Bindings::for_task(document, context, &cwd)?;
+        let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref())?;
+        let cwd = match cwd {
+            TaskDirectory::Literal(path) => path.to_owned(),
+            TaskDirectory::Expression(text) => bindings.path(text)?,
+        };
+        let task = self.compile_task(document, &bindings, cwd)?;
+        Ok(PolicySnapshot {
+            schema: document.version,
+            generation,
+            profile_name: name.to_owned(),
+            document_hash: declaration.document_hash.clone(),
+            backend: document.runtime.backend.clone(),
+            task,
+            declaration: document.clone(),
+            context: context.clone(),
+            job: job.clone(),
+            fs,
+            limits: Limits {
+                max_memory: None,
+                max_processes: None,
+                max_output_bytes: None,
+                timeout_ms: None,
+            },
+            process: ProcessPolicy {
+                clean_env: document.identity.clear_environment,
+                no_new_privs: true,
+                interactive: false,
+                cleanup_scope: None,
+            },
+            workspace_root: context.workspace.clone(),
+            job_scratch_root: bindings.scratch,
+            enforcement: EnforcementCompilation::Pending,
+        })
+    }
+
+    fn compile_task(
+        &self,
+        document: &PolicyDocumentV1,
+        bindings: &Bindings<'_>,
+        cwd: PathBuf,
+    ) -> Result<TaskPolicy, PolicyError> {
+        let isolation = &document.isolation;
+        let identity = &document.identity;
+        let inherited_environment = if identity.clear_environment {
+            identity
+                .inherit_environment
+                .iter()
+                .filter_map(|key| {
+                    let key = OsString::from(key);
+                    let value = self.environment.get(&key).or_else(|| {
+                        if cfg!(windows) {
+                            self.environment.iter().find_map(|(name, value)| {
+                                name.eq_ignore_ascii_case(&key).then_some(value)
+                            })
+                        } else {
+                            None
+                        }
+                    })?;
+                    Some((key, value.clone()))
+                })
+                .collect()
+        } else {
+            self.environment.clone()
+        };
+        let environment = identity
+            .environment
+            .iter()
+            .map(|(key, text)| Ok((OsString::from(key), bindings.environment(text)?)))
+            .collect::<Result<_, PolicyError>>()?;
+        Ok(TaskPolicy {
+            cwd,
+            inherited_environment,
+            environment,
+            umask: identity.umask,
+            pid_private: isolation.process_view == "private",
+            ipc_private: isolation.ipc_scope == "private",
+            uts_private: isolation.hostname_scope == "private",
+            hostname: isolation.hostname.clone(),
+            interpret_scripts: document.execution.script_launch == "interpret",
+        })
+    }
+}
+
+fn validate_required_controls(document: &PolicyDocumentV1) -> Result<(), PolicyError> {
+    for control in &document.runtime.required_controls {
+        if control == "resources" {
+            return Err(unsupported(
+                "runtime.required_controls requires resources, but resources.disk_max is deferred until managed workspace quotas are available",
+            ));
+        }
+        if DEFERRED.contains(&control.as_str()) {
+            return Err(unsupported(format!(
+                "runtime.required_controls requires deferred control {control}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl PolicySnapshot {
+    pub(crate) fn effective_hash(&self, backend: &str, effective: &serde_json::Value) -> String {
+        let devices_default = if backend == "linux.process" {
+            self.fs.devices_default()
+        } else {
+            DevicesDefault::Deny
+        };
+        let mut filesystem = json!({
+            "read_only_paths_hex": self.fs.readonly().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+            "read_write_paths_hex": self.fs.writable().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+            "devices_default": devices_default,
+        });
+        if backend == "linux.process" && !self.fs.devices_allow().is_empty() {
+            filesystem["devices_allow_paths_hex"] = json!(self
+                .fs
+                .devices_allow()
+                .iter()
+                .map(|path| digest::path_bytes(path))
+                .collect::<Vec<_>>());
+        }
+        digest::policy_hash(&json!({
+            "backend": backend,
+            "native": effective,
+            "identity_environment": {
+                "umask": self.task.umask,
+                "clear_environment": self.declaration.identity.clear_environment,
+                "inherit_environment": self.declaration.identity.inherit_environment,
+                "environment": self.task.environment.iter().map(|(key, value)| {
+                    (key.to_string_lossy().into_owned(), digest::hex_bytes(value.as_encoded_bytes()))
+                }).collect::<BTreeMap<_, _>>(),
+            },
+            "filesystem": filesystem,
+            "isolation": self.declaration.isolation,
+        }))
+    }
+}
+
+fn checked_set(
+    path: &str,
+    input: &[String],
+    valid: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>, PolicyError> {
+    let mut names = BTreeSet::new();
+    for (index, name) in input.iter().enumerate() {
+        if !valid(name) {
+            return Err(invalid(format!("{path}[{index}]: unknown name {name:?}")));
+        }
+        if !names.insert(name.clone()) {
+            return Err(invalid(format!("{path}[{index}]: duplicate name {name:?}")));
+        }
+    }
+    Ok(names)
+}
+
+fn compile_filesystem(
+    document: &PolicyDocumentV1,
+    bindings: &Bindings<'_>,
+    job: Option<&JobFilesystemRestrictions>,
+) -> Result<FsPolicy, PolicyError> {
+    let fields = &document.filesystem;
+    let backend = document.runtime.backend.as_str();
+    let linux = backend == "linux.process" || (backend == "auto" && cfg!(target_os = "linux"));
+    let (devices_default, devices_allow) = if linux {
+        if fields.devices_default == DevicesDefault::All && !fields.devices_allow.is_empty() {
+            return Err(invalid(
+                "filesystem.devices_allow must be empty when devices_default is all",
+            ));
+        }
+        let allowed = fields
+            .devices_allow
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                if !v1::valid_linux_device_path(path, fields.devices_default) {
+                    return Err(invalid(format!(
+                        "filesystem.devices_allow[{index}]: expected a normalized absolute child of /dev outside reserved paths"
+                    )));
+                }
+                Ok(PathBuf::from(path))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (fields.devices_default, allowed)
+    } else {
+        (DevicesDefault::Deny, Vec::new())
+    };
+    let expand = |field: &str, values: &[String]| {
+        values
+            .iter()
+            .map(|text| {
+                let path = bindings.path(text)?;
+                check_regular_filesystem_path(field, &path, linux)?;
+                Ok(path)
+            })
+            .collect::<Result<BTreeSet<_>, _>>()
+    };
+    let mut deny = expand("filesystem.deny", &fields.deny)?;
+    let mut readonly = expand("filesystem.read_only", &fields.read_only)?;
+    let mut optional = expand(
+        "filesystem.read_only_if_exists",
+        &fields.read_only_if_exists,
+    )?;
+    let mut writable = expand("filesystem.read_write", &fields.read_write)?;
+    if let Some(job) = job {
+        let protected = (backend == "windows.mxc")
+            .then(|| readonly.union(&optional).cloned().collect::<BTreeSet<_>>())
+            .unwrap_or_default();
+        if let Some(paths) = &job.read_only {
+            (readonly, optional) = narrow_grants(
+                "job.filesystem.read_only",
+                paths,
+                &readonly,
+                &writable,
+                &optional,
+                backend,
+            )?;
+        }
+        if let Some(paths) = &job.read_write {
+            (writable, _) = narrow_grants(
+                "job.filesystem.read_write",
+                paths,
+                &writable,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                backend,
+            )?;
+        }
+        if !protected.is_empty() {
+            for grant in &writable {
+                let target = physical_location(grant)?;
+                for path in &protected {
+                    let protected_target = physical_location(path)?;
+                    if target.starts_with(&protected_target) {
+                        return Err(invalid(format!(
+                            "job.filesystem.read_write conflicts with profile read-only path {}",
+                            path.display()
+                        )));
+                    }
+                    if protected_target.starts_with(&target)
+                        && !readonly.contains(path)
+                        && !optional.contains(path)
+                    {
+                        // Keep the read-only carveout inside the selected writable tree.
+                        if optional_grant_exists(path)? {
+                            readonly.insert(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        deny.extend(job_paths("job.filesystem.deny", &job.deny, backend)?);
+    }
+    if writable.contains(Path::new("/")) {
+        return Err(invalid(
+            "filesystem.read_write must not grant the host root",
+        ));
+    }
+    if let Some(path) = readonly
+        .intersection(&writable)
+        .chain(optional.intersection(&writable))
+        .next()
+    {
+        return Err(invalid(format!(
+            "filesystem lists grant conflicting access to {}",
+            path.display()
+        )));
+    }
+    let (deny, missing_denies) = resolve_directory_denies(deny, &bindings.scratch)?;
+    let denied = |grant: &Path| {
+        deny.iter()
+            .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
+    };
+    let verify = |grants: BTreeSet<PathBuf>| -> Result<Vec<PathBuf>, PolicyError> {
+        let mut verified = Vec::new();
+        for grant in grants {
+            if denied(&grant) {
+                continue;
+            }
+            // Strict descendants stay in the normalized policy. The selected
+            // backend has to enforce them inside the mounted view or refuse
+            // preparation. Only a grant wholly covered by a deny is removed.
+            if grant != bindings.scratch {
+                fs::metadata(&grant).map_err(|source| PolicyError::Io {
+                    path: grant.clone(),
+                    source,
+                })?;
+            }
+            verified.push(grant);
+        }
+        Ok(verified)
+    };
+    let mut active_readonly_if_exists = Vec::new();
+    let mut missing_readonly_if_exists = Vec::new();
+    for grant in optional.difference(&readonly).filter(|path| !denied(path)) {
+        if optional_grant_exists(grant)? {
+            active_readonly_if_exists.push(grant.clone());
+        } else {
+            missing_readonly_if_exists.push(grant.clone());
+        }
+    }
+    let mut readonly = verify(readonly)?;
+    readonly.extend(active_readonly_if_exists.iter().cloned());
+    readonly.sort_unstable();
+    Ok(FsPolicy {
+        readonly,
+        writable: verify(writable)?,
+        deny,
+        devices_default,
+        devices_allow,
+        active_readonly_if_exists,
+        missing_readonly_if_exists,
+        missing_denies,
+        tmp: TmpMode::Host,
+        backend: FsBackend::Plain,
+    })
+}
+
+fn narrow_grants(
+    field: &str,
+    paths: &[String],
+    required: &BTreeSet<PathBuf>,
+    writable: &BTreeSet<PathBuf>,
+    optional: &BTreeSet<PathBuf>,
+    backend: &str,
+) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), PolicyError> {
+    let mut narrowed_required = BTreeSet::new();
+    let mut narrowed_optional = BTreeSet::new();
+    for path in job_paths(field, paths, backend)? {
+        if optional.contains(&path) && !required.contains(&path) {
+            // Keeping an optional path explicitly must not make it required.
+            narrowed_optional.insert(path);
+            continue;
+        }
+        let source = physical_location(&path)?;
+        let covered = |grants: &BTreeSet<PathBuf>| -> Result<bool, PolicyError> {
+            for grant in grants {
+                if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if covered(required)? || covered(writable)? {
+            narrowed_required.insert(path);
+        } else if covered(optional)? {
+            narrowed_optional.insert(path);
+        } else {
+            return Err(invalid(format!(
+                "job.filesystem cannot grant access to {}",
+                path.display()
+            )));
+        }
+    }
+    Ok((narrowed_required, narrowed_optional))
+}
+
+fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
+    let lookup_error = |source| PolicyError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    for candidate in path.ancestors() {
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) => {
+                // Even when the requested leaf is missing, a dangling link
+                // in an existing ancestor is an invalid grant.
+                if metadata.file_type().is_symlink() {
+                    fs::metadata(candidate).map_err(lookup_error)?;
+                }
+                return Ok(candidate == path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(lookup_error(error)),
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_directory_denies(
+    paths: BTreeSet<PathBuf>,
+    scratch: &Path,
+) -> Result<(Vec<DirectoryDeny>, Vec<PathBuf>), PolicyError> {
+    let mut deny = Vec::new();
+    let mut missing = Vec::new();
+    for declared in paths {
+        let resolved = if declared == scratch {
+            // The trusted backend creates this exact managed directory before
+            // installing the task's filesystem view.
+            declared.clone()
+        } else {
+            let lookup = fs::canonicalize(&declared)
+                .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
+            match lookup {
+                Ok((path, metadata)) if metadata.is_dir() => path,
+                Ok(_) => {
+                    return Err(unsupported(format!(
+                        "filesystem.deny supports directory targets only: {:?}",
+                        declared
+                    )));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    missing.push(declared);
+                    continue;
+                }
+                Err(source) => {
+                    return Err(PolicyError::Io {
+                        path: declared,
+                        source,
+                    });
+                }
+            }
+        };
+        deny.push(DirectoryDeny { declared, resolved });
+    }
+    Ok((deny, missing))
+}
+
+fn check_regular_filesystem_path(field: &str, path: &Path, linux: bool) -> Result<(), PolicyError> {
+    // Preparation may need to handle missing paths, including a managed
+    // scratch root. A successful resolution additionally catches aliases to /dev.
+    if linux
+        && (path.starts_with("/dev")
+            || physical_location(path).is_ok_and(|target| target.starts_with("/dev")))
+    {
+        return Err(invalid(format!(
+            "{field}: {} is in the reserved /dev tree",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn job_paths(
+    field: &str,
+    input: &[String],
+    backend: &str,
+) -> Result<BTreeSet<PathBuf>, PolicyError> {
+    let linux = backend == "linux.process" || (backend == "auto" && cfg!(target_os = "linux"));
+    checked_set(field, input, |text| {
+        !text.starts_with("${") && v1::valid_backend_path(text, backend)
+    })?
+    .into_iter()
+    .map(|path| {
+        let path = PathBuf::from(path);
+        check_regular_filesystem_path(field, &path, linux)?;
+        Ok(path)
+    })
+    .collect()
+}
+
+struct Bindings<'a> {
+    context: &'a CompileContext,
+    scratch: PathBuf,
+}
+
+enum TaskDirectory<'a> {
+    Literal(&'a Path),
+    Expression(&'a str),
+}
+
+impl<'a> Bindings<'a> {
+    fn for_task(
+        document: &PolicyDocumentV1,
+        context: &'a CompileContext,
+        cwd: &TaskDirectory<'_>,
+    ) -> Result<Self, PolicyError> {
+        let uses_tmp = binding_names(document).contains(&"SANDBOX_TMP")
+            || matches!(cwd, TaskDirectory::Expression(text) if variable_path(text).is_some_and(|(name, _)| name == "SANDBOX_TMP"));
+        let scratch = if uses_tmp {
+            let directory = if context.job_scratch.as_os_str().is_empty() {
+                std::env::temp_dir()
+            } else {
+                context.job_scratch.clone()
+            };
+            let directory = canonical(&directory)?;
+            directory.join(format!("hypershell-{}", random_id()))
+        } else {
+            PathBuf::new()
+        };
+        Ok(Self { context, scratch })
+    }
+
+    fn binding(&self, name: &str) -> Result<&Path, PolicyError> {
+        let path = match name {
+            "WORKSPACE" => &self.context.workspace,
+            "AGENT_ROOT" => &self.context.agent_root,
+            "SANDBOX_TMP" => &self.scratch,
+            _ => return Err(invalid(format!("unknown trusted binding {name}"))),
+        };
+        if path.as_os_str().is_empty() {
+            return Err(invalid(format!(
+                "task context is missing trusted binding ${{{name}}}"
+            )));
+        }
+        if !path.is_absolute()
+            || !path.components().all(|part| {
+                matches!(
+                    part,
+                    Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+                )
+            })
+        {
+            return Err(invalid(format!(
+                "trusted binding {name} must be an absolute normalized directory"
+            )));
+        }
+        if name != "SANDBOX_TMP" && !path.is_dir() {
+            return Err(invalid(format!(
+                "trusted binding {name} must name an existing directory"
+            )));
+        }
+        Ok(path)
+    }
+
+    fn path(&self, text: &str) -> Result<PathBuf, PolicyError> {
+        if let Some((name, tail)) = variable_path(text) {
+            let base = self.binding(name)?;
+            if tail.is_empty() {
+                Ok(base.to_owned())
+            } else {
+                Ok(base.join(tail.trim_start_matches('/')))
+            }
+        } else {
+            Ok(PathBuf::from(text))
+        }
+    }
+
+    fn environment(&self, text: &str) -> Result<OsString, PolicyError> {
+        let mut rendered = OsString::new();
+        for part in environment_tokens(text) {
+            match part {
+                EnvPart::Text(text) => rendered.push(text),
+                EnvPart::Variable(name) => rendered.push(self.binding(name)?),
+            }
+        }
+        Ok(rendered)
+    }
+}
+
+pub(super) fn active_bindings(document: &PolicyDocumentV1) -> Vec<&'static str> {
+    let mut bindings = binding_names(document);
+    if let Some((name, _)) = variable_path(&document.identity.working_directory) {
+        bindings.insert(name);
+    }
+    v1::PATH_VARIABLES
+        .iter()
+        .copied()
+        .filter(|name| bindings.contains(name))
+        .collect()
+}
+
+fn binding_names(document: &PolicyDocumentV1) -> BTreeSet<&str> {
+    let paths = document
+        .filesystem
+        .read_only
+        .iter()
+        .chain(&document.filesystem.read_only_if_exists)
+        .chain(&document.filesystem.read_write)
+        .chain(&document.filesystem.deny);
+    let mut bindings: BTreeSet<&str> = paths
+        .filter_map(|text| variable_path(text).map(|(name, _)| name))
+        .collect();
+    for part in document
+        .identity
+        .environment
+        .values()
+        .flat_map(|text| environment_tokens(text))
+    {
+        if let EnvPart::Variable(name) = part {
+            bindings.insert(name);
+        }
+    }
+    bindings
+}
+
+fn variable_path(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("${")?.split_once('}')
+}
+
+enum EnvPart<'a> {
+    Text(&'a str),
+    Variable(&'a str),
+}
+
+fn environment_tokens(mut input: &str) -> impl Iterator<Item = EnvPart<'_>> {
+    std::iter::from_fn(move || {
+        if input.is_empty() {
+            return None;
+        }
+        if let Some(rest) = input.strip_prefix("$${") {
+            if let Some((name, _)) = rest.split_once('}') {
+                if v1::PATH_VARIABLES.contains(&name) {
+                    let len = name.len() + 4;
+                    let text = &input[1..len];
+                    input = &input[len..];
+                    return Some(EnvPart::Text(text));
+                }
+            }
+        }
+        if let Some((name, rest)) = variable_path(input) {
+            if v1::PATH_VARIABLES.contains(&name) {
+                input = rest;
+                return Some(EnvPart::Variable(name));
+            }
+        }
+        let next = input.as_bytes()[1..]
+            .iter()
+            .position(|byte| *byte == b'$')
+            .map_or(input.len(), |index| index + 1);
+        let text = &input[..next];
+        input = &input[next..];
+        Some(EnvPart::Text(text))
+    })
+}
+
+/// A process-local label for registration and exclusive resource names.
+pub(crate) fn random_id() -> String {
+    let left = RandomState::new().hash_one(0_u8);
+    let right = RandomState::new().hash_one(1_u8);
+    format!("{left:016x}{right:016x}")
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, PolicyError> {
+    fs::canonicalize(path).map_err(|source| PolicyError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Resolve an existing ancestor when checking that a Job narrows a grant.
+fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+                Ok(physical_location(parent)?.join(leaf))
+            } else {
+                Err(PolicyError::Io {
+                    path: path.to_owned(),
+                    source,
+                })
+            }
+        }
+        Err(source) => Err(PolicyError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn unsupported(message: impl Into<String>) -> PolicyError {
+    PolicyError::Unsupported(message.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn windows_profile_supplies_mxc_startup_environment() {
+        let compiler = PolicyCompiler {
+            environment: BTreeMap::from([
+                ("SYSTEMROOT".into(), r"C:\Windows".into()),
+                ("LOCALAPPDATA".into(), r"C:\HostLocalAppData".into()),
+            ]),
+            ..PolicyCompiler::new(None)
+        };
+        let temp = std::env::temp_dir();
+        let context = CompileContext {
+            workspace: temp.clone(),
+            job_scratch: temp,
+            agent_root: PathBuf::new(),
+            uid: 0,
+        };
+        let profile = include_str!("../../../../profiles/windows/tool-execution.toml");
+        let declaration = PolicyDeclaration::parse(profile).unwrap();
+        let snapshot = compiler
+            .prepare(
+                DEFAULT_PROFILE,
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap();
+        let task = snapshot.task_policy().unwrap();
+
+        assert_eq!(
+            task.inherited_environment,
+            BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())])
+        );
+        let scratch = snapshot.job_scratch_root().as_os_str();
+        for name in ["LOCALAPPDATA", "TEMP", "TMP"] {
+            assert_eq!(
+                task.environment
+                    .get(OsStr::new(name))
+                    .map(OsString::as_os_str),
+                Some(scratch)
+            );
+        }
+    }
+}

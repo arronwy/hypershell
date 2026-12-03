@@ -1,0 +1,57 @@
+# Hypershell CLI
+
+## 检查配置和本机能力
+
+```bash
+work="$(mktemp -d)"
+hypershell policy check python-code --json
+hypershell check --probe-only --json
+hypershell policy explain python-code --workspace "$work" --json
+hypershell backend capabilities --profile python-code --workspace "$work" --json
+```
+
+`policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --profile` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。
+
+`profile list` 列出内置和用户 registry Profile（同名时用户副本优先于内置，`profile init NAME` 即以同名个性化内置模板）。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH] [--agent-root ABSOLUTE_PATH]` 创建完整 v1 文件。`--agent-root` 把模板的 `${AGENT_ROOT}` 占位符（agent 服务与配置树）钉成字面路径，省略时若模板的 `metadata.agent_root`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定；`--workspace` 把任务目录 `${WORKSPACE}` 也钉死，否则它在运行时绑定（默认为启动目录）。均不可用时保持占位符并打印说明。 `profile validate` 走相同声明校验。
+
+## 运行命令
+
+```bash
+hypershell run --profile python-code --workspace "$work" -- /bin/echo hello
+hypershell run /bin/echo hello
+hypershell run --profile ./my-policy.toml --workspace "$work" \
+  --timeout-ms 2000 --max-output-bytes 65536 -- python3 task.py
+```
+
+`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。
+
+Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。Linux 的设备视图准备警告也会出现在运行报告中，实际安装后的设备警告可在 `run` 的 stderr 查看。
+
+Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`；或在策略中声明 `execution.script_launch = "interpret"`，使脚本按其 shebang 解释器启动（详见 [策略文档](policy.md)）。
+
+Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup v2 用户委托。Linux 载荷退出后，CLI 回放有界 stdout/stderr。终止信号交由 Runtime 转发和回收。[cgroup 委托](cgroup-delegate.md)
+
+`run` 将载荷的非零退出码或运行终止原因写到 stderr。JSONL 审计默认关闭，可通过 `--audit-log PATH` 为 `run`、`check` 或 `check --probe-only` 启用。[审计文件](audit.md)
+
+| 情况 | 退出码 |
+|---|---|
+| 载荷正常退出 | 原退出码 |
+| 信号终止 | 128 + 信号编号 |
+| 任务超时 | 124 |
+| 运行基础设施、输出预算或回收错误 | 125 |
+| 策略拒绝、后端不支持或执行权限拒绝 | 126 |
+| 命令不存在 | 127 |
+| CLI 参数错误 | 2 |
+
+`serve --stdio` 提供 SDK 使用的 [proto=3 服务](protocol.md)。 `learn` 在 Linux 从可信命令生成完整的人工审阅草稿，见 [learn](learn.md)。
+
+### Windows 可执行文件查找
+
+在 Windows MXC 上，`run -- powershell.exe ...` 这类裸命令按 Win32 的原生顺序查找入口程序。搜索范围包括启动器继承的 `PATH`，因此同一个裸命令在终端和服务中可能得到不同结果。Profile 的 `identity.environment.PATH` 随任务环境传给目标进程，供任务启动后的命令查找使用。 [Win32 搜索规则](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+
+需要稳定启动同一个可执行文件时，传入它的绝对路径。下例使用系统自带的 Windows PowerShell 5.1 和一个已存在的本地盘工作区 `C:\work`。
+
+```powershell
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+hypershell run --profile windows-tool-execution --workspace 'C:\work' -- $powershell -NoProfile -NonInteractive -Command 'Get-ChildItem'
+```
