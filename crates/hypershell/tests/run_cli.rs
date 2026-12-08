@@ -318,6 +318,144 @@ fn successful_and_nonzero_workload_exit_codes_are_preserved() {
 }
 
 #[test]
+fn exec_rules_reject_before_sandbox_and_preserve_diagnostics() {
+    let fixture = Fixture::new();
+    let mut source: toml::Table = fs::read_to_string(&fixture.policy)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let exec_rules: toml::Table = r#"
+default = "deny"
+allowlist = [
+    ['/usr/bin/python3', '-S', '-c', 'import sys; print(sys.argv[1])', 'one argument'],
+    ['/usr/bin/python3', '-S', '-c', "import sys; print(open(sys.argv[1]).read(), end='')", '*'],
+]
+denylist = [['/bin/sh', '*']]
+"#
+    .parse()
+    .unwrap();
+    source.insert("exec_rules".into(), exec_rules.into());
+    fs::write(&fixture.policy, toml::to_string(&source).unwrap()).unwrap();
+    let audit = fixture.root.join("permission.jsonl");
+    let denied = fixture
+        .shell("printf unexpected > marker")
+        .output()
+        .unwrap();
+    code(&denied, 126);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("exec_rules.denylist[0]"));
+    assert!(!fixture.workspace.join("marker").exists());
+
+    let denied = fixture
+        .run_command()
+        .arg("--audit-log")
+        .arg(&audit)
+        .args([
+            "--",
+            "/usr/bin/python3",
+            "-S",
+            "-c",
+            "import sys; print(sys.argv[1])",
+            "one",
+            "argument",
+            "permission-test-secret",
+        ])
+        .output()
+        .unwrap();
+    code(&denied, 126);
+    let records = fs::read_to_string(audit).unwrap();
+    assert!(records.contains("exec_rules.default"), "{records}");
+    assert!(!records.contains("SandboxStarted"), "{records}");
+    assert!(!records.contains("permission-test-secret"), "{records}");
+
+    let probe = fixture
+        .command()
+        .args(["check", "--probe-only", "--json"])
+        .output()
+        .unwrap();
+    code(&probe, 0);
+    let report: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let details = &report["probe"]["details"];
+    if !["namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable"]
+        .iter()
+        .all(|key| details[*key] == true)
+    {
+        assert!(
+            std::env::var_os("HYPERSHELL_REQUIRE_RUN_CGROUP").is_none()
+                && std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none(),
+            "native CLI prerequisites unavailable: {details}"
+        );
+        eprintln!("SKIP positive command permission and diagnostic cases: {details}");
+        return;
+    }
+    let allowed = fixture
+        .run_command()
+        .args([
+            "--",
+            "/usr/bin/python3",
+            "-S",
+            "-c",
+            "import sys; print(sys.argv[1])",
+            "one argument",
+        ])
+        .output()
+        .unwrap();
+    code(&allowed, 0);
+    assert_eq!(allowed.stdout, b"one argument\n");
+
+    // Both reads match the same allowlist rule; filesystem grants still differ.
+    let inside = fixture.workspace.join("readable.txt");
+    let outside = fixture.root.join("private.txt");
+    let contents = b"command-rule filesystem fixture\n";
+    for path in [&inside, &outside] {
+        fs::write(path, contents).unwrap();
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+    let read = |path: &Path| {
+        fixture
+            .run_command()
+            .args([
+                "--",
+                "/usr/bin/python3",
+                "-S",
+                "-c",
+                "import sys; print(open(sys.argv[1]).read(), end='')",
+            ])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let readable = read(&inside);
+    code(&readable, 0);
+    assert_eq!(readable.stdout, contents);
+    let forbidden = read(&outside);
+    code(&forbidden, 1);
+    assert!(forbidden.stdout.is_empty(), "{forbidden:?}");
+    let stderr = String::from_utf8_lossy(&forbidden.stderr);
+    assert!(
+        stderr.contains("PermissionError") || stderr.contains("FileNotFoundError"),
+        "{stderr}"
+    );
+
+    let policy = fixture.policy.to_str().unwrap();
+    for args in [
+        ["check", "--profile", policy, "--json"],
+        ["policy", "explain", policy, "--json"],
+    ] {
+        let output = fixture
+            .command()
+            .args(args)
+            .arg("--workspace")
+            .arg(&fixture.workspace)
+            .output()
+            .unwrap();
+        code(&output, 0);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["policy_hash"].is_string(), "{report}");
+        assert_eq!(report["enforcement_installed"], false, "{report}");
+    }
+}
+
+#[test]
 fn missing_and_nonexecutable_commands_have_distinct_failure_codes() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();

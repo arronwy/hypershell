@@ -8,6 +8,7 @@ description = "Platform-neutral Hypershell policy declaration and schema"
 publish.workspace = true
 
 [dependencies]
+hypershell-exec-rules = { path = "../hypershell-exec-rules" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

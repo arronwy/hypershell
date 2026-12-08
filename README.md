@@ -21,6 +21,8 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
+Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
+
 The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
 
 ## Quick start

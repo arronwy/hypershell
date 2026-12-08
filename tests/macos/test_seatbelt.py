@@ -177,6 +177,48 @@ class SeatbeltTests(unittest.TestCase):
             self.assertEqual(client.request("job.list")["jobs"], [])
         self.assertFalse(Path(marker).exists())
 
+    def test_exec_rules_apply_to_native_stdio_tasks(self):
+        from hypershell import HypershellError
+        from hypershell.client import Client
+        from hypershell.result import Result
+
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        source = source.replace("[execution]", "[execution]\nallow_child_processes = false")
+        source = source.partition("\n[exec_rules]")[0] + (
+            "\n[exec_rules]\ndefault = 'deny'\n"
+            "allowlist = [['/bin/echo', 'one argument']]\n"
+        )
+
+        with Client(binary=RUNTIME) as client:
+            registered = client.request(
+                "policy.register", source=source, workspace=str(self.root)
+            )
+            policy = {
+                "instance_id": registered["instance_id"],
+                "generation": registered["generation"],
+            }
+            with self.assertRaises(HypershellError) as caught:
+                client.request(
+                    "job.run", **policy,
+                    argv=["/bin/sh", "-c", "printf unexpected > marker"],
+                )
+            self.assertEqual(caught.exception.code, "command_permission_denied")
+            self.assertEqual(caught.exception.exit_code, 126)
+            self.assertNotIn("job_id", caught.exception.details)
+            self.assertEqual(client.request("job.list")["jobs"], [])
+            self.assertFalse((self.root / "marker").exists())
+
+            started = client.request("job.run", **policy, argv=["/bin/echo", "one argument"])
+            for _ in range(10):
+                finished = client.request("job.wait", job_id=started["job_id"], timeout_ms=1000)
+                if finished["type"] == "job.done":
+                    break
+            else:
+                self.fail("allowed macOS command did not finish")
+            result = Result.from_wire(finished)
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(result.stdout, b"one argument\n")
+
     def test_sandbox_refuses_unsupported_isolation_and_closes_cleanly(self):
         from unittest.mock import patch
 

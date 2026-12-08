@@ -85,3 +85,8 @@ redact_secrets = true
 static_change = "recreate"
 dynamic_change = "new_generation"
 emergency_action = "terminate"
+
+[exec_rules]
+default = "allow"
+allowlist = []
+denylist = []

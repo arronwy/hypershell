@@ -5,6 +5,7 @@
 | 章节 | 当前 Linux 行为 |
 |---|---|
 | `version`、`metadata` | 严格校验、展示及声明摘要。显式填写名称、描述、标签、所有者 |
+| `exec_rules` | 可省略。对提交的命令参数做沙箱准备前的准入检查，三平台共用 |
 | `runtime` | 校验后端名称、候选顺序、最低隔离边界和必需控制。后端不足时拒绝执行 |
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
 | `filesystem` | 默认拒绝访问未被授权覆盖的宿主路径。通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径。设备通过独立的设备视图授权 |
@@ -32,6 +33,88 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
 | `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
+
+## 命令权限
+
+Linux、macOS 和 Windows 的内置默认 profile 都包含 `[exec_rules]`。初始配置是 `default = "allow"`，`allowlist` 和 `denylist` 均为空列表，原有沙箱约束照常生效。可用 `hypershell profile show default` 查看模板，或用 `hypershell profile init my-agent` 创建可编辑的副本。
+
+`[exec_rules]` 检查通过 CLI `run` 或 IPC `job.run` 提交的外层 `argv`。`[execution]` 继续配置任务的启动和运行选项。`allowlist` 和 `denylist` 里的每条规则必须是 TOML 字符串数组，程序名和各个参数分别占一个元素。Claude Code 的 `Bash(git push *)` 规则在 HyperShell 中写作 `["git", "push", "*"]`。
+
+下面的配置可以替换模板中的 `[exec_rules]`，将 `git status` 和 `git diff` 的参数模式列为允许规则。
+
+```toml
+[exec_rules]
+default = "deny"
+allowlist = [["git", "status", "*"], ["git", "diff", "*"]]
+denylist = [["git", "push", "*"]]
+```
+
+- 省略整张表时沿用原有沙箱行为。添加表后必须设置 `default`，取值为 `"allow"` 或 `"deny"`。省略的 `allowlist` 和 `denylist` 均视为空列表。
+- 规则匹配完整参数序列。普通字符串匹配一个参数，独立的 `"*"` 匹配零个或多个连续参数。任一 `denylist` 命中即拒绝，其次匹配 `allowlist`，都未命中则使用 `default`。因此 `default = "allow"` 适合只禁止指定命令，`default = "deny"` 适合只允许指定命令。
+- 按提交的 `argv` 匹配，不做 `PATH` 解析、别名展开或 Git 全局选项归一化。Linux 和 macOS 可按实际调用写 `git` 或 `/usr/bin/git`，Windows 可写 `git.exe` 或提交的绝对路径。带空格的单独参数仍是一个元素。实际可执行文件由后端按其启动规则确定。Windows 的 `denylist` 比较整个 `argv[0]` 时忽略 ASCII 大小写，`allowlist` 和其余参数继续逐字比较。匹配保留完整路径。
+
+> **配置提示：`default` 决定未命中名单时的动作，允许规则不能覆盖拒绝规则。**
+>
+> - **`default = "allow"` 不会因填写允许名单而变成白名单模式。** 例如 `allowlist = [["cp", "*"]]`、`denylist = [["rm", "*"]]` 时，`cp a.txt b.txt` 通过命令检查，`rm a.txt` 被拒绝，未命中两张名单的 `git status` 仍可通过。
+> - **`default = "deny"` 时，允许执行的命令需要命中允许名单。** 上例改为 `default = "deny"` 后，只有匹配 `cp` 允许规则的命令能通过。如果 `allowlist = []` 或省略该字段，所有受检查的命令都会被拒绝。
+> - **更具体的允许规则也不能覆盖拒绝。** 例如 `denylist = [["git", "*"]]` 与 `allowlist = [["git", "status", "*"]]` 同时存在时，`git status` 仍被拒绝。`denylist = [["*"]]` 会拒绝所有受检查的命令。
+> - **空名单可以使用，写错的配置不能加载。** `denylist = []` 表示没有拒绝规则；`denylist = [[]]` 包含一条没有任何参数的规则，会报错。`denylist = ["rm", "*"]` 也会报错，正确写法是 `denylist = [["rm", "*"]]`。添加 `[exec_rules]` 后漏写必填的 `default`，同样会报错。
+>
+> 使用无效配置执行 `hypershell run --profile ...` 时，会在启动目标命令前报错并以退出码 `126` 结束。可先用 `hypershell profile validate NAME_OR_PATH` 定位错误；校验失败同样返回 `126`。通过 `serve --stdio` 注册时，仅本次 `policy.register` 请求失败（`policy_invalid`），服务继续运行。错误配置不会被忽略，也不会自动换成放行策略。
+
+通过准入检查的命令继续进入沙箱。沙箱内的文件、网络和进程权限由平台后端约束。脚本内容和解释器内部命令由对应程序处理，IPC 的 Python `code`、`path` 和 `call` 继续按 Python 任务处理。接入 Agent 时，由可信宿主选择并绑定 profile，Agent 提交命令和参数。权限规则参与 `document_hash`，后端有效策略摘要继续使用后端约束。
+
+### Linux、macOS 和 Windows 配置示例
+
+下面的示例按参数匹配 `npm run`、`git commit`、最后一个参数为 `main` 的 Git 命令，以及直接调用的复制程序。`--help` 和 `--version` 规则匹配命令中的对应参数，实际行为由程序决定。拒绝名单匹配 `git push`、`rm` 及 Windows 示例中的对应程序名。未匹配的命令由 `default = "deny"` 拒绝。例如 `git push origin main` 同时匹配允许规则和拒绝规则，最终按拒绝规则处理。`["*", "--help", "*"]` 也匹配以 `--help` 结尾的命令，因为末尾的 `"*"` 可以匹配零个参数。
+
+`["git", "push", "*"]` 不匹配 `git --no-pager push origin main` 或 `/usr/bin/git push origin main`；`["rm", "*"]` 也不匹配 `/bin/rm a.txt`。未命中拒绝规则后仍检查 `allowlist` 和 `default`，并不直接放行。下面的 `["git", "*", "main"]` 会允许 `git --no-pager push origin main` 通过命令检查。若用 `["git", "*", "push", "*"]` 覆盖前置选项，仍需为实际提交的程序路径分别配置规则，且它也会匹配 `git branch push` 等参数序列。
+
+将对应平台的示例替换到完整 profile 的 `[exec_rules]` 表中，然后用 `hypershell profile validate NAME_OR_PATH` 校验配置。内置模板的两张名单默认均为空。
+
+#### Linux 和 macOS
+
+当实际提交的程序名是 `npm`、`git`、`cp` 和 `rm` 时，两平台使用相同写法。Linux 上如果 `npm` 入口是脚本，直接启动仍需满足 [Linux 脚本启动约束](cli.md#运行命令)。
+
+```toml
+[exec_rules]
+default = "deny"
+allowlist = [
+  ["npm", "run", "*"],
+  ["git", "commit", "*"],
+  ["git", "*", "main"],
+  ["*", "--version"],
+  ["*", "--help", "*"],
+  ["cp", "*"],
+]
+denylist = [
+  ["git", "push", "*"],
+  ["rm", "*"],
+]
+```
+
+#### Windows
+
+示例通过 `node.exe` 直接启动 npm 的 CLI 脚本。将示例路径换成实际提交的 `npm-cli.js` 路径，并使用实际提交的程序名或路径。TOML 单引号保留路径中的反斜杠，带空格的完整路径仍是一个参数。沙箱的文件系统策略也要允许访问相应的程序和脚本。
+
+`cp.exe` 和 `rm.exe` 规则适用于直接提交这两个外部工具的情况。PowerShell 的 `cp` 和 `rm` 分别是 `Copy-Item` 和 `Remove-Item` 的别名。通过 PowerShell 运行时，权限规则检查提交的 PowerShell 程序及其参数。
+
+```toml
+[exec_rules]
+default = "deny"
+allowlist = [
+  ["node.exe", 'C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js', "run", "*"],
+  ["git.exe", "commit", "*"],
+  ["git.exe", "*", "main"],
+  ["*", "--version"],
+  ["*", "--help", "*"],
+  ["cp.exe", "*"],
+]
+denylist = [
+  ["git.exe", "push", "*"],
+  ["rm.exe", "*"],
+]
+```
 
 ## 隔离视图
 

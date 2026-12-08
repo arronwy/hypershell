@@ -104,6 +104,40 @@ mod tests {
     }
 
     #[test]
+    fn exec_rules_preserve_legacy_profile_digests_and_hash_rules() {
+        for (source, baseline_digest) in [
+            (
+                include_str!("../../../profiles/python-code.toml"),
+                "919554d80b700ec3954f66de3eb66349c52b632e71a98d3b42b6e02941c3d537",
+            ),
+            (
+                include_str!("../../../profiles/macos/tool-execution.toml"),
+                "f9f005d50b25fadedd28821f10e87f5b57e65a5cc9a4b43f0c1797ad74da8816",
+            ),
+            (
+                include_str!("../../../profiles/windows/tool-execution.toml"),
+                "ecb716187490535942efe016643bd4a40983f5e46a70c9829685a84652fde63f",
+            ),
+        ] {
+            let mut table: toml::Table = source.parse().unwrap();
+            table.remove("exec_rules");
+            let source = toml::to_string(&table).unwrap();
+            let legacy = PolicyDocumentV1::parse(&source).unwrap();
+            assert_eq!(document_hash(&legacy).unwrap(), baseline_digest);
+
+            let configured = format!(
+                "{source}\n[exec_rules]\ndefault = \"deny\"\nallowlist = [[\"git\", \"status\"]]\n"
+            );
+            let allow_status = PolicyDocumentV1::parse(&configured).unwrap();
+            let allow_diff =
+                PolicyDocumentV1::parse(&configured.replace("\"status\"", "\"diff\"")).unwrap();
+            let configured_digest = document_hash(&allow_status).unwrap();
+            assert_ne!(configured_digest, baseline_digest);
+            assert_ne!(configured_digest, document_hash(&allow_diff).unwrap());
+        }
+    }
+
+    #[test]
     fn backend_preference_order_affects_document_digest() {
         let source = include_str!("../../../profiles/python-code.toml");
         let auto = source.replace("backend = \"linux.process\"", "backend = \"auto\"");

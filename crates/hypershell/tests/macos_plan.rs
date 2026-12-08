@@ -173,6 +173,66 @@ fn native_seatbelt_probe_reports_its_own_control_scope() {
 }
 
 #[test]
+fn exec_rules_gate_seatbelt_without_blocking_profile_diagnostics() {
+    let fixture = Fixture::new();
+    let workspace = fixture.0.join("workspace");
+    let profile = fixture.0.join("exec-rules.toml");
+    let mut source: toml::Table = include_str!("../../../profiles/macos/tool-execution.toml")
+        .replace("[execution]", "[execution]\nallow_child_processes = false")
+        .parse()
+        .unwrap();
+    let exec_rules: toml::Table = r#"
+default = "deny"
+allowlist = [['/bin/echo', 'one argument']]
+"#
+    .parse()
+    .unwrap();
+    source.insert("exec_rules".into(), exec_rules.into());
+    fs::write(&profile, toml::to_string(&source).unwrap()).unwrap();
+
+    for (arguments, expected) in [
+        (&["/bin/echo", "one argument"][..], 0),
+        (&["/bin/echo", "one", "argument"][..], 126),
+    ] {
+        let output = fixture
+            .cli()
+            .args(["run", "--workspace"])
+            .arg(&workspace)
+            .arg("--profile")
+            .arg(&profile)
+            .arg("--")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        if expected == 0 {
+            assert_eq!(output.stdout, b"one argument\n");
+        } else {
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("command permission"));
+        }
+    }
+
+    let policy = profile.to_str().unwrap();
+    for args in [
+        ["check", "--profile", policy, "--json"],
+        ["policy", "explain", policy, "--json"],
+    ] {
+        let output = fixture
+            .cli()
+            .args(args)
+            .arg("--workspace")
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = json(&output);
+        assert!(report["policy_hash"].is_string(), "{report}");
+        assert_eq!(report["enforcement_installed"], false, "{report}");
+    }
+}
+
+#[test]
 fn v1_check_validates_declaration_without_preparing_seatbelt() {
     let fixture = Fixture::new();
     let policy = fixture.0.join("seatbelt.toml");

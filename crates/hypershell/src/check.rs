@@ -7,7 +7,7 @@ use crate::{
 };
 use hypershell_core::{
     audit::{AuditEvent, Context},
-    execution::{ExecutionBackend, JobSpec},
+    execution::ExecutionError,
 };
 use serde_json::{json, Value};
 use std::{
@@ -60,25 +60,20 @@ fn check_inner(
     };
     let (runtime, descriptor, probe) = platform::runtime_for(&snapshot)?;
     let mut audit = Audit::new(audit_log)?;
-    let job = JobSpec::new(
-        Arc::clone(&snapshot),
-        [snapshot.declaration().preparation_entry()],
-    );
-    let (hash, preparation, error, status) = match runtime.prepare(&job) {
-        Ok(prepared) => {
-            let id = prepared.id();
-            let hash = prepared.policy_hash().to_owned();
-            let preparation = prepared.enforcement_report().clone();
-            prepared.discard().map_err(io::Error::other)?;
+    let (hash, preparation, error, status) = match runtime.inspect_policy(Arc::clone(&snapshot)) {
+        Ok(diagnostics) => {
+            let hash = diagnostics.policy_hash;
+            let preparation = diagnostics.enforcement;
             audit.policy(
                 "policy_check",
                 &snapshot,
                 &probe,
-                Some((&preparation, &hash, id)),
+                Some((&preparation, &hash, diagnostics.job_id)),
                 None,
             )?;
             (Some(hash), Some(preparation), None, ExitCode::SUCCESS)
         }
+        Err(ExecutionError::InspectionCleanup(error)) => return Err(error),
         Err(error) => {
             let message = error.to_string();
             audit.policy("policy_check", &snapshot, &probe, None, Some(&message))?;

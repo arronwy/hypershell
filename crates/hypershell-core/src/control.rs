@@ -607,10 +607,10 @@ fn unknown_job(id: u64) -> Response {
 fn execution_error(id: u64, error: &ExecutionError) -> Response {
     Response::error(
         Some(id),
-        if matches!(error, ExecutionError::Unsupported(_)) {
-            "policy_unsupported"
-        } else {
-            "execution_failed"
+        match error {
+            ExecutionError::Unsupported(_) => "policy_unsupported",
+            ExecutionError::CommandPermissionDenied { .. } => "command_permission_denied",
+            _ => "execution_failed",
         },
         error.to_string(),
         error.exit_code(),

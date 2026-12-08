@@ -400,6 +400,13 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
     assert!(!text.contains("extends"), "{text}");
     assert!(fixture.validate("scaffold").status.success());
 
+    let profile: toml::Value = toml::from_str(&text).unwrap();
+    let exec_rules = &profile["exec_rules"];
+    assert_eq!(exec_rules["default"].as_str(), Some("allow"));
+    for list in ["allowlist", "denylist"] {
+        assert!(exec_rules[list].as_array().unwrap().is_empty(), "{text}");
+    }
+
     // A built-in name may be shadowed only by a copy of itself.
     assert!(fixture
         .run(&["profile", "init", "python-code"])

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hypershell_core::{
-    execution::{ExecutionBackend, JobSpec},
+    execution::ExecutionError,
     policy::{v1::DevicesDefault, PolicyDeclaration, PolicyError},
 };
 use serde::Serialize;
@@ -209,32 +209,19 @@ fn explain_preparation(
     report["native_backend"] = json!(descriptor);
     report["probe"] = json!(probe);
 
-    // Compile and discard a normal noninteractive job plan without launching
-    // it. Some backends validate its executable as part of preparation.
-    let argv = [declaration.document().preparation_entry()];
-    report["preparation_argv"] = json!(argv);
-    let prepared = runtime.prepare(&JobSpec::new(Arc::new(snapshot), argv));
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            runtime
-                .shutdown()
-                .map_err(|error| (125, error.to_string()))?;
-            return Err((error.exit_code() as u8, error.to_string()));
-        }
-    };
-    let hash = prepared.policy_hash().to_owned();
-    let details = prepared.enforcement_report().clone();
-    let discarded = prepared.discard();
+    report["preparation_argv"] = json!([declaration.document().preparation_entry()]);
+    let diagnostics = runtime.inspect_policy(Arc::new(snapshot));
     let shutdown = runtime.shutdown();
-    discarded
-        .and(shutdown)
-        .map_err(|error| (125, error.to_string()))?;
-    report["backend"] = json!(details.backend);
-    report["preparation"] = json!(details);
+    if let Err(ExecutionError::InspectionCleanup(error)) = &diagnostics {
+        return Err((125, error.to_string()));
+    }
+    shutdown.map_err(|error| (125, error.to_string()))?;
+    let diagnostics = diagnostics.map_err(|error| (error.exit_code() as u8, error.to_string()))?;
+    report["backend"] = json!(diagnostics.enforcement.backend);
+    report["preparation"] = json!(diagnostics.enforcement);
     report["task_context"] = json!("bound");
     report["execution"] = json!("prepared");
-    report["policy_hash"] = json!(hash);
+    report["policy_hash"] = json!(diagnostics.policy_hash);
     Ok(())
 }
 

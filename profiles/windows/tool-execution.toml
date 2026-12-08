@@ -55,3 +55,8 @@ stderr_max = "1MiB"
 
 [execution]
 process_model = "fresh"
+
+[exec_rules]
+default = "allow"
+allowlist = []
+denylist = []
