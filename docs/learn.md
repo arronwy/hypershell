@@ -4,6 +4,10 @@
 hypershell learn --output FILE [--timeout SECONDS] [--] CMD [ARG...]
 ```
 
+Requires `/usr/bin/strace` >= 6.6. `learn` checks for the `--kill-on-exit`
+option (added in strace 6.6) before reserving the output file or starting the
+command; an older tracer returns 125 with no command side effects.
+
 ## 运行前需要理解的边界
 
 **学习命令在当前用户权限下非隔离执行。只对已经信任的命令使用。** CLI 在执行前向 stderr 输出 `LEARNING RUN IS UNCONFINED` 警告。学习过程不安装 Landlock、seccomp 或私有 cgroup；被观测命令仍可读取宿主秘密、联网或修改宿主文件。不要用它探测不可信生成代码，也不要将 root 学习当作普通用户的权限证明。

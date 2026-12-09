@@ -837,7 +837,7 @@ const LEARN_HELP: &str = concat!(
     "\n",
     "Trace a trusted command on the host without sandboxing and draft a policy\n",
     "for manual review. The draft never enables observed permissions. Requires\n",
-    "/usr/bin/strace; refuses an existing output file.\n",
+    "/usr/bin/strace >= 6.6 (--kill-on-exit); refuses an existing output file.\n",
     "\n",
     "Options:\n",
     "      --output PATH            Draft destination; must not exist (required)\n",

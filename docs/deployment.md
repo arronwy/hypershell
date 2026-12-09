@@ -22,8 +22,10 @@ these dependencies; package names differ on other distributions.
 A normal `python3 -m venv .venv` bootstraps pip, so a separate system
 `python3-pip` package is not required for the documented virtualenv workflow.
 See Python's [venv documentation](https://docs.python.org/3/library/venv.html).
-The current build does not require `pkg-config`. `/usr/bin/strace` is required
-for `learn` and tests that exercise it, not for ordinary sandbox execution.
+The current build does not require `pkg-config`. `/usr/bin/strace` >= 6.6 is
+required for `learn` and tests that exercise it, not for ordinary sandbox
+execution. `learn` needs the `--kill-on-exit` option added in strace 6.6;
+older releases are rejected before the command runs.
 
 For manual Linux Cargo builds, keep the README's `RUST_HOST` and linker `PATH`
 setup. `.cargo/config.toml` selects `rust-lld` by name. The release script finds
