@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -408,10 +409,11 @@ pub fn init(
         (workspace, agent_root) => {
             let mut source = source.clone();
             if let Some(path) = workspace {
-                source = source.replace("${WORKSPACE}", &path.to_string_lossy());
+                source = source.replace("${WORKSPACE}", &escape_binding_path(path, "--workspace")?);
             }
             if let Some(path) = agent_root {
-                source = source.replace("${AGENT_ROOT}", &path.to_string_lossy());
+                source =
+                    source.replace("${AGENT_ROOT}", &escape_binding_path(path, "--agent-root")?);
             }
             source
         }
@@ -481,13 +483,53 @@ fn expand_home(hint: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join(rest))
 }
 
+/// Escape a trusted binding path for insertion inside a TOML basic string.
+///
+/// `profile init` replaces `${WORKSPACE}`/`${AGENT_ROOT}` textually so every
+/// occurrence (including the commented template options) keeps its source
+/// formatting. The inserted bytes must therefore be TOML string content, not
+/// TOML source: a backslash in a Linux path is a literal backslash, not the
+/// start of `\t`/`\u` escape, and a quote must not close the value early.
+fn escape_binding_path(path: &Path, flag: &str) -> Result<String, Error> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| Error::Rejected(format!("profile init {flag} requires a UTF-8 path")))?;
+    if text.contains('\0') {
+        return Err(Error::Rejected(format!(
+            "profile init {flag} cannot contain NUL"
+        )));
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\r' => escaped.push_str("\\r"),
+            character if character.is_control() => {
+                write!(escaped, "\\u{:04X}", character as u32)
+                    .expect("writing to a String cannot fail");
+            }
+            character => escaped.push(character),
+        }
+    }
+    Ok(escaped)
+}
+
 fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Error> {
     PolicyDeclaration::parse(source)?;
-    let mut document: toml::Value = toml::from_str(source)
+    // Keep the template's comments and layout: parse into an editable document
+    // and change only the metadata.name value node. A full parse/serialize
+    // round-trip would silently drop every comment, including the documented
+    // HERMES_HOME option and the agent-gateway warning in the header.
+    let mut document: toml_edit::DocumentMut = source
+        .parse()
         .map_err(|error| Error::Rejected(format!("cannot parse source profile TOML: {error}")))?;
-    document["metadata"]["name"] = toml::Value::String(name.to_owned());
-    let mut rendered = toml::to_string(&document)
-        .map_err(|error| Error::Rejected(format!("cannot serialize profile TOML: {error}")))?;
+    document["metadata"]["name"] = toml_edit::value(name);
+    let mut rendered = document.to_string();
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
