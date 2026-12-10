@@ -16,7 +16,8 @@ use std::{
 };
 
 const TREE: &str = r#"
-import os, pathlib, time
+import os, pathlib, signal, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 if os.fork() == 0:
     if os.fork() == 0:
         pathlib.Path('grandchild.pending').write_text(str(os.getpid()))
@@ -89,7 +90,8 @@ fn inherited_jobs_reap_double_forks_without_touching_other_children() {
                     TaskSignal::Interrupt
                 };
                 runtime.signal(&handle, signal).unwrap();
-                // Python handles SIGINT as KeyboardInterrupt and exits 130.
+                // The fixture installs SIG_DFL for SIGINT so the workload is
+                // actually terminated by the signal instead of raising KeyboardInterrupt.
                 if stop == "terminate" {
                     TerminationReason::Signaled {
                         signal: libc::SIGTERM,
