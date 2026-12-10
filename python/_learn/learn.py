@@ -37,6 +37,9 @@ WARNING = (
     "WARNING: LEARNING RUN IS UNCONFINED; trusted commands only. "
     "The draft requires manual review and is never activated automatically."
 )
+STRACE = "/usr/bin/strace"
+MIN_STRACE = "6.6"
+STRACE_HELP_TIMEOUT = 5
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _PRCTL = _LIBC.prctl
 _PRCTL.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
@@ -429,7 +432,44 @@ def cleanup(process):
         time.sleep(0.01)
 
 
+def require_strace(path=None):
+    """Fail closed unless the tracer advertises the EXITKILL option.
+
+    strace 6.6 added --kill-on-exit, which makes PTRACE_O_EXITKILL mandatory
+    for every tracee. Older releases reject the option and would otherwise
+    leave a detached tracee alive if the collector dies. Detect the capability
+    from the help output so an unsupported tracer never reaches the command.
+    """
+    path = STRACE if path is None else path
+    try:
+        result = subprocess.run(
+            [path, "--kill-on-exit", "-h"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=STRACE_HELP_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        raise LearnError(
+            "{} is missing; strace >= {} with --kill-on-exit is required".format(path, MIN_STRACE)
+        ) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LearnError(
+            "cannot probe {}; strace >= {} with --kill-on-exit is required: {}".format(
+                path, MIN_STRACE, error
+            )
+        ) from error
+    if result.returncode != 0 or b"--kill-on-exit" not in result.stdout:
+        raise LearnError(
+            "{} does not support --kill-on-exit; strace >= {} is required".format(path, MIN_STRACE)
+        )
+
+
 def collect(command, timeout, stopped):
+    # Fail closed before creating the trace directory or starting the tracer:
+    # an unsupported strace must not run the user's trusted command.
+    require_strace(STRACE)
     enable_subreaper()
     with tempfile.TemporaryDirectory(prefix="hypershell-learn-") as temporary:
         directory = Path(temporary)
@@ -447,7 +487,7 @@ def collect(command, timeout, stopped):
             with selectors.DefaultSelector() as selector, trace.open("xb") as sink:
                 os.chmod(trace, 0o600)
                 process = subprocess.Popen(
-                    ["/usr/bin/strace", "-f", "--kill-on-exit", "-qq", "-yy", "-xx", "-s", "4096",
+                    [STRACE, "-f", "--kill-on-exit", "-qq", "-yy", "-xx", "-s", "4096",
                      "-e", "trace=" + ",".join(sorted(CALLS)), "-e", "signal=none",
                      "-o", str(fifo), "--", *command],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

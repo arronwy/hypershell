@@ -407,6 +407,44 @@ def real_strace():
         if os.environ.get("HYPERSHELL_REQUIRE_LEARN_TESTS") == "1":
             pytest.fail("required real strace collector tests unavailable")
         pytest.skip("real Linux strace collector unavailable")
+    try:
+        learn.require_strace()
+    except learn.LearnError as error:
+        if os.environ.get("HYPERSHELL_REQUIRE_LEARN_TESTS") == "1":
+            pytest.fail(str(error))
+        pytest.skip(str(error))
+
+
+def fake_strace(tmp_path, supports_kill_on_exit):
+    path = tmp_path / "strace"
+    option = "  --kill-on-exit  kill tracees on exit" if supports_kill_on_exit else "  -f  follow forks"
+    path.write_text("#!/bin/sh\nprintf '%s\\n' '" + option + "'\n", encoding="ascii")
+    path.chmod(0o755)
+    return path
+
+
+def test_require_strace_rejects_a_tracer_without_kill_on_exit(tmp_path):
+    supported = fake_strace(tmp_path, True)
+    assert learn.require_strace(str(supported)) is None
+
+    old = fake_strace(tmp_path, False)
+    with pytest.raises(learn.LearnError, match="6.6"):
+        learn.require_strace(str(old))
+
+
+def test_unsupported_strace_never_runs_the_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(learn, "STRACE", str(fake_strace(tmp_path, False)))
+    marker = tmp_path / "ran"
+    output = tmp_path / "draft.toml"
+    status = learn.main([
+        "--baseline", BASELINE,
+        "--output", str(output),
+        "--",
+        "/bin/sh", "-c", "touch " + str(marker),
+    ])
+    assert status == 125
+    assert not marker.exists()
+    assert not output.exists()
 
 
 def scaled_timeout(seconds):

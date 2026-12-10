@@ -101,8 +101,25 @@ fn strace() -> bool {
     );
     if !present {
         eprintln!("SKIP reason=/usr/bin/strace unavailable for learn integration");
+        return false;
     }
-    present
+    // strace 6.6 added --kill-on-exit. Older releases cannot provide the
+    // collector's EXITKILL teardown contract, and learn now rejects them
+    // before running the command, so these integration tests must skip too.
+    let output = Command::new("/usr/bin/strace").arg("-h").output();
+    let supported = output.is_ok_and(|output| {
+        let help = [output.stdout, output.stderr].concat();
+        help.windows(b"--kill-on-exit".len())
+            .any(|window| window == b"--kill-on-exit")
+    });
+    assert!(
+        supported || std::env::var_os("HYPERSHELL_REQUIRE_LEARN_TESTS").is_none(),
+        "required learn integration tests need /usr/bin/strace >= 6.6"
+    );
+    if !supported {
+        eprintln!("SKIP reason=/usr/bin/strace lacks --kill-on-exit (needs >= 6.6)");
+    }
+    supported
 }
 
 fn code(output: &Output, expected: i32) {
