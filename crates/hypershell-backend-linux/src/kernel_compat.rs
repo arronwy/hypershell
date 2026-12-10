@@ -304,14 +304,17 @@ fn decode_child_mount_path(path: &mut [u8], len: usize) -> Result<&CStr, i32> {
 /// The caller has attached this clone in a private mount namespace. No payload
 /// exists yet. Tighten each mounted descendant, using descriptors rather than
 /// source pathnames. A truncated mount table is a hard failure, not partial RO.
+/// Unlike mount_setattr, remounts are not atomic across the tree. Each mount's
+/// existing restrictions are preserved and read back; any failure aborts setup
+/// before exec, so the workload never sees a partially protected tree.
 pub(crate) unsafe fn attributes(fd: RawFd, attrs: u64, flags: u32) -> Result<(), i32> {
-    if !legacy_mounts() || flags & !(0x1000 | 0x8000) != 0 {
+    if !legacy_mounts() || flags & !((libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as u32) != 0 {
         return Err(libc::ENOSYS);
     }
     unsafe {
         remount_one(fd, attrs)?;
     }
-    if flags & 0x8000 == 0 {
+    if flags & libc::AT_RECURSIVE as u32 == 0 {
         return Ok(());
     }
     let mut p = [0_u8; 64];

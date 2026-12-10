@@ -44,6 +44,8 @@
 
 只添加工作负载实际需要的调用。
 
+显式放行不保证调用成功，内核仍检查调用方身份和 capabilities。`setfsuid`、`setfsgid` 的内核接口在成功或权限检查失败时都返回原文件访问身份；验证是否改变身份须再次读取实际值，不能套用 `setuid` 的 `EPERM` 判断。默认 Seccomp 拒绝仍按配置的拒绝动作处理。
+
 | 类别 | 支持的名称 |
 |---|---|
 | 用户身份 | `setuid`、`setreuid`、`setresuid`、`setfsuid` |
