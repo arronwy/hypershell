@@ -459,11 +459,7 @@ impl PreparedTask for Prepared {
             }
         }
         let cleanup_completed = drained.is_ok() && remove_scratch(&self.scratch).is_ok();
-        let exit_code = match reason {
-            TerminationReason::Exited { code } => code,
-            TerminationReason::Timeout => 124,
-            _ => 125,
-        };
+        let exit_code = reason.lifecycle_exit_code();
         Ok(TaskOutcome {
             pid,
             reason,

@@ -124,6 +124,20 @@ pub enum TerminationReason {
 }
 
 impl TerminationReason {
+    /// Exit status shared by the platform backends and the lifecycle contract.
+    ///
+    /// Cancellation is `128 + SIGKILL` (137), timeout is 124, a normal payload
+    /// exit passes through, and every infrastructure or limit failure is 125.
+    pub fn lifecycle_exit_code(&self) -> i32 {
+        const KILLED_EXIT_CODE: i32 = 128 + 9; // SIGKILL on Windows and Unix.
+        match self {
+            Self::Exited { code } => *code,
+            Self::Timeout => 124,
+            Self::Killed | Self::Revoked => KILLED_EXIT_CODE,
+            _ => 125,
+        }
+    }
+
     fn state(&self) -> JobState {
         match self {
             Self::Exited { .. } | Self::Signaled { .. } => JobState::Exited,
@@ -755,4 +769,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminationReason;
+
+    #[test]
+    fn lifecycle_exit_codes_match_the_documented_contract() {
+        assert_eq!(
+            TerminationReason::Exited { code: 0 }.lifecycle_exit_code(),
+            0
+        );
+        assert_eq!(
+            TerminationReason::Exited { code: 42 }.lifecycle_exit_code(),
+            42
+        );
+        assert_eq!(TerminationReason::Timeout.lifecycle_exit_code(), 124);
+        assert_eq!(TerminationReason::Killed.lifecycle_exit_code(), 137);
+        assert_eq!(TerminationReason::Revoked.lifecycle_exit_code(), 137);
+
+        for reason in [
+            TerminationReason::CpuLimit,
+            TerminationReason::Oom,
+            TerminationReason::OutputLimit,
+            TerminationReason::RuntimeError {
+                message: "launcher failed".into(),
+            },
+            TerminationReason::Denied {
+                mechanism: "policy".into(),
+            },
+        ] {
+            assert_eq!(reason.lifecycle_exit_code(), 125, "{reason:?}");
+        }
+    }
 }
