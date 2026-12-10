@@ -2,7 +2,7 @@
 
 ## 继承宿主网络
 
-内置 profile 省略 `[network]`。任务沿用启动器的网络，Hypershell 不额外限制 DNS、入站、出站或 Unix socket。宿主的路由、防火墙和进程权限继续生效。通过文件路径访问 Unix socket、读取 DNS 配置或加载 CA 证书仍需相应的文件系统授权。依赖宿主解析器配置的 Linux 程序通常需要读取 `/etc/resolv.conf`。
+内置 profile 省略 `[network]`，任务沿用启动器的网络。宿主的路由、防火墙和进程权限继续生效。Linux profile 可另外声明 [socket 创建限制](linux-seccomp.md#socket-创建限制)。通过文件路径访问 Unix socket、读取 DNS 配置或加载 CA 证书仍需相应的文件系统授权。依赖宿主解析器配置的 Linux 程序通常需要读取 `/etc/resolv.conf`。
 
 ## 显式离线策略
 

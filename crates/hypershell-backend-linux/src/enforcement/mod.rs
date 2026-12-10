@@ -84,6 +84,8 @@ pub enum Stage {
     Credentials,
     Capabilities,
     ResourceLimits,
+    /// Creating/mounting the private procfs view, before dropping capabilities.
+    ProcfsMount,
 }
 
 impl Stage {
@@ -109,6 +111,7 @@ impl Stage {
             18 => Self::Credentials,
             19 => Self::Capabilities,
             20 => Self::ResourceLimits,
+            21 => Self::ProcfsMount,
             _ => return None,
         })
     }

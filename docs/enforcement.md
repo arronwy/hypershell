@@ -17,17 +17,21 @@ let result = Launcher::new()?.execute(plan)?;
 
 当前支持 plain/scratch、host/private tmp、v1 继承宿主网络或显式离线网络，以及非交互或私有 PTY 计划。见 [文件系统后端](filesystem.md)、[网络边界](network.md)和 [PTY](pty.md)。已接入 memory/pids 硬限制。见 [cgroup 委托与限额](cgroup-delegate.md)。Runtime 提供 output/timeout 限额和进程树回收。见 [Lifecycle](lifecycle.md)。需要选择性出站或 supervisor 时返回 `Unsupported`。
 
-编译时从实际 membership 创建独占 cgroup 叶子，不以 probe 路径/布尔或调用方提供的外部 target 代替限额。无合法委托时必须显式允许 `no_cgroup`；降级在 report 的 `assessment.audit_events` 记录未实施的 memory/pids 硬限制，调用方须保留并输出。真实设置或挂载失败始终拒绝，不静默降级。已提供类型化 AuditSink 和 CLI JSONL，见 [审计](audit.md)。`experimental_true` 公开入口已经移除。无效的 `experimental-unconfined` feature 已移除；只有 crate 内 `cfg(test)` 机制测试可以构造未限制的子进程。
+公开的无限制入口 `experimental_true` 和 `experimental-unconfined` feature 已移除。只有 crate 内的 `cfg(test)` 测试可构造无限制子进程。
+
+在 `required` 模式下，编译从实际委托创建独占 cgroup 叶子，缺少有效委托或安装失败会拒绝启动。显式选择 `external` 时，部署方在启动器所在的 cgroup 管理限额。调用方应保留准备报告和 CLI JSONL 审计。 [资源管理模式](resources.md#资源管理模式) · [审计](audit.md)
 
 ## 必需的 namespace 基础层
 
-Linux 使用原生 user/mount namespace，不依赖外部 `bwrap` 二进制。可用条件包括创建 user namespace、建立 UID/GID 映射、私有化 mount propagation、建立隔离根以及使用现代挂载 API；只允许 Landlock 的容器仍不足以运行这个后端。内核支持某项 syscall 不代表外层 seccomp、LSM 或 namespace 配额允许它；任一步失败都停止执行。`namespace_ok` 反映独立子进程探测结果，真正执行仍必须完成安装。
+Linux 使用原生 user/mount namespace，不依赖外部 `bwrap` 二进制。可用条件包括创建 user namespace、建立 UID/GID 映射、私有化 mount propagation、建立隔离根以及使用必要的挂载接口。外层 seccomp、LSM 和 namespace 配额也必须允许这些操作。任一步骤无法完成时停止执行。`namespace_ok` 反映独立子进程的探测结果，实际执行仍必须完成安装。
 
 Linux 从 `[identity]` 和 `[filesystem]` 生成凭证和挂载计划。省略 `[network]` 时沿用启动器的网络 namespace。显式离线策略使用私有网络 namespace 和 seccomp socket 过滤。`[isolation]` 分别决定是否沿用启动器的 PID、IPC 和 UTS namespace。配置的 `hostname` 在可信子进程创建私有 UTS namespace 后设置，载荷的 `sethostname` 调用受 seccomp 限制。 [隔离视图](policy.md#隔离视图)
 
-父进程固定授权源 FD。子进程在空根中安装对应授权挂载，切换根并断开旧根，保留只读路径骨架、只读授权和明确可写授权。`openat2`、`open_tree`、`fsopen/fsconfig/fsmount`、`move_mount`、`mount_setattr` 与 `pivot_root` 是基础安装所需 API，不提供绕过这些步骤的降级路径。目录授权在私有化之后用带 `AT_RECURSIVE` 的 `open_tree` 克隆整棵子树，再用递归 `mount_setattr` 只收紧属性：只读授权设置 `RDONLY|NOSUID|NODEV`，可写授权只设置 `NOSUID|NODEV`，`attr_clr` 为 0，不放宽宿主已有的只读子挂载。文件和精确设备授权不使用递归标志。准备阶段用 mountinfo 与 `fstatfs` 拒绝伪文件系统子挂载；枚举、类型检查或递归属性失败都失败关闭，不忽略 `EACCES`，也不降级为非递归。`MS_PRIVATE|MS_REC` 保持不变，避免安装之后的宿主挂载进入沙箱。执行报告的 `directory_grants_recursive` 为真，每个目录 grant 带有 `nested_mount_count`；类型拒绝的错误包含违规路径和 `f_type`。执行用户内容前锁定 securebits、清除 ambient/bounding/有效等 capabilities，随后由 NNP、seccomp 和 FD 清理阻止重新建立挂载、改变根或借保留的宿主描述符越界。
+父进程固定授权源 FD。子进程在空根中安装授权挂载，切换根并断开旧根。`openat2`、`open_tree`、`fsopen/fsconfig/fsmount`、`move_mount` 和 `pivot_root` 用于建立视图。目录授权先用带 `AT_RECURSIVE` 的 `open_tree` 克隆子树，再用 `mount_setattr` 递归收紧挂载属性。缺少该接口时，在私有 namespace 逐个重挂载已固定的可见挂载。只读授权添加 `RDONLY|NOSUID|NODEV`，可写授权添加 `NOSUID|NODEV`，并保留已有的只读、禁执行等限制。文件和精确设备授权只设置单个挂载。
 
-`readonly` 由只读挂载限制内容和元数据修改，可写授权独立保持其允许的写操作。拒绝无法满足边界的 root、procfs/sysfs/cgroup 或危险设备授权。任务选用 `process_view = "inherit"` 时沿用启动器的 PID namespace，文件系统策略仍拒绝暴露宿主 `/proc`。父进程在宿主侧完成进程树与 cgroup 管理。具体 grant 限制见 [文件系统](filesystem.md)。
+准备阶段用 mountinfo 与 `fstatfs` 校验来源和子挂载。允许的只读来源与拒绝类型见[文件系统](filesystem.md#namespace-文件系统视图)。任何挂载枚举、身份复核、类型检查或属性安装失败都拒绝启动。权限错误同样拒绝。`MS_PRIVATE|MS_REC` 防止安装后的外部挂载传播进沙箱。准备报告的 `directory_grants_recursive` 表示递归行为，各目录授权带有 `nested_mount_count`。类型拒绝包含违规路径和 `f_type`。
+
+执行前锁定 securebits，清除策略要求移除的 capabilities，安装 NNP 和 seccomp，并清理文件描述符。优先用 `close_range(CLOSE_RANGE_CLOEXEC)` 标记关闭。缺少该接口或标志时，初始化路径通过固定的 FD 目录枚举待关闭描述符。这个内部操作独立于载荷的 `/proc` 授权。描述符清理失败会拒绝执行。
 
 这些步骤构成基础隔离。路径不存在可返回 ENOENT，只读挂载写入可返回 EROFS，附加 Landlock 可能返回 EACCES；调用方不能依赖统一的“权限拒绝 errno”。成功执行和实际内容完整性才是隔离测试的判据。
 

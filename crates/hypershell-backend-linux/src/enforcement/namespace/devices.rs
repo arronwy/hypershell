@@ -138,6 +138,19 @@ impl Source {
             let opened = self.reopen()?;
             let tree = clone_mount(opened, self.recursive)?;
             libc::close(opened);
+            if crate::kernel_compat::legacy_mounts() {
+                let installed = attach(root, &self.target, tree)?;
+                if self.recursive {
+                    set_attributes(
+                        installed,
+                        self.attributes & !(MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC),
+                        AT_EMPTY_PATH | AT_RECURSIVE,
+                    )?;
+                }
+                set_attributes(installed, self.attributes, AT_EMPTY_PATH)?;
+                libc::close(installed);
+                return Ok(());
+            }
             if self.recursive {
                 // Inherited IPC submounts keep their original read/write attributes.
                 set_attributes(
@@ -378,8 +391,22 @@ impl DevicePlan {
                         libc::close(empty);
                         tree
                     };
-                    set_attributes(tree, PRIVATE_DEVICE_TREE | MOUNT_ATTR_RDONLY, AT_EMPTY_PATH)?;
-                    libc::close(attach(root, &mask.path, tree)?);
+                    if crate::kernel_compat::legacy_mounts() {
+                        let installed = attach(root, &mask.path, tree)?;
+                        set_attributes(
+                            installed,
+                            PRIVATE_DEVICE_TREE | MOUNT_ATTR_RDONLY,
+                            AT_EMPTY_PATH,
+                        )?;
+                        libc::close(installed);
+                    } else {
+                        set_attributes(
+                            tree,
+                            PRIVATE_DEVICE_TREE | MOUNT_ATTR_RDONLY,
+                            AT_EMPTY_PATH,
+                        )?;
+                        libc::close(attach(root, &mask.path, tree)?);
+                    }
                 }
             }
             for link in self

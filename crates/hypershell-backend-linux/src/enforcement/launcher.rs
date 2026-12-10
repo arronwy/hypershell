@@ -47,6 +47,7 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new() -> io::Result<Self> {
+        crate::kernel_compat::initialize();
         reaper::enable_subreaper()?;
         let (sender, receiver) = mpsc::channel::<Command>();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -176,6 +177,11 @@ fn run_plan(
     // managed capture, never to raw descriptor passthrough (a background
     // process group would SIGTTOU-stop the first tcsetattr).
     let forced_capture = policy_limit.is_some() || isolate_network_stdio;
+    if control.interactive_stdio && plan.inherits_procfs() {
+        return Err(LaunchError::Unsupported(
+            "inherited procfs requires noninteractive fixed-process-group cleanup",
+        ));
+    }
     if control.interactive_stdio && !forced_capture && plan.terminal.is_none() {
         if let Ok(terminal) = super::terminal::TerminalIo::new(24, 80) {
             if let Ok(lease) = terminal.claim() {
@@ -616,11 +622,8 @@ fn stop_reason(reason: LaunchStopReason) -> LaunchReason {
 
 fn effective_timeout(plan: &LaunchPlan, control: &LaunchControl) -> Option<Duration> {
     let timeout = control.timeout(plan.snapshot.limits());
-    match plan.resource_budget {
-        Some(budget) => {
-            let policy = budget.wall_time();
-            Some(timeout.map_or(policy, |timeout| timeout.min(policy)))
-        }
+    match plan.resource_budget.and_then(|budget| budget.wall_time()) {
+        Some(policy) => Some(timeout.map_or(policy, |timeout| timeout.min(policy))),
         None => timeout,
     }
 }
@@ -651,7 +654,10 @@ fn check_cgroup_stdio() -> Result<(), LaunchError> {
             }
             return Err(error.into());
         }
-        if unsafe { filesystem.assume_init() }.f_type == 0x6367_7270 {
+        if matches!(
+            unsafe { filesystem.assume_init() }.f_type,
+            0x6367_7270 | 0x27e0eb
+        ) {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if flags < 0 {
                 return Err(io::Error::last_os_error().into());
@@ -1240,6 +1246,12 @@ fn read_ready(fd: RawFd) -> io::Result<ReadyRead> {
 
 #[cfg(test)]
 mod tests {
+    mod fd_cleanup {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/fd_cleanup.rs"
+        ));
+    }
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/support/time.rs"
@@ -1406,6 +1418,7 @@ mod tests {
         executable: &str,
         argv: &[&str],
         writable: &std::path::Path,
+        inherit_pid: bool,
     ) -> Option<LaunchPlan> {
         use crate::policy::{CompileContext, PolicyCompiler};
         let probe = crate::capabilities::probe().unwrap();
@@ -1427,8 +1440,11 @@ mod tests {
             .filter(|path| std::fs::symlink_metadata(path).is_ok())
             .collect();
         let writable_path = writable.to_str().unwrap();
-        let source =
+        let mut source =
             super::super::plan::test_policy_source(&readonly, &[writable_path], writable_path);
+        if inherit_pid {
+            source = source.replace("process_view = \"private\"", "process_view = \"inherit\"");
+        }
         let snapshot = PolicyCompiler::new(None)
             .compile_source(
                 "confined-unit",
@@ -1460,7 +1476,7 @@ mod tests {
     fn real_confined_exec_uses_the_zero_heap_child_path() {
         let dir = std::env::temp_dir().join(format!("hypershell-confined-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let Some(plan) = real_confined_plan("/bin/true", &[], &dir) else {
+        let Some(plan) = real_confined_plan("/bin/true", &[], &dir, false) else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
@@ -1468,6 +1484,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
         assert_reaped(result.pid as libc::pid_t);
+    }
+
+    #[test]
+    fn real_confined_inherited_pid_closes_fds_when_close_range_is_unavailable() {
+        fd_cleanup::in_isolated_process(
+            "enforcement::launcher::tests::real_confined_inherited_pid_closes_fds_when_close_range_is_unavailable",
+            |workspace, fd| {
+                let payload = fd_cleanup::verify_descriptors(fd, false);
+                let argv = ["/usr/bin/python3", "-I", "-S", "-c", &payload];
+                let Some(mut plan) = real_confined_plan(argv[0], &argv, workspace, true) else {
+                    return;
+                };
+                assert!(!plan.test_unconfined);
+                plan.close_range_errno = Some(libc::ENOSYS);
+                let result = Launcher::new()
+                    .unwrap()
+                    .execute_controlled(plan, Arc::new(LaunchControl::new(None, None)))
+                    .unwrap();
+                assert_eq!(result.reason, LaunchReason::Exited { code: 0 }, "{result:?}");
+                assert_eq!(result.stdout, b"FD_CLEANUP_OK\n");
+                assert_reaped(result.pid as libc::pid_t);
+            },
+        );
     }
 
     #[test]
@@ -1497,7 +1536,7 @@ mod tests {
             record_path,
         ];
         let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let Some(plan) = real_confined_plan("/usr/bin/python3", &argv_ref, &dir) else {
+        let Some(plan) = real_confined_plan("/usr/bin/python3", &argv_ref, &dir, false) else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
@@ -1528,7 +1567,8 @@ mod tests {
         let marker = root.join("payload-executed");
         let command = format!("touch {}", marker.display());
         for stage in [Stage::Namespace, Stage::Landlock, Stage::Seccomp] {
-            let Some(mut plan) = real_confined_plan("/bin/sh", &["/bin/sh", "-c", &command], &root)
+            let Some(mut plan) =
+                real_confined_plan("/bin/sh", &["/bin/sh", "-c", &command], &root, false)
             else {
                 return;
             };
@@ -1829,14 +1869,15 @@ mod tests {
             CString::new(format!("HYPERSHELL_INTERNAL_LEAK_FD={}", leak.as_raw_fd())).unwrap(),
         ];
         plan.keep_fds.push(keep);
+        plan.close_range_errno = Some(libc::ENOSYS);
         let result = Launcher::new().unwrap().execute(plan).unwrap();
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
         assert!(unsafe { libc::fcntl(leak.as_raw_fd(), libc::F_GETFD) } >= 0);
     }
 
     #[test]
-    fn unavailable_close_range_fails_closed_and_reaps() {
-        for error in [libc::ENOSYS, libc::EINVAL, libc::EPERM] {
+    fn denied_close_range_fails_closed_and_reaps() {
+        for error in [libc::EPERM, libc::EACCES] {
             let mut plan = super::super::plan::test_plan("/bin/true", &[]);
             plan.close_range_errno = Some(error);
             let result = Launcher::new().unwrap().execute(plan).unwrap();

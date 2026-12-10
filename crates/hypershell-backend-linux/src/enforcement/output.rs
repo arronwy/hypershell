@@ -40,8 +40,12 @@ impl OutputCapture {
             err_write: None,
             terminal: None,
             limit,
-            stdout_limit: budget.map_or(limit, |budget| budget.stdout_max),
-            stderr_limit: budget.map_or(limit, |budget| budget.stderr_max),
+            stdout_limit: budget
+                .and_then(|budget| budget.stdout_max)
+                .map_or(limit, |max| max.min(limit)),
+            stderr_limit: budget
+                .and_then(|budget| budget.stderr_max)
+                .map_or(limit, |max| max.min(limit)),
             stdout: Vec::new(),
             stderr: Vec::new(),
             exceeded: false,
@@ -186,6 +190,34 @@ impl Drop for OutputCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_stream_budget_keeps_independent_and_combined_limits() {
+        let resources = hypershell_policy::v1::Resources {
+            wall_time: 0,
+            stdout_max: 0,
+            stderr_max: 3,
+            ..Default::default()
+        };
+        let budget = ResourceBudget::new(&resources).unwrap();
+        let mut capture = OutputCapture::new(true, 8, Some(budget), None, None).unwrap();
+        let fds = capture.child_fds().unwrap();
+        assert_eq!(
+            unsafe { libc::write(fds[1], b"hello!".as_ptr().cast(), 6) },
+            6
+        );
+        capture.pump().unwrap();
+        assert_eq!(capture.stdout, b"hello!");
+        assert!(!capture.exceeded);
+        assert_eq!(
+            unsafe { libc::write(fds[2], b"four".as_ptr().cast(), 4) },
+            4
+        );
+        capture.pump().unwrap();
+        assert!(capture.exceeded);
+        assert_eq!(capture.stdout.len() + capture.stderr.len(), 8);
+        assert_eq!(capture.stderr, b"fo");
+    }
 
     #[test]
     fn terminal_mirror_obeys_lifetime_budget_even_after_drain() {

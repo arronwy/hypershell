@@ -29,7 +29,7 @@ Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺�
 
 Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`；或在策略中声明 `execution.script_launch = "interpret"`，使脚本按其 shebang 解释器启动（详见 [策略文档](policy.md)）。
 
-Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup v2 用户委托。Linux 载荷退出后，CLI 回放有界 stdout/stderr。终止信号交由 Runtime 转发和回收。[cgroup 委托](cgroup-delegate.md)
+Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 
 `run` 将载荷的非零退出码或运行终止原因写到 stderr。JSONL 审计默认关闭，可通过 `--audit-log PATH` 为 `run`、`check` 或 `check --probe-only` 启用。[审计文件](audit.md)
 

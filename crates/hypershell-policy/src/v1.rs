@@ -6,7 +6,9 @@ use std::fmt;
 use serde::{ser::SerializeStruct, Serialize};
 use toml::{Table, Value};
 
+mod linux;
 mod operations;
+pub use linux::*;
 pub mod seatbelt;
 use operations::CommonOperations;
 
@@ -124,6 +126,10 @@ pub struct Syscalls {
     /// sessions (setsid). Off by default; job control otherwise cannot leave
     /// the launcher's session.
     pub session_control: bool,
+    #[serde(flatten)]
+    pub linux: LinuxSyscallPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sockets: Option<LinuxSocketPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -187,6 +193,7 @@ pub struct HttpRule {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
+    pub mode: ResourceMode,
     pub cpu_max: u64,
     pub memory_max: u64,
     pub swap_max: u64,
@@ -202,15 +209,28 @@ pub struct Resources {
 
 impl Serialize for Resources {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entries = if self.platform_limits {
+            9
+        } else if self.open_files_max != 0 {
+            4
+        } else {
+            3
+        };
+        let external = self.mode == ResourceMode::External;
         let mut state =
-            serializer.serialize_struct("Resources", if self.platform_limits { 9 } else { 3 })?;
+            serializer.serialize_struct("Resources", entries + usize::from(external))?;
+        if external {
+            state.serialize_field("mode", &self.mode)?;
+        }
         if self.platform_limits {
             state.serialize_field("cpu_max", &self.cpu_max)?;
             state.serialize_field("memory_max", &self.memory_max)?;
             state.serialize_field("swap_max", &self.swap_max)?;
             state.serialize_field("pids_max", &self.pids_max)?;
-            state.serialize_field("open_files_max", &self.open_files_max)?;
             state.serialize_field("disk_max", &self.disk_max)?;
+        }
+        if self.open_files_max != 0 {
+            state.serialize_field("open_files_max", &self.open_files_max)?;
         }
         state.serialize_field("wall_time", &self.wall_time)?;
         state.serialize_field("stdout_max", &self.stdout_max)?;
@@ -766,13 +786,21 @@ impl PolicyDocumentV1 {
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
         let network = read_network(&scope, &mut v, process_backend);
+        let backend = read_backend(&scope, &mut v, &runtime.backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);
+        if resources.mode == ResourceMode::External
+            && runtime.required_controls.iter().any(|c| c == "resources")
+        {
+            v.error(
+                "runtime.required_controls".into(),
+                "mandatory resources conflict with external mode",
+            );
+        }
         let execution = read_execution(&scope, &mut v);
         let workspace = read_workspace(&scope, &mut v, process_backend);
         let secrets = read_secrets(&scope, &mut v, network.as_ref(), process_backend);
         let audit = read_audit(&scope, &mut v, process_backend);
         let updates = read_updates(&scope, &mut v, process_backend);
-        let backend = read_backend(&scope, &mut v, &runtime.backend);
         let operations = CommonOperations::read(&scope, &mut v);
         if windows {
             for key in ["capabilities", "syscalls", "ipc", "system"] {
@@ -1179,9 +1207,9 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
         );
     }
     Filesystem {
-        read_only: sorted_strings(t.strings(v, "read_only", normal_path, path_error)),
+        read_only: sorted_strings(t.strings(v, "read_only", |path| valid_backend_path(path, backend), "expected a normalized absolute path or approved path variable")),
         read_only_if_exists: if t.has("read_only_if_exists") {
-            sorted_strings(t.strings(v, "read_only_if_exists", normal_path, path_error))
+            sorted_strings(t.strings(v, "read_only_if_exists", |path| valid_backend_path(path, backend), "expected a normalized absolute path or approved path variable"))
         } else {
             Vec::new()
         },
@@ -1280,6 +1308,8 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             action: Action::Errno,
             notify: Vec::new(),
             session_control: false,
+            linux: LinuxSyscallPolicy::default(),
+            sockets: None,
         };
     }
 
@@ -1292,6 +1322,8 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             "additional_deny",
             "notify",
             "session_control",
+            "allow_from_default",
+            "sockets",
         ],
     );
     let preset = match t
@@ -1323,15 +1355,49 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             "expected an exact registered syscall name",
         ))
     };
+    if backend != "linux.process" {
+        for field in ["allow_from_default", "sockets"] {
+            t.prohibit(v, field, "requires runtime.backend = linux.process");
+        }
+    }
+    let additional_deny = names(v, "additional_deny");
+    let mut linux = LinuxSyscallPolicy::default();
+    if t.has("allow_from_default") {
+        linux.allow_from_default =
+            t.strings(v, "allow_from_default", |_| true, "expected a syscall name");
+        if let Err(message) = linux.validate() {
+            v.error(t.field("allow_from_default"), message);
+        }
+        if let Err(message) = linux.validate_additional_deny(&additional_deny) {
+            v.error(t.field("allow_from_default"), message);
+        }
+    }
+    let sockets = t
+        .table
+        .and_then(|table| table.get("sockets"))
+        .and_then(
+            |value| match value.clone().try_into::<LinuxSocketPolicy>() {
+                Ok(mut sockets) => {
+                    if let Some(families) = &mut sockets.allowed_families {
+                        families.sort_unstable();
+                        families.dedup();
+                    }
+                    Some(sockets)
+                }
+                Err(error) => {
+                    v.error(t.field("sockets"), error.to_string());
+                    None
+                }
+            },
+        );
     Syscalls {
         preset,
         action,
-        additional_deny: names(v, "additional_deny"),
+        additional_deny,
         notify: names(v, "notify"),
-        session_control: t
-            .has("session_control")
-            .then(|| t.boolean(v, "session_control", "false"))
-            .unwrap_or(false),
+        session_control: t.has("session_control") && t.boolean(v, "session_control", "false"),
+        linux,
+        sockets,
     }
 }
 
@@ -1586,6 +1652,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
         v,
         "resources",
         &[
+            "mode",
             "cpu_max",
             "memory_max",
             "swap_max",
@@ -1597,6 +1664,27 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             "stderr_max",
         ],
     );
+    if backend != "linux.process" {
+        t.prohibit(v, "mode", "requires runtime.backend = linux.process");
+    }
+    if t.has("mode") && t.choice(v, "mode", &["required", "external"], "required") == "external" {
+        for name in ["cpu_max", "memory_max", "swap_max", "pids_max", "disk_max"] {
+            t.prohibit(v, name, "external mode cannot enforce this limit");
+        }
+        return Resources {
+            mode: ResourceMode::External,
+            open_files_max: if t.has("open_files_max") {
+                t.integer(v, "open_files_max", 1..=i64::MAX, None)
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            wall_time: t.quantity(v, "wall_time", MILLISECONDS, true, "0s"),
+            stdout_max: t.quantity(v, "stdout_max", BYTES, true, "0B"),
+            stderr_max: t.quantity(v, "stderr_max", BYTES, true, "0B"),
+            ..Resources::default()
+        };
+    }
     let mut resources = if matches!(backend, "macos.seatbelt" | "windows.mxc") {
         for field in [
             "cpu_max",
@@ -1884,7 +1972,7 @@ fn read_backend(root: &Scope<'_>, v: &mut Validator, runtime_backend: &str) -> O
             match value.clone().try_into::<seatbelt::Macos>() {
                 Ok(settings) => Some(settings),
                 Err(error) => {
-                    v.error(b.field("macos"), &error.to_string());
+                    v.error(b.field("macos"), error.to_string());
                     None
                 }
             }
@@ -2099,12 +2187,7 @@ rules = []
         });
         assert_eq!(
             issue_paths(&input),
-            [
-                "filesystem.read_only[0]",
-                "filesystem.read_only_if_exists[0]",
-                "filesystem.read_write[0]",
-                "filesystem.deny[0]",
-            ],
+            ["filesystem.read_write[0]", "filesystem.deny[0]",],
         );
 
         for (mode, path, issue) in [

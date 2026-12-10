@@ -212,8 +212,14 @@ fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> u64 {
     let stdout = result.stdout.len() as u64;
     let stderr = result.stderr.len() as u64;
     [
-        (stdout >= resources.stdout_max, resources.stdout_max),
-        (stderr >= resources.stderr_max, resources.stderr_max),
+        (
+            resources.stdout_max != 0 && stdout >= resources.stdout_max,
+            resources.stdout_max,
+        ),
+        (
+            resources.stderr_max != 0 && stderr >= resources.stderr_max,
+            resources.stderr_max,
+        ),
         (
             stdout + stderr >= result.max_output_bytes,
             result.max_output_bytes,

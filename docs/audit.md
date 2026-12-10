@@ -53,7 +53,11 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 | `timeout` | 任务超时以毫秒设置 | 命中证据是 Runtime Timeout 原因 |
 | `output` | 合计字节预算 | 已保留的捕获字节，不是丢弃前的实际产出总量 |
 
-策略资源字段暂处于声明阶段。cgroup 在 P0 用于生命周期回收。记录运行时实际观察到的终止原因，普通信号和策略准备错误各有独立分类。
+记录运行时实际观察到的终止原因，普通信号和策略准备错误各有独立分类。
+
+### 资源归属
+
+使用 [外层资源模式](resources.md#资源管理模式) 时，`PolicyApplied` 的准备报告、`SandboxStarted` 和 SDK 执行详情记录 `resource_setup`。其中 `effective_owner = "external"` 表示配额由外层管理，`outer_limits_verified = false` 表示 HyperShell 未独立核验外层配额。受管模式继续报告任务 cgroup 的安装和回收结果。
 
 ## 失败和完整性边界
 

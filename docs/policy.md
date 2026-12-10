@@ -1,6 +1,6 @@
 # Policy v1
 
-每次运行选择一份可信 TOML 或完整内置 Profile。配置使用 `version = 1`。必需章节及适用字段均显式填写，包含延期执行的章节。`[network]` 可以省略。将 `network` 列为 `runtime.required_controls` 时，必须显式声明该表。可从 [完整 Linux 示例](../profiles/python-code.toml) 开始，或用 `hypershell profile init my-agent` 生成用户 Profile。
+每次运行选择一份可信 TOML 或完整内置 Profile。配置使用 `version = 1`。必需章节及适用字段均显式填写，包含延期执行的章节。`[network]` 可以省略。将 `network` 列为 `runtime.required_controls` 时，必须显式声明该表。可从 [默认 Linux profile](../profiles/default.toml) 或 [Python 工作负载示例](../profiles/python-code.toml) 开始，也可以用 `hypershell profile init my-agent` 生成用户 Profile。
 
 | 章节 | 当前 Linux 行为 |
 |---|---|
@@ -14,11 +14,24 @@
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
 | `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
-| `backend.microvm` | 唯一登记的后端专用表，可省略。目前仅做声明校验 |
+| `backend.microvm` | 可省略。目前仅做声明校验 |
+| `backend.macos` | 可省略。用于 `runtime.backend = "macos.seatbelt"` 的后端专用配置 |
 
-Linux 固定核验 NNP。cgroup 委托用于硬限额和任务回收。Job 可缩短策略墙钟上限，并设置两路输出的合计预算。各字段约束见 [Linux 资源限额](resources.md)。syscall 预设 `strict`、`custom` 和非空 `notify` 通过相应的声明校验后仍会拒绝执行。
+Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额并回收任务。显式选择外层资源模式时，部署方管理 cgroup 限额。Job 可缩短策略墙钟上限，并设置两路输出的合计预算。各字段约束见 [Linux 资源限额](resources.md)。syscall 预设 `strict`、`custom` 和非空 `notify` 通过相应的声明校验后仍会拒绝执行。
 
-`dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，固定 Linux syscall 规则拒绝再次修改身份和补充组。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
+`dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，Linux syscall 规则默认拒绝再次修改身份和补充组。可信 profile 可对受支持的调用显式声明例外，内核仍检查身份和能力。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
+
+## Linux 配置速查
+
+显式设置 `resources.mode`、`syscalls.allow_from_default` 或 `syscalls.sockets` 时，`runtime.backend` 须为 `"linux.process"`。
+
+| 配置项 | 支持的值 | 省略时 |
+|---|---|---|
+| [`resources.mode`](resources.md#资源管理模式) | `"required"`、`"external"` | `"required"` |
+| [`syscalls.allow_from_default`](linux-seccomp.md#系统调用例外) | 支持的 syscall 名称数组 | `[]` |
+| [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
+| `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
+| `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
 
 ## 隔离视图
 
@@ -26,7 +39,7 @@ Linux 固定核验 NNP。cgroup 委托用于硬限额和任务回收。Job 可�
 
 | 字段 | `private` | `inherit` |
 |---|---|---|
-| `process_view` | 独立 PID namespace，由任务内的 PID 1 回收子进程 | 沿用启动器的 PID 视图，任务树由 cgroup 管理和回收 |
+| `process_view` | 独立 PID namespace，由任务内的 PID 1 回收子进程 | 沿用启动器的 PID 视图。可选 [只读继承 `/proc`](#只读继承-proc) |
 | `ipc_scope` | 独立 IPC namespace，隔离 System V IPC 对象和 POSIX 消息队列 | 沿用启动器的 IPC namespace |
 | `hostname_scope` | 独立 UTS namespace，可以设置 `hostname` | 沿用启动器的 UTS namespace |
 
@@ -42,6 +55,31 @@ hostname = "agent-runner"
 
 在完整的可信 profile 中选择 `hostname_scope = "inherit"` 并省略 `hostname`，即可沿用启动器的主机名视图。文件及身份规则继续按所选 profile 应用。网络继承与显式离线配置见 [网络与 Unix socket](network.md)。
 
+### 只读继承 `/proc`
+
+`process_view = "inherit"` 让任务沿用外层 PID namespace 中的进程编号和视图。HyperShell 仍创建独立的用户和挂载 namespace。任务需要通过 `ps` 查询外层进程时，可在 `filesystem.read_only` 中授权 `/proc`。
+
+使用 `resources.mode = "external"` 且继承 PID 视图时，固定进程组清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)并关闭 `session_control`。将下例的隔离、只读授权和系统调用字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
+
+```toml
+[isolation]
+process_view = "inherit"
+
+[filesystem]
+read_only = ["/proc", "/usr", "/lib", "/bin", "/etc/ld.so.cache"]
+
+[syscalls]
+session_control = false
+
+[resources]
+mode = "external"
+wall_time = "5m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+```
+
+运行时核验 `/proc` 对应启动器的 PID namespace，固定来源，保留原有屏蔽挂载并递归设为只读。外层允许公开的进程编号和状态等信息仍可见。读取具体进程文件由内核按访问者和目标进程的权限核验。任务沿用启动器的会话并使用固定进程组。部署要求见[任务生命周期](lifecycle.md#准备启动和回收)。
+
 ## 任务绑定与收紧
 
 - `${WORKSPACE}`（任务目录）和 `${AGENT_ROOT}`（agent 服务与配置树）来自可信调用方显式传入的绝对目录；CLI 的 `profile init` 会把模板 `${AGENT_ROOT}` 占位符按惯例根目录展开成字面量，`${WORKSPACE}` 也可在 init 时钉死，否则运行时绑定（默认为启动目录）。
@@ -54,9 +92,11 @@ Linux 对原生可执行文件使用已核验的文件描述符。带 shebang �
 
 ### 路径授权与符号链接
 
-`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`。Linux 的四个普通策略路径列表与 Job 的三个列表均拒绝 `/dev` 及其子路径。展开变量和解析链接时继续核验路径边界。
+`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`。Linux 的普通 `read_write` 和 `deny` 拒绝 `/dev` 及其子路径。可信 profile 可声明符合条件的只读文件和目录，包括 sysfs 和 cgroup 上的对象。设备节点仍通过专用视图授权。展开变量和解析链接时继续核验路径边界。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 
 Linux 文件系统后端按固定规则处理符号链接，允许在授权列表中声明末组件为符号链接的路径。链接的最终目标必须已被 Job 收紧及 `deny` 处理后的独立授权覆盖，匹配以路径组件为单位。`read_write` 链接要求目标具有有效可写授权。`read_only` 链接的目标有可写授权覆盖，或目标目录下存在可写挂载时，Linux 在链接路径提供递归只读的挂载视图。目标侧各路径按原有授权访问。已授权目录中的普通链接由内核按任务视图解析。
+
+显式只读的普通单文件还可经过父目录的普通符号链接。Linux 固定解析后的文件并按声明路径提供只读访问。Job 显式收紧只读路径时，解析后的文件仍须有精确的只读授权。详见[只读挂载](filesystem.md#嵌套授权和路径校验)。
 
 内置 Linux profile 将 `/lib64` 声明为可选只读路径。它存在时与其他授权路径使用同样的校验规则，缺失时仍可准备任务。程序自身需要的解释器路径须在任务视图中可达。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 

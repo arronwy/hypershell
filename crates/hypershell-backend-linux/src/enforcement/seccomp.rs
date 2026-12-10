@@ -336,6 +336,94 @@ fn build_with_plan(
     program
 }
 
+/// Append explicitly selected socket restrictions after the existing denials.
+pub(super) fn socket_rules(
+    program: &mut Vec<libc::sock_filter>,
+    action: Action,
+    policy: &hypershell_policy::v1::LinuxSocketPolicy,
+) -> Result<(), LaunchError> {
+    if !program
+        .last()
+        .is_some_and(|op| op.code == RETURN && op.k == ALLOW)
+    {
+        return Err(LaunchError::InvalidPlan(
+            "invalid compiled filter terminator".into(),
+        ));
+    }
+    program.pop();
+    let first = program.len();
+    if let Some(families) = &policy.allowed_families {
+        use hypershell_policy::v1::SocketFamily;
+        let families: Vec<u32> = families
+            .iter()
+            .map(|family| match family {
+                SocketFamily::Unix => libc::AF_UNIX,
+                SocketFamily::Inet => libc::AF_INET,
+                SocketFamily::Inet6 => libc::AF_INET6,
+                SocketFamily::Netlink => libc::AF_NETLINK,
+            } as u32)
+            .collect();
+        for number in [libc::SYS_socket, libc::SYS_socketpair] {
+            argument_allowlist(program, number, 0, &families);
+        }
+    }
+    // Both calls enter sock_create before socketpair support is checked.
+    // Native int low words match Linux. Keep Netlink RAW and ordinary IPC;
+    // unsupported type bits retain the kernel's normal validation/error.
+    for number in [libc::SYS_socket, libc::SYS_socketpair] {
+        if policy.deny_inet_raw {
+            program.extend([
+                instruction(EQUAL, 0, 9, number as u32),
+                instruction(LOAD, 0, 0, 16),
+                instruction(EQUAL, 1, 0, libc::AF_INET as u32),
+                instruction(EQUAL, 0, 6, libc::AF_INET6 as u32),
+                instruction(LOAD, 0, 0, 24),
+                instruction(EQUAL, 3, 0, libc::SOCK_RAW as u32),
+                instruction(EQUAL, 2, 0, (libc::SOCK_RAW | libc::SOCK_CLOEXEC) as u32),
+                instruction(EQUAL, 1, 0, (libc::SOCK_RAW | libc::SOCK_NONBLOCK) as u32),
+                instruction(
+                    EQUAL,
+                    0,
+                    1,
+                    (libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32,
+                ),
+                instruction(RETURN, 0, 0, DENY),
+                instruction(LOAD, 0, 0, 0),
+            ]);
+        }
+        // Linux 5.10 __sock_create converts INET + SOCK_PACKET (UAPI 10)
+        // to PF_PACKET. Cover that legacy alias as well as direct AF_PACKET.
+        if policy.deny_legacy_inet_packet {
+            program.extend([
+                instruction(EQUAL, 0, 8, number as u32),
+                instruction(LOAD, 0, 0, 16),
+                instruction(EQUAL, 0, 6, libc::AF_INET as u32),
+                instruction(LOAD, 0, 0, 24),
+                instruction(EQUAL, 3, 0, 10),
+                instruction(EQUAL, 2, 0, (10 | libc::SOCK_CLOEXEC) as u32),
+                instruction(EQUAL, 1, 0, (10 | libc::SOCK_NONBLOCK) as u32),
+                instruction(
+                    EQUAL,
+                    0,
+                    1,
+                    (10 | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32,
+                ),
+                instruction(RETURN, 0, 0, DENY),
+                instruction(LOAD, 0, 0, 0),
+            ]);
+        }
+    }
+    encode_ordinary_action(
+        &mut program[first..],
+        match action {
+            Action::Errno => DENY,
+            Action::KillProcess => KILL,
+        },
+    );
+    program.push(instruction(RETURN, 0, 0, ALLOW));
+    Ok(())
+}
+
 fn encode_ordinary_action(program: &mut [libc::sock_filter], action: u32) {
     for op in program
         .iter_mut()
@@ -479,6 +567,192 @@ mod tests {
 
     fn action(program: &[libc::sock_filter], number: libc::c_long, args: [u64; 6]) -> u32 {
         evaluate(program, AUDIT_ARCH_NATIVE, number as u32, args)
+    }
+
+    #[test]
+    fn explicit_default_exceptions_preserve_guards_and_job_denials() {
+        let names = [
+            "setuid",
+            "setreuid",
+            "setresuid",
+            "setfsuid",
+            "setgid",
+            "setregid",
+            "setresgid",
+            "setfsgid",
+            "setgroups",
+            "kcmp",
+            "process_madvise",
+            "process_mrelease",
+            "quotactl_fd",
+            "open_tree_attr",
+        ];
+        for action_value in ["errno", "kill_process"] {
+            let mut value = serde_json::to_value(SyscallPlan::default()).unwrap();
+            value["action"] = action_value.into();
+            value["linux_policy"] = serde_json::json!({"allow_from_default":names});
+            let mut plan: SyscallPlan = serde_json::from_value(value).unwrap();
+            plan.validate_for_linux().unwrap();
+            let compile = |plan: &SyscallPlan| {
+                build_with_plan(
+                    NetMode::Host,
+                    UnixMode::Host,
+                    false,
+                    4242,
+                    4242,
+                    false,
+                    plan,
+                )
+            };
+            let program = compile(&plan);
+            let abi = Abi::native().unwrap();
+            for name in names {
+                assert_eq!(
+                    evaluate(
+                        &program,
+                        AUDIT_ARCH_NATIVE,
+                        abi.number(name).unwrap(),
+                        [0; 6]
+                    ),
+                    ALLOW,
+                    "{name}"
+                );
+            }
+            let deny = if action_value == "errno" { DENY } else { KILL };
+            assert_eq!(action(&program, libc::SYS_mount, [0; 6]), deny);
+            assert_eq!(action(&program, libc::SYS_setpgid, [0; 6]), deny);
+            assert_eq!(action(&program, libc::SYS_setsid, [0; 6]), deny);
+            assert_eq!(action(&program, libc::SYS_clone3, [0; 6]), NO_SYSCALL);
+            assert_eq!(
+                evaluate(&program, AUDIT_ARCH_NATIVE, 1000, [0; 6]),
+                NO_SYSCALL
+            );
+            assert_eq!(evaluate(&program, 0, 1000, [0; 6]), KILL);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                evaluate(&program, AUDIT_ARCH_NATIVE, X32_BIT | 1000, [0; 6]),
+                KILL
+            );
+            plan.apply_job_additional_deny(&["setuid".into()].into());
+            assert_eq!(action(&compile(&plan), libc::SYS_setuid, [0; 6]), deny);
+        }
+    }
+
+    #[test]
+    fn default_linux_options_do_not_change_filter_or_digest() {
+        let original = SyscallPlan::default();
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["linux_policy"] = serde_json::json!({"allow_from_default":[]});
+        let explicit: SyscallPlan = serde_json::from_value(value).unwrap();
+        let compile = |plan: &SyscallPlan| {
+            build_with_plan(
+                NetMode::Host,
+                UnixMode::Host,
+                false,
+                4242,
+                4242,
+                false,
+                plan,
+            )
+            .iter()
+            .map(|op| (op.code, op.jt, op.jf, op.k))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(compile(&original), compile(&explicit));
+        assert_eq!(original.rules_digest(), explicit.rules_digest());
+    }
+
+    #[test]
+    fn installed_exceptions_allow_same_identity_but_not_privilege_gain() {
+        use hypershell_policy::v1::{LinuxSocketPolicy, SocketFamily};
+        let root = unsafe { libc::geteuid() } == 0;
+        for enabled in [false, true] {
+            let mut plan = SyscallPlan::default();
+            if enabled {
+                plan.set_linux_policy(
+                    &serde_json::from_value(serde_json::json!({
+                        "allow_from_default": ["setuid", "setgid"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let mut program = build_with_plan(
+                NetMode::Host,
+                UnixMode::Host,
+                false,
+                unsafe { libc::getpid() } as u32,
+                0,
+                false,
+                &plan,
+            );
+            socket_rules(
+                &mut program,
+                Action::Errno,
+                &LinuxSocketPolicy {
+                    allowed_families: Some(vec![
+                        SocketFamily::Unix,
+                        SocketFamily::Inet,
+                        SocketFamily::Inet6,
+                        SocketFamily::Netlink,
+                    ]),
+                    deny_inet_raw: true,
+                    deny_legacy_inet_packet: true,
+                },
+            )
+            .unwrap();
+            let filter = libc::sock_fprog {
+                len: program.len() as u16,
+                filter: program.as_mut_ptr(),
+            };
+            // No Rust allocation after fork. Identity changes affect only this
+            // disposable child; ordinary users retain their existing identity.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    if root
+                        && (libc::syscall(libc::SYS_setgroups, 0, 0) != 0
+                            || libc::syscall(libc::SYS_setresgid, 65534, 65534, 65534) != 0
+                            || libc::syscall(libc::SYS_setresuid, 65534, 65534, 65534) != 0)
+                    {
+                        libc::_exit(10);
+                    }
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        || libc::syscall(libc::SYS_seccomp, 1, 0, &filter) != 0
+                    {
+                        libc::_exit(11);
+                    }
+                    for (number, id) in [
+                        (libc::SYS_setuid, libc::getuid()),
+                        (libc::SYS_setgid, libc::getgid()),
+                    ] {
+                        let result = libc::syscall(number, id);
+                        if enabled {
+                            if result != 0 {
+                                libc::_exit(12);
+                            }
+                        } else if result != -1 || *libc::__errno_location() != libc::EPERM {
+                            libc::_exit(13);
+                        }
+                    }
+                    if libc::syscall(libc::SYS_setuid, 0) != -1
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(14);
+                    }
+                    if libc::syscall(libc::SYS_socket, 38, 5, 0) != -1
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(15);
+                    }
+                    libc::_exit(0);
+                }
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            assert_eq!(status, 0, "enabled={enabled} wait status={status}");
+        }
     }
 
     #[test]
@@ -1367,5 +1641,78 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn configured_sockets_preserve_normal_calls_and_upstream_denials() {
+        let original = build_with_session(NetMode::Host, UnixMode::Host, false, 100, 100, false);
+        let policy = hypershell_policy::v1::LinuxSocketPolicy {
+            allowed_families: Some(vec![
+                hypershell_policy::v1::SocketFamily::Unix,
+                hypershell_policy::v1::SocketFamily::Inet,
+                hypershell_policy::v1::SocketFamily::Inet6,
+                hypershell_policy::v1::SocketFamily::Netlink,
+            ]),
+            deny_inet_raw: true,
+            deny_legacy_inet_packet: true,
+        };
+        let mut guarded = original.clone();
+        socket_rules(&mut guarded, Action::Errno, &policy).unwrap();
+        for number in [libc::SYS_socket, libc::SYS_socketpair] {
+            for family in 0..256_u64 {
+                for extra in [0, 1_u64 << 32] {
+                    let args = [family | extra, 1, 0, 0, 0, 0];
+                    let expected = if [1, 2, 10, 16].contains(&family) {
+                        action(&original, number, args)
+                    } else {
+                        DENY
+                    };
+                    assert_eq!(action(&guarded, number, args), expected, "family {family}");
+                }
+            }
+            for family in [libc::AF_INET, libc::AF_INET6] {
+                for flags in [
+                    0,
+                    libc::SOCK_CLOEXEC,
+                    libc::SOCK_NONBLOCK,
+                    libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                ] {
+                    assert_eq!(
+                        action(
+                            &guarded,
+                            number,
+                            [family as u64, (libc::SOCK_RAW | flags) as u64, 0, 0, 0, 0]
+                        ),
+                        DENY
+                    );
+                    assert_eq!(
+                        action(
+                            &guarded,
+                            number,
+                            [
+                                family as u64,
+                                (libc::SOCK_STREAM | flags) as u64,
+                                0,
+                                0,
+                                0,
+                                0
+                            ]
+                        ),
+                        ALLOW
+                    );
+                }
+            }
+            assert_eq!(action(&guarded, number, [2, 10, 0, 0, 0, 0]), DENY);
+            assert_eq!(action(&guarded, number, [16, 3, 0, 0, 0, 0]), ALLOW);
+        }
+        // The additional rules must not bypass any original deny.
+        for number in 0..460 {
+            let old = action(&original, number, [0; 6]);
+            if old != ALLOW {
+                assert_eq!(action(&guarded, number, [0; 6]), old);
+            }
+        }
+        let mut killed = original.clone();
+        socket_rules(&mut killed, Action::KillProcess, &policy).unwrap();
+        assert_eq!(action(&killed, libc::SYS_socket, [38, 1, 0, 0, 0, 0]), KILL);
     }
 }

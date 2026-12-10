@@ -6,8 +6,8 @@
 mod python;
 use crate::{
     backend::{
-        BackendRegistry, Boundary, PreparationReport, PreparedTask, Stage, TaskControl,
-        TaskOutcome, TaskSignal, TaskStop,
+        BackendRegistry, PreparationReport, PreparedTask, Stage, TaskControl, TaskOutcome,
+        TaskSignal, TaskStop,
     },
     policy::PolicySnapshot,
 };
@@ -548,19 +548,9 @@ impl ExecutionBackend for Runtime {
                 "output budget must be positive and fit usize".into(),
             ));
         }
-        let runtime = &job.snapshot.declaration().runtime;
-        let boundary = match runtime.minimum_boundary.as_str() {
-            "guest_kernel" => Boundary::GuestKernel,
-            _ => Boundary::Process,
-        };
         let backend = self
             .backends
-            .select(
-                &runtime.backend,
-                &runtime.preferred_backends,
-                boundary,
-                &runtime.required_controls,
-            )
+            .select_for_policy(&job.snapshot)
             .map_err(ExecutionError::Unsupported)?;
         let descriptor = backend.descriptor();
         if let Some(field) = job
@@ -582,12 +572,19 @@ impl ExecutionBackend for Runtime {
                 "prepared plan does not match the selected backend".into(),
             ));
         }
-        if let Some(missing) = runtime.required_controls.iter().find(|name| {
-            !report
-                .controls
-                .get(name.as_str())
-                .is_some_and(|state| state.satisfies())
-        }) {
+        if let Some(missing) = job
+            .snapshot
+            .declaration()
+            .runtime
+            .required_controls
+            .iter()
+            .find(|name| {
+                !report
+                    .controls
+                    .get(name.as_str())
+                    .is_some_and(|state| state.satisfies())
+            })
+        {
             plan.discard()?;
             return Err(ExecutionError::Unsupported(format!(
                 "prepared plan cannot enforce required control {missing}"

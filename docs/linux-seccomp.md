@@ -2,7 +2,7 @@
 
 `hypershell` 使用随 Runtime 发布的 Linux v6.18 原生 ABI 登记表。x86_64 使用 `common`、`64`。AArch64 使用 `common`、`64`、`renameat`、`rlimit`、`memfd_secret`。两张表分别有 383、325 个编号，按内核表的 syscall 名称精确匹配。保留已经登记但可能由目标内核返回 `ENOSYS` 的编号。升级表时同时审查新增编号、更新内部规则 revision 并运行下列验证。 [x86_64 编号表](https://raw.githubusercontent.com/torvalds/linux/refs/tags/v6.18/arch/x86/entry/syscalls/syscall_64.tbl) · [通用编号表](https://raw.githubusercontent.com/torvalds/linux/v6.18/scripts/syscall.tbl) · [AArch64 ABI 选择](https://raw.githubusercontent.com/torvalds/linux/v6.18/arch/arm64/kernel/Makefile.syscalls)
 
-过滤器先核对 audit 架构，再在 x86_64 检查 x32 ABI 标记和历史编号范围。命中架构或 ABI 守卫固定 `KILL_PROCESS`。通过守卫的未登记编号或表内空洞固定返回 `ENOSYS`，已登记编号继续接受后续规则。准备时探测内核是否支持 `KILL_PROCESS`。
+过滤器先核对 audit 架构，再在 x86_64 检查 x32 ABI 标记和历史编号范围。命中架构或 ABI 守卫固定 `KILL_PROCESS`。通过守卫的未登记编号或表内空洞默认返回 `ENOSYS`，已登记编号继续接受后续规则。准备时探测内核是否支持 `KILL_PROCESS`。
 
 普通拒绝统一使用策略动作 `errno`（`EPERM`）或 `kill_process`。编译时合并固定、预设、可信策略及 Job 的无条件拒绝编号。只有未命中普通拒绝的兼容规则返回 `ENOSYS`，其余已登记调用由本层 `ALLOW` 交给内核处理。解释报告分别列出规则来源、附加项的 ABI 映射状态和对兼容回退的覆盖条件。
 
@@ -32,11 +32,46 @@
 | 固定参数拒绝，目标类型及目标 | `setpriority`、`ioprio_set` | 141、251 | 140、30 | 调用者自身的进程选择器及默认目标值才能继续检查。 |
 | 固定参数拒绝，异步信号 | `fcntl` | 72 | 25 | 拒绝更改异步所有者、信号和启用 O_ASYNC。 |
 | 固定参数拒绝，终端及异步信号 | `ioctl` | 16 | 29 | 拒绝 TIOCSTI、TIOCLINUX、FIOASYNC、FIOSETOWN、SIOCSPGRP。 |
-| 固定参数拒绝，网络或 Unix 控制 | `socket`、`socketpair` | 41、53 | 198、199 | 显式离线策略约束地址族，并保留固定对端的 Unix stream/seqpacket 进程间通信。省略 `[network]` 时不安装这组规则。 |
+| 参数拒绝，网络或 Unix 控制 | `socket`、`socketpair` | 41、53 | 198、199 | 显式离线策略约束地址族，并保留固定对端的 Unix stream/seqpacket 进程间通信。可信 profile 可以另外声明 [socket 创建限制](#socket-创建限制)。 |
 | agent-default、code-execution 普通拒绝 | `kcmp` | 312 | 272 | 基础工作负载无需比较跨进程内核对象。 |
 | code-execution 普通拒绝 | `memfd_create`、`memfd_secret` | 319、447 | 279、447 | 代码执行预设进一步收紧匿名、内存支持的文件描述符。依赖 memfd 的工作负载需选择 agent-default。 |
 | 兼容 ENOSYS | `clone3` | 435 | 435 | BPF 无法检查 clone_args。让 libc 回退到受参数检查的 clone。 |
 | 兼容 ENOSYS，截断补偿 | `openat2` | 437 | 437 | 仅截断补偿开启时提供对旧 openat 的回退，便于检查 O_TRUNC。 |
+
+## 系统调用例外
+
+`syscalls.allow_from_default` 只撤销所列调用的默认拒绝。下表是完整的支持名单。参数检查、架构检查和内核权限继续生效。与 profile 自己的 `additional_deny` 冲突时配置无效，Job 仍可追加拒绝。
+
+只添加工作负载实际需要的调用。
+
+| 类别 | 支持的名称 |
+|---|---|
+| 用户身份 | `setuid`、`setreuid`、`setresuid`、`setfsuid` |
+| 组身份 | `setgid`、`setregid`、`setresgid`、`setfsgid`、`setgroups` |
+| 进程比较和内存管理 | `kcmp`、`process_madvise`、`process_mrelease` |
+| 文件系统配额和挂载树 | `quotactl_fd`、`open_tree_attr` |
+
+未登记的原生 ABI 编号由过滤器返回 `ENOSYS`。下面的片段只为 `kcmp` 声明默认拒绝例外，合入已有的 `[syscalls]` 表。
+
+```toml
+[syscalls]
+allow_from_default = ["kcmp"]
+```
+
+这些选项同时适用于 CLI 和 SDK，记录在准备报告和有效策略摘要中。
+
+## Socket 创建限制
+
+`syscalls.sockets` 对 `socket()` 和 `socketpair()` 的地址族及类型施加参数限制。可以配合继承外层网络或显式离线策略使用。离线策略、syscall 预设和内核权限继续生效。配置继承网络时的目的地址仍由外层网络控制。
+
+```toml
+[syscalls.sockets]
+allowed_families = ["unix", "inet", "inet6", "netlink"]
+deny_inet_raw = true
+deny_legacy_inet_packet = true
+```
+
+`deny_inet_raw` 拒绝 IPv4 和 IPv6 的 `SOCK_RAW`，`deny_legacy_inet_packet` 拒绝旧式 IPv4 `SOCK_PACKET`。
 
 ## 验证
 

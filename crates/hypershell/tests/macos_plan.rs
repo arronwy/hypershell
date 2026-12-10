@@ -76,7 +76,10 @@ fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
     assert!(workspace.join("count").is_file());
     assert!(!outside.exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("runtime shutdown could not confirm cleanup"), "{stderr}");
+    assert!(
+        stderr.contains("runtime shutdown could not confirm cleanup"),
+        "{stderr}"
+    );
     let audit = fs::read_to_string(audit).unwrap();
     assert!(
         audit
@@ -114,7 +117,9 @@ fn trusted_profile_can_grant_writes_outside_workspace_and_scratch() {
         .args(["--workspace"])
         .arg(fixture.0.join("workspace"))
         .args([
-            "--", "/bin/bash", "-c",
+            "--",
+            "/bin/bash",
+            "-c",
             r#"printf ok > "$1" || exit 1; if printf forbidden > "$2"; then exit 2; fi"#,
             "bash",
         ])
@@ -132,12 +137,20 @@ fn trusted_profile_can_grant_writes_outside_workspace_and_scratch() {
         .arg(&profile)
         .args(["--workspace"])
         .arg(fixture.0.join("workspace"))
-        .args(["--restrictions", &restrictions.to_string(), "--", "/usr/bin/true"])
+        .args([
+            "--restrictions",
+            &restrictions.to_string(),
+            "--",
+            "/usr/bin/true",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("job.filesystem cannot grant access"), "{stderr}");
+    assert!(
+        stderr.contains("job.filesystem cannot grant access"),
+        "{stderr}"
+    );
 }
 
 #[test]

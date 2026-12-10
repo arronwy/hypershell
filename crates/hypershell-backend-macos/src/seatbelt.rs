@@ -755,7 +755,9 @@ fn rule(
 ) -> Result<(), ExecutionError> {
     let canonical = fs::canonicalize(path)?;
     if access == "file-write*" && canonical == Path::new("/") {
-        return Err(invalid("filesystem.read_write must not grant the host root"));
+        return Err(invalid(
+            "filesystem.read_write must not grant the host root",
+        ));
     }
     let escaped = quoted_path(&canonical, "non-UTF8 Seatbelt path")?;
     profile.push_str(&format!(

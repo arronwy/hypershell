@@ -1,13 +1,14 @@
 //! Mandatory Linux filesystem boundary, independent of Landlock.
 //!
-//! Parent preparation pins every source and rejects pseudo-filesystem roots and
-//! submounts. The fork child builds a detached, empty tmpfs, attaches those
+//! Parent preparation pins and validates every mount source.
+//! The fork child builds a detached, empty tmpfs, attaches those
 //! sources — directories as recursive subtrees — pivots away from the old
 //! root, and drops all namespace capabilities. Nothing on the post-fork path
 //! allocates.
 
 use super::LaunchError;
 use crate::filesystem::PreparedFilesystem;
+use hypershell_policy::v1::DevicesDefault;
 use std::{
     ffi::{CStr, CString, OsString},
     fs, io,
@@ -49,9 +50,32 @@ struct Grant {
     writable: bool,
     directory: bool,
     device: bool,
-    /// Submounts under this directory at preparation, excluding the grant root.
-    /// File and device grants stay at zero.
-    nested_mount_count: usize,
+    identity: MountIdentity,
+    nested_mounts: Vec<(CString, MountIdentity)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MountIdentity {
+    device: libc::dev_t,
+    inode: libc::ino_t,
+    kind: u64,
+    flags: libc::c_ulong,
+}
+
+impl MountIdentity {
+    fn read(fd: RawFd) -> io::Result<Self> {
+        let stat = stat_fd(fd)?;
+        let mut mount = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(fd, mount.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            kind: filesystem_type(fd)?,
+            flags: unsafe { mount.assume_init() }.f_flag as libc::c_ulong,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -82,6 +106,7 @@ pub(crate) struct NamespacePlan {
     /// Old-root staging path for the procfs visibility bind, computed in
     /// the parent: the trusted child path must not allocate.
     proc_staging: CString,
+    inherited_procfs: bool,
 }
 
 #[repr(C)]
@@ -114,28 +139,37 @@ impl NamespacePlan {
 
     #[cfg(test)]
     pub(crate) fn prepare(filesystem: &PreparedFilesystem) -> Result<Self, LaunchError> {
-        Self::prepare_with_isolation(filesystem, 0, None)
+        Self::prepare_with_isolation(filesystem, 0, None, false)
     }
 
     pub(crate) fn prepare_task(
         filesystem: &PreparedFilesystem,
         isolation: libc::c_int,
         hostname: Option<String>,
+        inherited_procfs: bool,
     ) -> Result<Self, LaunchError> {
         if hostname.is_some() && isolation & libc::CLONE_NEWUTS == 0 {
             return Err(invalid(
                 "setting a hostname requires a private UTS namespace",
             ));
         }
-        Self::prepare_with_isolation(filesystem, isolation, hostname)
+        if inherited_procfs && isolation & libc::CLONE_NEWPID != 0 {
+            return Err(invalid("inherited procfs requires inherited PID namespace"));
+        }
+        Self::prepare_with_isolation(filesystem, isolation, hostname, inherited_procfs)
     }
 
     fn prepare_with_isolation(
         filesystem: &PreparedFilesystem,
         isolation: libc::c_int,
         hostname: Option<String>,
+        inherited_procfs: bool,
     ) -> Result<Self, LaunchError> {
+        crate::kernel_compat::initialize();
         let mountpoints = mountpoints()?;
+        let private_pid = isolation & libc::CLONE_NEWPID != 0;
+        let (devices_mode, devices_allow) = filesystem.devices();
+        let has_device_view = devices_mode != DevicesDefault::Deny || !devices_allow.is_empty();
         let host_shm = if isolation & libc::CLONE_NEWIPC != 0 {
             match fs::canonicalize("/dev/shm") {
                 Ok(path) => Some(path),
@@ -152,20 +186,50 @@ impl NamespacePlan {
             (filesystem.writable(), true),
         ] {
             for path in paths {
-                validate_path(path)?;
-                let source = match filesystem.pin_scratch_grant(path)? {
-                    Some(fd) => fd,
-                    None => alias::open_declared(path)?,
+                validate_path(path, writable, private_pid)?;
+                if path.starts_with("/dev") && (has_device_view || path == Path::new("/dev/null")) {
+                    return Err(invalid(format!(
+                        "filesystem grant {} conflicts with the device view",
+                        path.display()
+                    )));
+                }
+                let (source, resolved) = match filesystem.pin_scratch_grant(path)? {
+                    Some(fd) => (fd, None),
+                    None => alias::open_grant(path, !writable)?,
                 };
+                let host_path = resolved.as_deref().unwrap_or(path);
+                if resolved.is_some() {
+                    validate_path(host_path, false, private_pid)?;
+                    if ["/dev", "/proc"]
+                        .iter()
+                        .any(|root| host_path.starts_with(root) || path.starts_with(root))
+                    {
+                        return Err(invalid(format!(
+                            "read-only file {} conflicts with a reserved view",
+                            path.display()
+                        )));
+                    }
+                    filesystem.validate_readonly_link(path, host_path)?;
+                }
                 let stat = stat_fd(source.as_raw_fd())?;
+                let proc_root = path == Path::new("/proc");
                 if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    requested_aliases.push(RequestedAlias::resolve(path, &source, writable)?);
+                    if proc_root {
+                        return Err(invalid("/proc must be the caller's procfs"));
+                    }
+                    requested_aliases.push(RequestedAlias::resolve(
+                        path,
+                        &source,
+                        writable,
+                        private_pid,
+                    )?);
                     continue;
                 }
-                if host_shm
-                    .as_ref()
-                    .is_some_and(|shm| shm.starts_with(path) || path.starts_with(shm))
-                {
+                if host_shm.as_ref().is_some_and(|shm| {
+                    [path, host_path]
+                        .iter()
+                        .any(|candidate| shm.starts_with(candidate) || candidate.starts_with(shm))
+                }) {
                     return Err(invalid(format!(
                         "private IPC cannot expose host shared memory through {}",
                         path.display()
@@ -178,34 +242,37 @@ impl NamespacePlan {
                         path.display()
                     )));
                 }
-                let kind = filesystem_type(source.as_raw_fd())
-                    .map_err(|error| screening_failed(path, error))?;
-                // Pseudo-filesystems expose authority beyond ordinary files.
-                // The same blacklist applies to every submount, not only the root.
-                reject_pseudo(path, kind)?;
-                let nested_mount_count = if directory {
-                    let nested = nested_mounts(path, &mountpoints);
-                    for mount in &nested {
-                        screen_mount(mount)?;
+                let identity = MountIdentity::read(source.as_raw_fd())?;
+                check_mount_kind(path, identity.kind, writable, private_pid)?;
+                if proc_root {
+                    if !directory
+                        || filesystem_type(source.as_raw_fd())? != libc::PROC_SUPER_MAGIC as u64
+                    {
+                        return Err(invalid("/proc must be the caller's procfs"));
                     }
-                    nested.len()
+                    super::reaper::verify_proc_view_at(source.as_raw_fd())?;
+                }
+                let nested_mounts = if directory {
+                    prepare_nested_mounts(path, &mountpoints, |mount, kind| {
+                        if proc_root && inherited_procfs && kind != libc::PROC_SUPER_MAGIC as u64 {
+                            reject_pseudo(mount, kind)
+                        } else {
+                            check_mount_kind(mount, kind, writable, private_pid)
+                        }
+                    })?
                 } else {
-                    0
+                    Vec::new()
                 };
                 grants.push(Grant {
                     path: path.to_path_buf(),
-                    host_path: CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-                        invalid(format!(
-                            "namespace grant path contains an interior NUL: {}",
-                            path.display()
-                        ))
-                    })?,
+                    host_path: cstring(host_path.as_os_str().as_bytes())?,
                     relative: relative(path)?,
                     source,
                     writable,
                     directory,
                     device: false,
-                    nested_mount_count,
+                    identity,
+                    nested_mounts,
                 });
             }
         }
@@ -219,6 +286,23 @@ impl NamespacePlan {
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.writable.cmp(&right.writable))
         });
+        if let Some(pair) = grants.windows(2).find(|pair| pair[0].path == pair[1].path) {
+            return Err(invalid(format!(
+                "duplicate namespace grant destination {}",
+                pair[0].path.display()
+            )));
+        }
+        for grant in grants.iter().filter(|grant| !grant.directory) {
+            if grants
+                .iter()
+                .any(|other| other.path != grant.path && other.path.starts_with(&grant.path))
+            {
+                return Err(invalid(format!(
+                    "file grant {} has a child destination",
+                    grant.path.display()
+                )));
+            }
+        }
         if grants.len() + requested_aliases.len() > MAX_MOUNTS {
             return Err(invalid("namespace grant count exceeds transport limit"));
         }
@@ -239,6 +323,7 @@ impl NamespacePlan {
         plan.deny_mounts = deny_mounts;
         plan.isolation = isolation;
         plan.hostname = hostname;
+        plan.inherited_procfs = inherited_procfs;
         // Unique per launch, not per process: one launcher process serves
         // concurrent jobs (worker threads, parallel tests), and a shared
         // staging path would race their bind/move pairs. The child path
@@ -256,6 +341,7 @@ impl NamespacePlan {
     }
 
     fn from_grants(grants: Vec<Grant>, aliases: Vec<Alias>) -> Result<Self, LaunchError> {
+        crate::kernel_compat::initialize();
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         if uid != unsafe { libc::geteuid() } || gid != unsafe { libc::getegid() } {
@@ -309,6 +395,7 @@ impl NamespacePlan {
             isolation: 0,
             hostname: None,
             proc_staging: c"/tmp/hypershell-proc".to_owned(),
+            inherited_procfs: false,
         })
     }
 
@@ -316,7 +403,7 @@ impl NamespacePlan {
         &mut self,
         filesystem: &PreparedFilesystem,
         terminal: Option<RawFd>,
-        memory_max: u64,
+        memory_max: Option<u64>,
     ) -> Result<(), LaunchError> {
         let (mode, explicit) = filesystem.devices();
         self.devices = DevicePlan::prepare(
@@ -325,7 +412,7 @@ impl NamespacePlan {
             self.isolation & libc::CLONE_NEWIPC != 0,
             filesystem.private_tmp_path().is_some(),
             terminal,
-            Some(memory_max),
+            memory_max,
         )?;
         Ok(())
     }
@@ -337,6 +424,9 @@ impl NamespacePlan {
     pub(super) fn devices_report(&self) -> serde_json::Value {
         let mut report = self.devices.report();
         if let Some(report) = report.as_object_mut() {
+            if self.inherited_procfs {
+                report.insert("inherited_procfs_readonly".into(), true.into());
+            }
             report.insert(
                 "private_procfs".into(),
                 serde_json::Value::from(self.private_pid()),
@@ -356,7 +446,7 @@ impl NamespacePlan {
                         .to_str()
                         .expect("namespace directory grant is UTF-8")
                         .to_owned(),
-                    grant.nested_mount_count,
+                    grant.nested_mounts.len(),
                 )
             })
             .collect()
@@ -450,7 +540,7 @@ impl NamespacePlan {
 
     /// Mount the private read-only procfs from the workload branch, after
     /// pid_namespace::enter made this task a member of the namespace (pid
-    /// >= 2). The kernel refuses new procfs instances from the task that
+    /// at least 2). The kernel refuses new procfs instances from the task that
     /// only unshared CLONE_NEWPID (it has no PID there), and from any task
     /// outside the namespace. Runs before the capability drop and Landlock
     /// restriction so the mount and its ruleset entry both succeed.
@@ -467,12 +557,9 @@ impl NamespacePlan {
         }
         const MOUNT_ATTR_NOEXEC: u64 = 8;
         unsafe {
-            // Create the instance through the new mount API: the legacy
-            // mount(2) path applies mount_too_revealing-style checks in
-            // addition to the fs_context permission, and refuses this
-            // unprivileged task even though fsopen/fsconfig pass. The
-            // superblock is keyed to this task's pid namespace, so it lists
-            // exactly the task's own processes.
+            // The new API also enforces mount visibility constraints. A
+            // successful fsopen/fsconfig does not imply fsmount permission;
+            // preserve the failure rather than reveal masked outer entries.
             let context = cvt(libc::syscall(libc::SYS_fsopen, c"proc".as_ptr(), 1))? as RawFd;
             let created = libc::syscall(
                 libc::SYS_fsconfig,
@@ -579,7 +666,7 @@ impl NamespacePlan {
                 c"/proc/self/mountinfo".as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC,
             ) as libc::c_long)? as RawFd;
-            let result = scan_mountpoints(fd, |path| {
+            let result = crate::kernel_compat::scan_mounts(fd, |id, parent, path| {
                 let path_bytes = path.to_bytes();
                 for (index, grant) in self.grants.iter().enumerate() {
                     let base = grant.host_path.to_bytes();
@@ -590,19 +677,19 @@ impl NamespacePlan {
                     if !nested {
                         continue;
                     }
-                    let mount = cvt(libc::open(
-                        path.as_ptr(),
-                        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    ) as libc::c_long)? as RawFd;
-                    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-                    let status = libc::fstatfs(mount, stat.as_mut_ptr());
-                    let error = errno();
-                    libc::close(mount);
-                    if status < 0 {
-                        return Err(error);
-                    }
-                    if pseudo_filesystem(stat.assume_init().f_type as u64).is_some() {
-                        return Err(libc::EPERM);
+                    let Some(mount) =
+                        crate::kernel_compat::open_visible_mount(libc::AT_FDCWD, path, id, parent)?
+                    else {
+                        continue;
+                    };
+                    let at = grant
+                        .nested_mounts
+                        .binary_search_by(|(expected, _)| expected.as_bytes().cmp(path_bytes))
+                        .map_err(|_| libc::ESTALE)?;
+                    let observed = MountIdentity::read(mount.as_raw_fd())
+                        .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+                    if grant.nested_mounts[at].1 != observed {
+                        return Err(libc::ESTALE);
                     }
                     counts[index] += 1;
                 }
@@ -616,7 +703,7 @@ impl NamespacePlan {
             .grants
             .iter()
             .zip(counts)
-            .any(|(grant, count)| grant.nested_mount_count != count)
+            .any(|(grant, count)| grant.nested_mounts.len() != count)
         {
             return Err(libc::ESTALE);
         }
@@ -704,17 +791,10 @@ impl NamespacePlan {
                     &how,
                     std::mem::size_of::<OpenHow>(),
                 ))? as RawFd;
-                let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
-                let mut pinned = std::mem::MaybeUninit::<libc::stat>::uninit();
-                if libc::fstat(reopened, current.as_mut_ptr()) < 0
-                    || libc::fstat(grant.source.as_raw_fd(), pinned.as_mut_ptr()) < 0
-                {
-                    return Err(errno());
-                }
-                let current = current.assume_init();
-                let pinned = pinned.assume_init();
-                if current.st_dev != pinned.st_dev || current.st_ino != pinned.st_ino {
-                    return Err(libc::EXDEV);
+                let current = MountIdentity::read(reopened)
+                    .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+                if current != grant.identity {
+                    return Err(libc::ESTALE);
                 }
                 // Directory grants capture the submounts still attached to this
                 // tree. File and device grants have no subtree. A missing
@@ -821,7 +901,9 @@ impl NamespacePlan {
                 } else {
                     AT_EMPTY_PATH
                 };
-                set_attributes(tree, attributes, attr_flags)?;
+                if !crate::kernel_compat::legacy_mounts() {
+                    set_attributes(tree, attributes, attr_flags)?;
+                }
                 let how = OpenHow {
                     flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
                     mode: 0,
@@ -842,6 +924,9 @@ impl NamespacePlan {
                     c"".as_ptr(),
                     MOVE_MOUNT_EMPTY,
                 ))?;
+                if crate::kernel_compat::legacy_mounts() {
+                    set_attributes(tree, attributes, attr_flags)?;
+                }
                 libc::close(target);
                 libc::close(tree);
             }
@@ -998,6 +1083,13 @@ unsafe fn set_attributes(fd: RawFd, attributes: u64, flags: u32) -> Result<(), i
             std::mem::size_of::<MountAttr>(),
         ))
         .map(|_| ())
+        .or_else(|error| {
+            if error == libc::ENOSYS && crate::kernel_compat::legacy_mounts() {
+                crate::kernel_compat::attributes(fd, attributes, flags)
+            } else {
+                Err(error)
+            }
+        })
     }
 }
 
@@ -1023,12 +1115,13 @@ unsafe fn write_map_at(directory: RawFd, path: &CStr, data: &[u8]) -> Result<(),
     }
 }
 
-fn validate_path(path: &Path) -> Result<(), LaunchError> {
+fn validate_path(path: &Path, writable: bool, private_pid: bool) -> Result<(), LaunchError> {
     if !path.is_absolute()
         || path == Path::new("/")
-        || path.starts_with("/dev")
-        || path.starts_with("/proc")
-        || path.starts_with("/sys")
+        || (writable
+            && ["/dev", "/proc", "/sys"]
+                .iter()
+                .any(|root| path.starts_with(root)))
         || path
             .components()
             .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
@@ -1037,6 +1130,44 @@ fn validate_path(path: &Path) -> Result<(), LaunchError> {
             "unsafe namespace grant path {}",
             path.display()
         )));
+    }
+    if private_pid && path.starts_with("/proc") {
+        return Err(invalid(format!(
+            "filesystem grant {} conflicts with private process_view",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_mount_kind(
+    path: &Path,
+    kind: u64,
+    writable: bool,
+    private_pid: bool,
+) -> Result<(), LaunchError> {
+    if private_pid && kind == libc::PROC_SUPER_MAGIC as u64 {
+        return Err(invalid(format!(
+            "outer procfs at {} conflicts with private process_view",
+            path.display()
+        )));
+    }
+    if writable
+        || matches!(
+            pseudo_filesystem(kind),
+            Some(
+                "nsfs"
+                    | "mqueue"
+                    | "sockfs"
+                    | "pipefs"
+                    | "anon_inode"
+                    | "devpts"
+                    | "debugfs"
+                    | "tracefs"
+            )
+        )
+    {
+        reject_pseudo(path, kind)?;
     }
     Ok(())
 }
@@ -1078,6 +1209,7 @@ unsafe fn cvt(result: libc::c_long) -> Result<libc::c_long, i32> {
     }
 }
 
+#[allow(clippy::unnecessary_cast)] // libc f_type differs between glibc and musl.
 fn filesystem_type(fd: RawFd) -> io::Result<u64> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fd is live and info is writable storage.
@@ -1128,48 +1260,32 @@ fn screening_failed(path: &Path, error: io::Error) -> LaunchError {
     ))
 }
 
-fn is_directory_nofollow(path: &Path) -> Result<bool, LaunchError> {
-    let name = cstring(path.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe {
-        libc::fstatat(
-            libc::AT_FDCWD,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } < 0
-    {
-        return Err(screening_failed(path, io::Error::last_os_error()));
-    }
-    Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
-}
-
-/// Open a mountpoint the way preparation screens it: `O_PATH|O_NOFOLLOW`, and
-/// `O_DIRECTORY` when the mountpoint itself is a directory. Failure refuses
-/// the whole grant.
-fn screen_mount(path: &Path) -> Result<(), LaunchError> {
-    let mut flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    if is_directory_nofollow(path)? {
-        flags |= libc::O_DIRECTORY;
-    }
-    let name = cstring(path.as_os_str().as_bytes())?;
-    let fd = unsafe { libc::open(name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(screening_failed(path, io::Error::last_os_error()));
-    }
-    // SAFETY: open returned a fresh descriptor, released when this scope ends.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let kind = filesystem_type(fd.as_raw_fd()).map_err(|error| screening_failed(path, error))?;
-    reject_pseudo(path, kind)
-}
-
-fn nested_mounts<'a>(grant: &Path, mounts: &'a [PathBuf]) -> Vec<&'a Path> {
-    mounts
+fn prepare_nested_mounts(
+    grant: &Path,
+    mounts: &[MountPoint],
+    check: impl Fn(&Path, u64) -> Result<(), LaunchError>,
+) -> Result<Vec<(CString, MountIdentity)>, LaunchError> {
+    let mut nested = Vec::new();
+    for mount in mounts
         .iter()
-        .map(PathBuf::as_path)
-        .filter(|mount| *mount != grant && mount.starts_with(grant))
-        .collect()
+        .filter(|mount| mount.path != grant && mount.path.starts_with(grant))
+    {
+        let name = cstring(mount.path.as_os_str().as_bytes())?;
+        let Some(fd) =
+            crate::kernel_compat::open_visible_mount(libc::AT_FDCWD, &name, mount.id, mount.parent)
+                .map_err(|error| {
+                    screening_failed(&mount.path, io::Error::from_raw_os_error(error))
+                })?
+        else {
+            continue;
+        };
+        let identity = MountIdentity::read(fd.as_raw_fd())
+            .map_err(|error| screening_failed(&mount.path, error))?;
+        check(&mount.path, identity.kind)?;
+        nested.push((name, identity));
+    }
+    nested.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(nested)
 }
 
 /// Read only the fifth field of each mountinfo line. Long overlay filesystem
@@ -1178,90 +1294,38 @@ unsafe fn scan_mountpoints(
     fd: RawFd,
     mut visit: impl FnMut(&CStr) -> Result<(), i32>,
 ) -> Result<(), i32> {
-    let mut buffer = [0_u8; 4096];
-    let mut path = [0_u8; libc::PATH_MAX as usize];
-    let (mut field, mut len) = (0, 0);
-    loop {
-        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if count < 0 {
-            let error = unsafe { errno() };
-            if error == libc::EINTR {
-                continue;
-            }
-            return Err(error);
-        }
-        if count == 0 {
-            return if field == 0 {
-                Ok(())
-            } else {
-                Err(libc::EINVAL)
+    unsafe { crate::kernel_compat::scan_mounts(fd, |_, _, path| visit(path)) }
+}
+
+struct MountPoint {
+    path: PathBuf,
+    id: u64,
+    parent: u64,
+}
+
+fn mountpoints() -> Result<Vec<MountPoint>, LaunchError> {
+    fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|field| field.parse().ok())
+                    .ok_or_else(|| invalid("invalid mount identity"))
             };
-        }
-        for &byte in &buffer[..count as usize] {
-            match byte {
-                b'\n' if field >= 5 => {
-                    field = 0;
-                    len = 0;
-                }
-                b'\n' => return Err(libc::EINVAL),
-                b' ' => {
-                    if field == 4 {
-                        visit(decode_child_mount_path(&mut path, len)?)?;
-                    }
-                    field += 1;
-                }
-                _ if field == 4 => {
-                    if len == path.len() - 1 {
-                        return Err(libc::ENAMETOOLONG);
-                    }
-                    path[len] = byte;
-                    len += 1;
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn decode_child_mount_path(path: &mut [u8], len: usize) -> Result<&CStr, i32> {
-    let (mut source, mut target) = (0, 0);
-    while source < len {
-        if path[source] == b'\\' {
-            let digits = path
-                .get(source + 1..source + 4)
-                .filter(|_| source + 4 <= len)
-                .ok_or(libc::EINVAL)?;
-            if digits.iter().any(|byte| !(b'0'..=b'7').contains(byte)) {
-                return Err(libc::EINVAL);
-            }
-            let value = u16::from(digits[0] - b'0') * 64
-                + u16::from(digits[1] - b'0') * 8
-                + u16::from(digits[2] - b'0');
-            if value == 0 || value > 255 {
-                return Err(libc::EINVAL);
-            }
-            path[target] = value as u8;
-            source += 4;
-        } else {
-            path[target] = path[source];
-            source += 1;
-        }
-        target += 1;
-    }
-    path[target] = 0;
-    CStr::from_bytes_with_nul(&path[..=target]).map_err(|_| libc::EINVAL)
-}
-
-fn mountpoints() -> Result<Vec<PathBuf>, LaunchError> {
-    let mut result = Vec::new();
-    for line in fs::read_to_string("/proc/self/mountinfo")?.lines() {
-        let encoded = line
-            .split_whitespace()
-            .nth(4)
-            .ok_or_else(|| invalid("malformed namespace mountinfo"))?;
-        result.push(decode_mount_path(encoded)?);
-    }
-    Ok(result)
+            let id = number()?;
+            let parent = number()?;
+            let path = fields
+                .nth(2)
+                .ok_or_else(|| invalid("malformed namespace mountinfo"))?;
+            Ok(MountPoint {
+                path: decode_mount_path(path)?,
+                id,
+                parent,
+            })
+        })
+        .collect()
 }
 
 fn decode_mount_path(encoded: &str) -> Result<PathBuf, LaunchError> {
@@ -1405,11 +1469,12 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
             path: PathBuf::from("/dev/null"),
             host_path: CString::new("/dev/null").unwrap(),
             relative: CString::new("dev/null").unwrap(),
+            identity: MountIdentity::read(source.as_raw_fd())?,
             source,
             writable: false,
             directory: false,
             device: true,
-            nested_mount_count: 0,
+            nested_mounts: Vec::new(),
         }],
         Vec::new(),
     )
@@ -1615,17 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_mounts_are_descendants_only() {
-        let mounts =
-            ["/usr", "/usr/lib", "/usr/lib/wsl/drivers", "/usr2", "/var"].map(PathBuf::from);
-        let nested = nested_mounts(Path::new("/usr"), &mounts);
-        assert_eq!(
-            nested,
-            vec![Path::new("/usr/lib"), Path::new("/usr/lib/wsl/drivers")]
-        );
-    }
-
-    #[test]
     fn pseudo_filesystem_names_cover_sign_extended_magics() {
         assert_eq!(pseudo_filesystem(0x9fa0), Some("procfs"));
         assert_eq!(pseudo_filesystem(0xffff_ffff_f97c_ff8c), Some("selinuxfs"));
@@ -1638,12 +1692,16 @@ mod tests {
 
     #[test]
     fn proc_and_devpts_fail_pseudo_screening() {
-        let proc = screen_mount(Path::new("/proc")).unwrap_err().to_string();
+        let proc = check_mount_kind(Path::new("/proc"), 0x9fa0, true, false)
+            .unwrap_err()
+            .to_string();
         assert!(proc.contains("/proc"), "{proc}");
         assert!(proc.contains("procfs"), "{proc}");
         assert!(proc.contains("f_type=0x9fa0"), "{proc}");
         if Path::new("/dev/pts").is_dir() {
-            let pts = screen_mount(Path::new("/dev/pts")).unwrap_err().to_string();
+            let pts = check_mount_kind(Path::new("/dev/pts"), 0x1cd1, false, false)
+                .unwrap_err()
+                .to_string();
             assert!(pts.contains("/dev/pts"), "{pts}");
             assert!(pts.contains("devpts"), "{pts}");
             assert!(pts.contains("f_type=0x1cd1"), "{pts}");
@@ -1651,23 +1709,42 @@ mod tests {
     }
 
     #[test]
+    fn readonly_mount_kinds_keep_debug_and_tracing_out() {
+        for (kind, name) in [(0x6462_6720, "debugfs"), (0x7472_6163, "tracefs")] {
+            let error = check_mount_kind(Path::new("/test-mount"), kind, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name), "{error}");
+        }
+        for kind in [
+            0xef53,
+            0x9fa0,
+            0x6265_6572,
+            0x0027_e0eb,
+            0x6367_7270,
+            0x7363_6673,
+            0xf97c_ff8c,
+            0xde5e_81e4,
+            0xcafe_4a11,
+        ] {
+            assert!(check_mount_kind(Path::new("/test-mount"), kind, false, false).is_ok());
+        }
+    }
+
+    #[test]
     fn usr_data_submounts_prepare_instead_of_a_nested_mount_refusal() {
         let mounts = mountpoints().unwrap();
-        let nested = nested_mounts(Path::new("/usr"), &mounts);
+        let nested = prepare_nested_mounts(Path::new("/usr"), &mounts, |_, _| Ok(())).unwrap();
         if nested.is_empty() {
             eprintln!("SKIP reason=/usr has no nested mounts on this host");
             return;
         }
-        for mount in &nested {
-            if let Err(error) = screen_mount(mount) {
-                let text = error.to_string();
-                assert!(
-                    text.contains("unsupported pseudo-filesystem"),
-                    "unexpected screening failure: {text}"
-                );
-                eprintln!("SKIP reason=/usr contains a pseudo-filesystem submount: {text}");
-                return;
-            }
+        if nested
+            .iter()
+            .any(|(_, mount)| pseudo_filesystem(mount.kind).is_some())
+        {
+            eprintln!("SKIP reason=/usr contains a pseudo-filesystem submount");
+            return;
         }
         let root = std::env::temp_dir().join(format!(
             "hypershell-ns-usr-{}-{}",
@@ -1711,7 +1788,7 @@ mod tests {
     #[test]
     fn shipped_python_code_profile_prepares_usr_subtree() {
         let mounts = mountpoints().unwrap();
-        let nested = nested_mounts(Path::new("/usr"), &mounts);
+        let nested = prepare_nested_mounts(Path::new("/usr"), &mounts, |_, _| Ok(())).unwrap();
         if nested.is_empty() {
             eprintln!("SKIP reason=/usr has no nested mounts on this host");
             return;
@@ -1744,7 +1821,7 @@ mod tests {
         let filesystem = filesystem::prepare(&snapshot).unwrap();
         let task = snapshot.task_policy().unwrap();
         let flags = NamespacePlan::task_flags(task, true);
-        let plan = NamespacePlan::prepare_task(&filesystem, flags, task.hostname.clone())
+        let plan = NamespacePlan::prepare_task(&filesystem, flags, task.hostname.clone(), false)
             .unwrap_or_else(|error| {
                 panic!("shipped python-code must prepare despite /usr submounts: {error}");
             });

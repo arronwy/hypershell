@@ -19,6 +19,8 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 
 Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)。
 
+Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
+
 Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
 
 ## 快速开始

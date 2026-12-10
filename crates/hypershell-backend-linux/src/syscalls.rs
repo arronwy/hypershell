@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use hypershell_policy::v1::LinuxSyscallPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -149,6 +150,8 @@ pub struct SyscallPlan {
     /// still bound every descendant.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     session_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_policy: Option<LinuxSyscallPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -225,6 +228,10 @@ pub(crate) fn for_task(
         document.syscalls.additional_deny.iter().cloned().collect(),
     );
     plan.set_session_control(document.syscalls.session_control);
+    if document.syscalls.linux != LinuxSyscallPolicy::default() {
+        plan.set_linux_policy(&document.syscalls.linux)
+            .map_err(crate::enforcement::LaunchError::Unsupported)?;
+    }
     plan.apply_job_additional_deny(
         &snapshot
             .job_restrictions()
@@ -246,7 +253,24 @@ impl SyscallPlan {
             additional_deny,
             job_additional_deny: BTreeSet::new(),
             session_control: false,
+            linux_policy: None,
         }
+    }
+
+    pub fn set_linux_policy(&mut self, policy: &LinuxSyscallPolicy) -> Result<(), &'static str> {
+        let mut policy = policy.clone();
+        policy.validate()?;
+        policy.validate_additional_deny(&self.additional_deny)?;
+        self.linux_policy = Some(policy);
+        Ok(())
+    }
+
+    fn lifted(&self, name: &str) -> bool {
+        (self.session_control && name == "setsid")
+            || self
+                .linux_policy
+                .as_ref()
+                .is_some_and(|p| p.allow_from_default.iter().any(|n| n == name))
     }
 
     pub(crate) fn set_session_control(&mut self, enabled: bool) {
@@ -258,6 +282,10 @@ impl SyscallPlan {
     }
 
     pub fn validate_for_linux(&self) -> Result<(), &'static str> {
+        if let Some(options) = &self.linux_policy {
+            options.clone().validate()?;
+            options.validate_additional_deny(&self.additional_deny)?;
+        }
         if matches!(self.preset, Preset::Strict | Preset::Custom) {
             return Err("syscalls.preset strict/custom is unsupported for execution");
         }
@@ -294,10 +322,9 @@ impl SyscallPlan {
         // session_control lifts only the unconditional setsid denial: the
         // launcher already gave the payload its own session, so the syscall
         // is a supervision primitive here, not a job-control escape.
-        let lifted = |name: &str| self.session_control && name == "setsid";
         abi.fixed_deny()
             .chain(self.preset_deny())
-            .filter(|name| !lifted(name))
+            .filter(|name| !self.lifted(name))
             .map(|name| {
                 abi.number(name)
                     .expect("fixed syscall rules must bind on their ABI")
@@ -330,11 +357,10 @@ impl SyscallPlan {
             hash.update(name.as_bytes());
             hash.update(b"\0");
         }
-        let lifted = |name: &str| self.session_control && name == "setsid";
         for name in abi
             .fixed_deny()
             .chain(self.preset_deny())
-            .filter(|name| !lifted(name))
+            .filter(|name| !self.lifted(name))
         {
             hash.update(name.as_bytes());
             hash.update(b"\0");
@@ -401,12 +427,15 @@ impl SyscallPlan {
             json!({"name": name, "number": abi.number(name), "source": source,
                 "action": action_name(self.action)})
         };
-        let lifted = |name: &str| self.session_control && name == "setsid";
         let mut rules = abi
             .fixed_deny()
-            .filter(|name| !lifted(name))
+            .filter(|name| !self.lifted(name))
             .map(|name| ordinary(name, "backend"))
-            .chain(self.preset_deny().map(|name| ordinary(name, "preset")))
+            .chain(
+                self.preset_deny()
+                    .filter(|name| !self.lifted(name))
+                    .map(|name| ordinary(name, "preset")),
+            )
             .collect::<Vec<_>>();
         if self.session_control {
             rules.push(json!({"name": "setsid", "number": abi.number("setsid"),
@@ -440,6 +469,7 @@ impl SyscallPlan {
             "effective_rules_digest": self.rules_digest(),
             "abi_guard_action": "kill_process",
             "unknown_number_action": "ENOSYS",
+            "allow_from_default": self.linux_policy.as_ref().map(|p| &p.allow_from_default).into_iter().flatten().collect::<Vec<_>>(),
             "known_number_default": "allow_after_all_checks",
             "additional_deny": additional,
             "unconditional_deny_numbers": self.denied_numbers(abi),

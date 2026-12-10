@@ -353,9 +353,11 @@ fn restore_directory_mode(fd: RawFd, stat: &libc::stat) -> io::Result<()> {
     const FCHMODAT2: libc::c_long = libc::SYS_fchmodat2;
     // SAFETY: fd pins a verified directory. AT_EMPTY_PATH changes that fixed
     // object, including O_PATH fds, without following any payload symlinks.
-    // Linux 6.6 is the production baseline; older/outer-blocked kernels fail
-    // cleanup explicitly when this recovery is necessary.
+    // Fall back on the pinned descriptor only when the syscall is unavailable.
     if unsafe { libc::syscall(FCHMODAT2, fd, c"".as_ptr(), 0o700, libc::AT_EMPTY_PATH) } < 0 {
+        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            return crate::kernel_compat::restore_directory_mode(fd);
+        }
         return Err(io::Error::other(format!(
             "cannot restore scratch directory owner permissions: {}",
             io::Error::last_os_error()

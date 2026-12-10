@@ -58,6 +58,22 @@ pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
     Ok((descriptor, probe_native(backend.as_ref())?))
 }
 
+pub fn runtime_for(
+    snapshot: &hypershell_core::policy::PolicySnapshot,
+) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
+    let backend = native()?;
+    let descriptor = backend.descriptor();
+    let probe = backend
+        .probe_for_policy(snapshot)
+        .map_err(io::Error::other)?;
+    let registry = BackendRegistry::new(vec![backend]).map_err(io::Error::other)?;
+    Ok((
+        Runtime::new(registry).map_err(io::Error::other)?,
+        descriptor,
+        probe,
+    ))
+}
+
 pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
     let backend = native()?;
     let descriptor = backend.descriptor();

@@ -502,7 +502,7 @@ fn run_inner(
     } else {
         None
     };
-    let (runtime, _, observation) = crate::platform::runtime()?;
+    let (runtime, _, observation) = crate::platform::runtime_for(&snapshot)?;
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
@@ -573,6 +573,7 @@ fn run_job(
         return Ok(status);
     }
     let policy_hash = prepared.policy_hash().to_owned();
+    let resource_setup = prepared.enforcement_report().resource_setup_after_exec();
     let mut forwarding = ForwardingGuard::new();
     let handle = match runtime.execute(prepared) {
         Ok(handle) => handle,
@@ -594,7 +595,8 @@ fn run_job(
                 audit.enqueue(
                     Context::policy("run", &job.snapshot)
                         .with_policy_hash(&policy_hash)
-                        .with_job(handle.id(), Some(pid)),
+                        .with_job(handle.id(), Some(pid))
+                        .with_resource_setup(resource_setup.as_ref()),
                     AuditEvent::SandboxStarted,
                 )?;
                 started = true;
@@ -643,7 +645,8 @@ fn run_job(
                         audit.enqueue(
                             Context::policy("run", &job.snapshot)
                                 .with_policy_hash(&policy_hash)
-                                .with_job(handle.id(), Some(pid)),
+                                .with_job(handle.id(), Some(pid))
+                                .with_resource_setup(resource_setup.as_ref()),
                             AuditEvent::SandboxStarted,
                         )?;
                     }
@@ -675,7 +678,9 @@ fn run_job(
         terminal_io.finish();
         Ok(())
     } else {
-        output.write_all(&result.stdout).and_then(|()| output.flush())
+        output
+            .write_all(&result.stdout)
+            .and_then(|()| output.flush())
     };
     let stderr_result = error_output
         .write_all(&result.stderr)
@@ -974,7 +979,8 @@ impl StdinSource {
         })
     }
     fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-        let count = unsafe { libc::read(self.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+        let count =
+            unsafe { libc::read(self.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
         if count < 0 {
             Err(io::Error::last_os_error())
         } else {
