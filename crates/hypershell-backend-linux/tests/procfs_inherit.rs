@@ -21,10 +21,13 @@ assert pathlib.Path('/proc/{}/status').is_file()
 assert os.readlink('/proc/self/ns/user') != {caller_user:?}
 assert os.readlink('/proc/self/ns/mnt') != {caller_mount:?}
 assert os.readlink('/proc/self/ns/pid') == {caller_pid:?}
+stat = os.statvfs('/proc/sys/kernel')
+assert stat.f_flag & os.ST_RDONLY, (stat.f_flag, 'procfs is not mounted read-only')
+# Ordinary users may hit EACCES before the read-only mount check; the mount flag above is authoritative.
 try:
     os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
 except OSError as e:
-    assert e.errno == errno.EROFS, e
+    assert e.errno in (errno.EROFS, errno.EACCES), e
 else:
     raise AssertionError('procfs is writable')
 print('INHERITED_PROC_OK')
