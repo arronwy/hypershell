@@ -134,10 +134,7 @@ mod tests {
             .to_string()
             .contains("process"));
         for (before, after) in [
-            (
-                "[execution]",
-                "[execution]\nallow_child_proccesses = false",
-            ),
+            ("[execution]", "[execution]\nallow_child_proccesses = false"),
             (
                 "[execution]",
                 "[execution]\nallow_child_processes = \"false\"",

@@ -134,6 +134,17 @@ pub struct PreparationReport {
     pub details: Value,
 }
 
+impl PreparationReport {
+    /// Resource evidence for a caller that has confirmed workload exec.
+    pub fn resource_setup_after_exec(&self) -> Option<Value> {
+        let mut setup = self.details.get("resource_setup")?.clone();
+        if let Some(limit) = setup["requested_limits"]["open_files_max"].as_u64() {
+            setup["installed_limits"]["open_files_max"] = limit.into();
+        }
+        Some(setup)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub enum Stage {
@@ -157,11 +168,19 @@ pub enum Stage {
     Credentials,
     Capabilities,
     ResourceLimits,
+    ProcfsMount,
 }
 
 pub trait Backend: Send + Sync {
     fn descriptor(&self) -> BackendDescriptor;
     fn probe(&self) -> Result<BackendProbe, ExecutionError>;
+    /// Resource prerequisites may depend on a validated policy, never Job overrides.
+    fn probe_for_policy(
+        &self,
+        _policy: &crate::policy::PolicySnapshot,
+    ) -> Result<BackendProbe, ExecutionError> {
+        self.probe()
+    }
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError>;
 }
 
@@ -355,6 +374,36 @@ impl BackendRegistry {
         boundary: Boundary,
         required_controls: &[String],
     ) -> Result<&dyn Backend, String> {
+        self.select_impl(requested, preferences, boundary, required_controls, None)
+    }
+
+    pub fn select_for_policy(
+        &self,
+        policy: &crate::policy::PolicySnapshot,
+    ) -> Result<&dyn Backend, String> {
+        let runtime = &policy.declaration().runtime;
+        let boundary = if runtime.minimum_boundary == "guest_kernel" {
+            Boundary::GuestKernel
+        } else {
+            Boundary::Process
+        };
+        self.select_impl(
+            &runtime.backend,
+            &runtime.preferred_backends,
+            boundary,
+            &runtime.required_controls,
+            Some(policy),
+        )
+    }
+
+    fn select_impl(
+        &self,
+        requested: &str,
+        preferences: &[String],
+        boundary: Boundary,
+        required_controls: &[String],
+        policy: Option<&crate::policy::PolicySnapshot>,
+    ) -> Result<&dyn Backend, String> {
         let mut candidates: Vec<_> = self
             .backends
             .iter()
@@ -376,7 +425,10 @@ impl BackendRegistry {
                 ));
                 continue;
             }
-            let probe = match backend.probe() {
+            let probe = match policy.map_or_else(
+                || backend.probe(),
+                |policy| backend.probe_for_policy(policy),
+            ) {
                 Ok(probe) => probe,
                 Err(error) => {
                     reasons.push(format!("{} probe failed: {error}", descriptor.id));

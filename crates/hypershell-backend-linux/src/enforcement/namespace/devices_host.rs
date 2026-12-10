@@ -102,24 +102,7 @@ impl Node {
     }
 
     fn mount_id(&self) -> io::Result<u64> {
-        let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
-        let status = unsafe {
-            libc::statx(
-                self.fd.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                libc::STATX_MNT_ID,
-                stat.as_mut_ptr(),
-            )
-        };
-        if status < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let stat = unsafe { stat.assume_init() };
-        if stat.stx_mask & libc::STATX_MNT_ID == 0 {
-            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-        }
-        Ok(stat.stx_mnt_id)
+        crate::kernel_compat::mount_id(self.fd.as_raw_fd()).map_err(io::Error::from_raw_os_error)
     }
 
     fn source(&self, path: &Path, recursive: bool, attributes: u64) -> Result<Source, LaunchError> {
@@ -175,6 +158,7 @@ pub(super) fn prepare(
     reject_pseudo(root, filesystem_type(root_node.fd.as_raw_fd())?)?;
     let mut observed: Vec<_> = mountpoints()?
         .into_iter()
+        .map(|mount| mount.path)
         .filter(|path| path != root && path.starts_with(root))
         .collect();
     observed.sort();

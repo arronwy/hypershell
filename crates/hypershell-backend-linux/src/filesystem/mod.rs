@@ -26,6 +26,8 @@ pub struct PreparedFilesystem {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
     denied: Vec<DirectoryDeny>,
+    missing_denies: Vec<PathBuf>,
+    readonly_narrowed: bool,
     scratch: Option<ScratchLease>,
     private_tmp: Option<PathBuf>,
     devices_default: hypershell_core::policy::v1::DevicesDefault,
@@ -55,6 +57,40 @@ impl PreparedFilesystem {
 
     pub(crate) fn denied(&self) -> &[DirectoryDeny] {
         &self.denied
+    }
+
+    pub(crate) fn validate_readonly_link(
+        &self,
+        declared: &Path,
+        source: &Path,
+    ) -> Result<(), LaunchError> {
+        for path in [declared, source] {
+            if self
+                .denied
+                .iter()
+                .any(|deny| path.starts_with(&deny.declared) || path.starts_with(&deny.resolved))
+                || self
+                    .missing_denies
+                    .iter()
+                    .any(|deny| path.starts_with(deny))
+            {
+                return Err(LaunchError::InvalidPlan(format!(
+                    "read-only file {} targets denied path {}",
+                    declared.display(),
+                    path.display()
+                )));
+            }
+        }
+        // A Job can narrow a directory grant to a file. Its link must not
+        // make a different source visible after that narrowing was compiled.
+        if self.readonly_narrowed && !self.readonly.iter().any(|path| path == source) {
+            return Err(LaunchError::InvalidPlan(format!(
+                "narrowed read-only file {} requires an exact grant for {}",
+                declared.display(),
+                source.display()
+            )));
+        }
+        Ok(())
     }
 
     pub fn scratch_path(&self) -> Option<&Path> {
@@ -115,6 +151,8 @@ fn prepare_plain(snapshot: &PolicySnapshot) -> Result<PreparedFilesystem, Launch
         readonly: snapshot.fs().readonly().to_vec(),
         writable: snapshot.fs().writable().to_vec(),
         denied: snapshot.fs().deny().to_vec(),
+        missing_denies: snapshot.fs().missing_denies().to_vec(),
+        readonly_narrowed: readonly_narrowed(snapshot),
         scratch,
         private_tmp,
         devices_default: snapshot.fs().devices_default(),
@@ -147,11 +185,21 @@ fn prepare_scratch(snapshot: &PolicySnapshot) -> Result<PreparedFilesystem, Laun
         readonly: snapshot.fs().readonly().to_vec(),
         writable: snapshot.fs().writable().to_vec(),
         denied: snapshot.fs().deny().to_vec(),
+        missing_denies: snapshot.fs().missing_denies().to_vec(),
+        readonly_narrowed: readonly_narrowed(snapshot),
         scratch: Some(scratch),
         private_tmp,
         devices_default: snapshot.fs().devices_default(),
         devices_allow: snapshot.fs().devices_allow().to_vec(),
     })
+}
+
+fn readonly_narrowed(snapshot: &PolicySnapshot) -> bool {
+    snapshot
+        .job_restrictions()
+        .filesystem
+        .as_ref()
+        .is_some_and(|job| job.read_only.is_some())
 }
 
 fn prepare_private_tmp(

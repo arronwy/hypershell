@@ -29,6 +29,8 @@ pub struct Context<'a> {
     policy_hash: Option<&'a str>,
     job_id: Option<JobId>,
     pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_setup: Option<&'a serde_json::Value>,
 }
 
 impl<'a> Context<'a> {
@@ -41,6 +43,7 @@ impl<'a> Context<'a> {
             policy_hash: None,
             job_id: None,
             pid: None,
+            resource_setup: None,
         }
     }
 
@@ -55,6 +58,11 @@ impl<'a> Context<'a> {
 
     pub fn with_policy_hash(mut self, policy_hash: &'a str) -> Self {
         self.policy_hash = Some(policy_hash);
+        self
+    }
+
+    pub fn with_resource_setup(mut self, details: Option<&'a serde_json::Value>) -> Self {
+        self.resource_setup = details;
         self
     }
 

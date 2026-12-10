@@ -45,12 +45,14 @@ drop = ["ALL"]
 add = []
 
 [syscalls]
+allow_from_default = []
 preset = "code-execution"
 additional_deny = []
 action = "errno"
 notify = []
 
 [resources]
+mode = "required"
 cpu_max = "100%"
 memory_max = "512MiB"
 swap_max = "0B"

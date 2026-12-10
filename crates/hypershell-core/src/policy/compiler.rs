@@ -524,9 +524,15 @@ fn resolve_directory_denies(
 fn check_regular_filesystem_path(field: &str, path: &Path, linux: bool) -> Result<(), PolicyError> {
     // Preparation may need to handle missing paths, including a managed
     // scratch root. A successful resolution additionally catches aliases to /dev.
+    let readonly = matches!(
+        field,
+        "filesystem.read_only" | "filesystem.read_only_if_exists" | "job.filesystem.read_only"
+    );
     if linux
         && (path.starts_with("/dev")
             || physical_location(path).is_ok_and(|target| target.starts_with("/dev")))
+        && (!readonly
+            || fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()))
     {
         return Err(invalid(format!(
             "{field}: {} is in the reserved /dev tree",

@@ -12,6 +12,7 @@ use crate::{
     filesystem,
     policy::PolicySnapshot,
 };
+use hypershell_policy::v1::ResourceMode;
 use serde::Serialize;
 use std::{
     ffi::{CStr, CString, OsString},
@@ -108,6 +109,10 @@ pub struct KernelEnforcementReport {
     pub network_mode: NetMode,
     pub namespace_views: NamespaceObservations,
     pub requested_hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub procfs_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_cleanup: Option<serde_json::Value>,
     /// Required values checked in the confined child before it becomes ready.
     pub no_new_privileges_required: bool,
     pub capability_target: Vec<&'static str>,
@@ -130,7 +135,10 @@ pub struct KernelEnforcementReport {
     pub outer_listener_conflict: bool,
     pub seccomp_instructions: usize,
     pub resource_limits_enforced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_setup: Option<serde_json::Value>,
     pub cgroup_limits: CgroupResourceLimits,
+    #[serde(serialize_with = "serialize_optional_limit")]
     pub open_files_max: u64,
     pub resource_budget: serde_json::Value,
     pub disk_quota: serde_json::Value,
@@ -180,7 +188,9 @@ impl LaunchPlan {
         mut spec: LaunchSpec,
     ) -> Result<Self, LaunchError> {
         if snapshot.process().interactive() && spec.terminal.is_none() {
-            return Err(LaunchError::Unsupported("interactive policy requires an exclusively allocated PTY; IPC/SDK terminal transport is not implemented"));
+            return Err(LaunchError::Unsupported(
+                "interactive policy requires an exclusively allocated PTY; IPC/SDK terminal transport is not implemented",
+            ));
         }
         if !snapshot.process().interactive() && spec.terminal.is_some() {
             return Err(invalid(
@@ -299,6 +309,12 @@ impl LaunchPlan {
         Ok(self)
     }
 
+    pub(crate) fn inherits_procfs(&self) -> bool {
+        self.enforcement_report
+            .as_ref()
+            .is_some_and(|r| r.procfs_mode.is_some())
+    }
+
     /// Compile supported kernel policy and resource limits in the parent. No caller thread
     /// is restricted. Successful child installation is still mandatory.
     pub fn compile_enforcement(mut self, probe: &ProbeReport) -> Result<Self, LaunchError> {
@@ -307,6 +323,27 @@ impl LaunchPlan {
             "Linux backend requires a v1 task policy",
         ))?;
         let declaration = self.snapshot.declaration();
+        let resource_mode = declaration.resources.mode;
+        let external_resources = resource_mode == ResourceMode::External;
+        crate::kernel_compat::initialize();
+        let inherited_procfs = external_resources
+            && !task.pid_private
+            && self
+                .snapshot
+                .fs()
+                .readonly()
+                .iter()
+                .any(|path| path == std::path::Path::new("/proc"));
+        if inherited_procfs && (self.terminal.is_some() || declaration.syscalls.session_control) {
+            return Err(LaunchError::Unsupported(
+                "external resources with inherited PID and read-only /proc require noninteractive execution with syscalls.session_control=false",
+            ));
+        }
+        if external_resources && !(task.pid_private || inherited_procfs) {
+            return Err(LaunchError::Unsupported(
+                "external resources require a private PID namespace or an explicit read-only /proc grant with inherited PID",
+            ));
+        }
         let net_mode = match &declaration.network {
             None => NetMode::Host,
             Some(network) if network.is_offline() => NetMode::None,
@@ -329,9 +366,12 @@ impl LaunchPlan {
         let subject = crate::identity::Subject::prepare(&self.snapshot, namespace_flags)?;
         let syscalls = crate::syscalls::for_task(&self.snapshot)?;
         let resources = &declaration.resources;
-        let cgroup_limits = CgroupResourceLimits::for_policy(resources)?;
-        let open_files_max = file_descriptor_limit(resources.open_files_max)?;
-        self.open_files_max = Some(open_files_max);
+        let cgroup_limits = (!external_resources)
+            .then(|| CgroupResourceLimits::for_policy(resources))
+            .transpose()?;
+        self.open_files_max = (resources.open_files_max != 0)
+            .then(|| file_descriptor_limit(resources.open_files_max))
+            .transpose()?;
         self.resource_budget = Some(ResourceBudget::new(resources)?);
         for (name, requested, available) in [
             ("pid", namespace_views.pid, probe.namespaces.pid),
@@ -351,7 +391,9 @@ impl LaunchPlan {
         }
         self.filesystem = Some(filesystem);
         if self.cgroup.is_some() {
-            return Err(LaunchError::Unsupported("execution requires a fresh private cgroup; external targets cannot supply resource enforcement"));
+            return Err(LaunchError::Unsupported(
+                "execution requires a fresh private cgroup; external targets cannot supply resource enforcement",
+            ));
         }
         validate_cgroup_grants(self.snapshot.fs().writable())?;
         let filesystem = self.filesystem.as_ref().unwrap();
@@ -359,6 +401,7 @@ impl LaunchPlan {
             filesystem,
             namespace_flags,
             task.hostname.clone(),
+            inherited_procfs,
         )?;
         namespace.configure_identity(&subject)?;
         namespace.configure_devices(
@@ -367,10 +410,15 @@ impl LaunchPlan {
                 .as_ref()
                 .and_then(|terminal| terminal.slave.as_ref())
                 .map(std::os::fd::AsRawFd::as_raw_fd),
-            resources.memory_max,
+            (!external_resources).then_some(resources.memory_max),
         )?;
         self.namespace = Some(namespace);
-        let requirements = CapabilityRequirements::for_network_mode(net_mode);
+        let mut requirements = CapabilityRequirements::for_network_mode(net_mode);
+        if resource_mode != ResourceMode::Required {
+            requirements
+                .degrade_allow
+                .push(crate::capabilities::Degrade::NoCgroup);
+        }
         let mode = requirements.landlock;
         let mut effective_probe = probe.clone();
         // Probe reports are observations, not installation authority. Optional
@@ -413,12 +461,16 @@ impl LaunchPlan {
                 prerequisites.blockers
             )));
         }
-        let lease = CgroupLease::create_limited_for_current_user(cgroup_limits)?.ok_or(
-            LaunchError::Unsupported("resource limits require current-user cgroup v2 delegation"),
-        )?;
-        let (directory, procs) = lease.duplicate_target_fds()?;
-        self.cgroup = Some(CgroupTarget { directory, procs });
-        self.managed_cgroup = Some(lease);
+        if let Some(limits) = cgroup_limits {
+            let lease = CgroupLease::create_limited_for_current_user(limits)?.ok_or(
+                LaunchError::Unsupported(
+                    "resource limits require current-user cgroup v2 delegation",
+                ),
+            )?;
+            let (directory, procs) = lease.duplicate_target_fds()?;
+            self.cgroup = Some(CgroupTarget { directory, procs });
+            self.managed_cgroup = Some(lease);
+        }
         // Neither probe booleans nor its path confer delegation authority.
         effective_probe.cgroup_writable = self.managed_cgroup.is_some();
         let assessment = assess(&effective_probe, &requirements);
@@ -439,12 +491,15 @@ impl LaunchPlan {
             None
         };
         // Namespace read-only mounts enforce truncation in every mode.
-        let program = super::seccomp::compile(
+        let mut program = super::seccomp::compile(
             requirements.net_mode,
             false,
             self.terminal.is_some(),
             &syscalls,
         )?;
+        if let Some(sockets) = &declaration.syscalls.sockets {
+            super::seccomp::socket_rules(&mut program, syscalls.action(), sockets)?;
+        }
         let directory_grants = self
             .namespace
             .as_ref()
@@ -495,11 +550,38 @@ impl LaunchPlan {
             "ignored_missing": self.snapshot.fs().missing_denies().iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
             "warnings": self.snapshot.fs().missing_deny_warnings().collect::<Vec<_>>(),
         });
+        let process_cleanup = inherited_procfs.then(|| {
+            serde_json::json!({
+                "scope": "fixed-process-group",
+                "session": "inherited-noninteractive",
+                "group_membership_trust": "outer-session-peers-must-not-join",
+                "supervisor_crash_cleanup": "outer-lifecycle-required",
+            })
+        });
+        let resource_setup = external_resources.then(|| {
+            let mut limits = serde_json::json!({});
+            if let Some(limit) = self.open_files_max {
+                limits["open_files_max"] = limit.into();
+            }
+            serde_json::json!({
+                "requested_mode": "external",
+                "effective_owner": "external",
+                "cgroup_version": null,
+                "requested_limits": limits,
+                "installed_limits": {},
+                "outer_limits_verified": false,
+                "cleanup_status": "not_needed",
+                "fallback_reason": null,
+                "fallback_stage": null,
+            })
+        });
         self.enforcement_report = Some(KernelEnforcementReport {
             filesystem_isolation: "namespace",
             network_mode: net_mode,
             namespace_views: namespace_views.clone(),
             requested_hostname: task.hostname.clone(),
+            procfs_mode: inherited_procfs.then_some("inherit-readonly"),
+            process_cleanup: process_cleanup.clone(),
             no_new_privileges_required: true,
             capability_target: subject.capabilities.requested.clone(),
             identity: serde_json::json!(&subject),
@@ -517,9 +599,10 @@ impl LaunchPlan {
             assessment,
             outer_listener_conflict: probe.listener_errno == Some(libc::EBUSY),
             seccomp_instructions: program.len(),
-            resource_limits_enforced: true,
-            cgroup_limits,
-            open_files_max,
+            resource_limits_enforced: self.managed_cgroup.is_some(),
+            resource_setup: resource_setup.clone(),
+            cgroup_limits: cgroup_limits.unwrap_or_default(),
+            open_files_max: self.open_files_max.unwrap_or(0),
             resource_budget: serde_json::json!(self.resource_budget),
             disk_quota: serde_json::json!({
                 "limit_bytes": resources.disk_max,
@@ -569,10 +652,23 @@ impl LaunchPlan {
                 "initial_set": &subject.capabilities.requested,
             },
             "cgroup_limits": cgroup_limits,
-            "open_files_max": open_files_max,
+            "open_files_max": self.open_files_max,
             "resource_budget": self.resource_budget,
             "syscall_rules_digest": syscalls.rules_digest(),
         });
+        if let Some(sockets) = &declaration.syscalls.sockets {
+            self.effective["socket_policy"] = serde_json::json!(sockets);
+        }
+        if let Some(report) = resource_setup {
+            self.effective["resource_setup"] = report;
+        }
+        if inherited_procfs {
+            self.effective["procfs_mode"] = "inherit-readonly".into();
+            self.effective["process_cleanup"] = serde_json::json!(process_cleanup);
+        }
+        if declaration.syscalls.linux != Default::default() {
+            self.effective["linux_syscall_policy"] = serde_json::json!(&declaration.syscalls.linux);
+        }
         if self.worker_packet.is_some() {
             self.effective["python_worker"] = crate::worker::definition();
         }
@@ -653,6 +749,13 @@ impl LaunchPlan {
     pub fn enforcement_report(&self) -> Option<&KernelEnforcementReport> {
         self.enforcement_report.as_ref()
     }
+}
+
+fn serialize_optional_limit<S: serde::Serializer>(
+    value: &u64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    std::num::NonZeroU64::new(*value).serialize(serializer)
 }
 
 fn invalid(message: &str) -> LaunchError {

@@ -11,4 +11,5 @@ mod worker;
 use hypershell_core::policy;
 
 mod adapter;
+mod kernel_compat;
 pub use adapter::LinuxBackend;

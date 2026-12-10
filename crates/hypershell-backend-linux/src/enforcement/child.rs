@@ -7,7 +7,7 @@ use super::{ChildFailure, Stage};
 use std::{
     ffi::{CStr, CString},
     mem::{size_of, MaybeUninit},
-    os::fd::RawFd,
+    os::fd::{AsRawFd, OwnedFd, RawFd},
 };
 
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
@@ -90,6 +90,7 @@ pub(super) unsafe fn run(
         let mut interpreted_argv: [*const libc::c_char; 512] = [core::ptr::null(); 512];
         let mut interpreted_len = 0_usize;
         let mut selected = None;
+        let mut fd_directory = None;
         for stage in SETUP_ORDER {
             if view
                 .inject_failure
@@ -203,6 +204,14 @@ pub(super) unsafe fn run(
                     let result = match stage {
                         Stage::Credentials => namespace.switch_identity(),
                         Stage::Namespace => {
+                            // Check the same range used at CloseFds while the
+                            // inherited-PID child can still pin its own procfd.
+                            // The final sweep also covers FDs opened by setup.
+                            if !namespace.private_pid()
+                                && mark_close_on_exec(view).is_err_and(cloexec_unavailable)
+                            {
+                                fd_directory = Some(crate::kernel_compat::open_fd_directory());
+                            }
                             namespace.install_with_mapping(view.landlock_fd, || {
                                 // Cross-UID children cannot open their own
                                 // non-dumpable proc maps. The launcher pins this
@@ -236,7 +245,7 @@ pub(super) unsafe fn run(
                                     fail(fds.error_write, stage, error);
                                 }
                                 if let Err(error) = namespace.mount_procfs(view.landlock_fd) {
-                                    fail(fds.error_write, stage, error);
+                                    fail(fds.error_write, Stage::ProcfsMount, error);
                                 }
                             }
                             namespace.install_capabilities()
@@ -379,7 +388,7 @@ pub(super) unsafe fn run(
                     write_byte(fds.ready_write, b'R', fds.error_write, stage);
                 }
                 Stage::Go => read_byte(&fds, b'G', stage),
-                Stage::CloseFds => close_fds(view, &fds),
+                Stage::CloseFds => close_fds(view, &fds, fd_directory.take()),
                 Stage::Exec => {
                     if selected.is_none() && view.executable.to_bytes().first() != Some(&b'/') {
                         fail(fds.error_write, stage, libc::EINVAL);
@@ -758,24 +767,44 @@ unsafe fn install_open_files_limit(limit: u64) -> Result<(), i32> {
     Ok(())
 }
 
-unsafe fn close_fds(view: &ChildView<'_>, fds: &ChildFds<'_>) {
+fn mark_close_on_exec(_view: &ChildView<'_>) -> Result<(), i32> {
+    #[cfg(test)]
+    if let Some(error) = _view.close_range_errno {
+        return Err(error);
+    }
+    // SAFETY: the fixed flags and ordered unsigned range are valid. Marking
+    // the inherited FDs keeps them open through setup and the exec handshake.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, CLOSE_RANGE_CLOEXEC) } < 0 {
+        Err(unsafe { errno() })
+    } else {
+        Ok(())
+    }
+}
+
+fn cloexec_unavailable(error: i32) -> bool {
+    matches!(error, libc::ENOSYS | libc::EINVAL)
+}
+
+unsafe fn close_fds(
+    view: &ChildView<'_>,
+    fds: &ChildFds<'_>,
+    fd_directory: Option<Result<OwnedFd, i32>>,
+) {
     unsafe {
         // Marking CLOEXEC keeps the error pipe usable until execve succeeds.
-        #[cfg(test)]
-        if let Some(error) = view.close_range_errno {
-            fail(fds.error_write, Stage::CloseFds, error);
-        }
-        if libc::syscall(
-            libc::SYS_close_range,
-            3_u32,
-            libc::c_uint::MAX,
-            CLOSE_RANGE_CLOEXEC,
-        ) < 0
-        {
-            // Our supported kernels have CLOSE_RANGE_CLOEXEC. Do not guess
-            // a finite fd bound or relax confinement if an outer filter denies
-            // it: either could silently leave inherited descriptors open.
-            fail(fds.error_write, Stage::CloseFds, errno());
+        if let Err(error) = mark_close_on_exec(view) {
+            // Valid arguments make EINVAL a missing-flag signal on old
+            // kernels. Permission denials remain hard failures.
+            if cloexec_unavailable(error) {
+                let result = fd_directory
+                    .unwrap_or_else(crate::kernel_compat::open_fd_directory)
+                    .and_then(|directory| crate::kernel_compat::cloexec(directory.as_raw_fd()));
+                if let Err(error) = result {
+                    fail(fds.error_write, Stage::CloseFds, error);
+                }
+            } else {
+                fail(fds.error_write, Stage::CloseFds, error);
+            }
         }
         for &fd in view.keep_fds {
             if fd != fds.error_write && libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -876,5 +905,6 @@ mod tests {
             [1, 2, 14, 13, 15, 18, 16, 19, 3, 4, 5, 20, 6, 7, 8, 9, 10]
         );
         assert_eq!(size_of::<ChildFailure>(), 8);
+        assert_eq!(Stage::from_wire(21), Some(Stage::ProcfsMount));
     }
 }

@@ -205,7 +205,7 @@ fn explain_preparation(
         .prepare(name, declaration, &context, 0, &options.restrictions)
         .map_err(|error| (if error.is_io() { 125 } else { 126 }, error.to_string()))?;
     let (runtime, descriptor, probe) =
-        crate::platform::runtime().map_err(|error| (125, error.to_string()))?;
+        crate::platform::runtime_for(&snapshot).map_err(|error| (125, error.to_string()))?;
     report["native_backend"] = json!(descriptor);
     report["probe"] = json!(probe);
 

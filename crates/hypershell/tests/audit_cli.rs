@@ -428,6 +428,51 @@ fn timeout_and_output_budget_emit_real_resource_limit_evidence() {
 }
 
 #[test]
+fn disabled_stream_limits_do_not_override_audit_output_budget() {
+    let Some(_) = kernel() else { return };
+    for (stderr_max, script, expected_limit) in [
+        ("0B", "printf '%2500s' x; printf '%2500s' x >&2", Some(4096)),
+        ("1KiB", "printf '%1500s' x >&2", Some(1024)),
+        ("0B", "printf 'out'; printf 'err' >&2", None),
+    ] {
+        let fixture = Fixture::new();
+        fixture.profile(5000, 4096);
+        let base = include_str!("../../../profiles/python-code.toml");
+        let start = base.find("[resources]").unwrap();
+        let end = start + base[start..].find("[execution]").unwrap();
+        fs::write(
+            &fixture.profile,
+            format!(
+                "{}[resources]\nmode = \"external\"\nwall_time = \"0s\"\nstdout_max = \"0B\"\nstderr_max = {stderr_max:?}\n\n{}",
+                &base[..start], &base[end..]
+            ),
+        )
+        .unwrap();
+        let output = fixture.shell(script).output().unwrap();
+        let events = fixture.events();
+        launch_evidence(&events);
+        if let Some(expected_limit) = expected_limit {
+            code(&output, 125);
+            let limit = named(&events, "ResourceLimit");
+            assert_eq!(limit["resource"], "output");
+            assert_eq!(limit["limit"], expected_limit);
+            let started = named(&events, "SandboxStarted");
+            assert_eq!(limit["job_id"], started["job_id"]);
+            assert!(started["sequence"].as_u64() < limit["sequence"].as_u64());
+            assert!(
+                limit["sequence"].as_u64() < named(&events, "SandboxExited")["sequence"].as_u64()
+            );
+        } else {
+            code(&output, 0);
+            assert_eq!(output.stdout, b"out");
+            assert_eq!(output.stderr, b"err");
+            absent(&events, "ResourceLimit");
+        }
+        fixture.cleaned();
+    }
+}
+
+#[test]
 fn audit_options_require_a_unique_nonempty_value_in_supported_commands() {
     let fixture = Fixture::new();
     for args in [

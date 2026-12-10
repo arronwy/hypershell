@@ -58,7 +58,7 @@ fn check_inner(
         Ok(snapshot) => Arc::new(snapshot),
         Err(error) => return crate::profile_cmd::reject(error),
     };
-    let (runtime, descriptor, probe) = platform::runtime()?;
+    let (runtime, descriptor, probe) = platform::runtime_for(&snapshot)?;
     let mut audit = Audit::new(audit_log)?;
     let job = JobSpec::new(
         Arc::clone(&snapshot),

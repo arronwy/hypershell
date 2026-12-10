@@ -5,6 +5,12 @@
 hypershell run --profile agent-base --workspace /path/to/project -- /bin/bash --noprofile --norc -i
 ```
 
+## 标准输入输出模式
+
+CLI 在 stdin、stdout、stderr 都连接终端时选择交互启动。任一路使用管道、普通文件或 `/dev/null` 时，CLI 按非交互方式运行，通过管道捕获输出。SDK 后台任务应关闭交互请求。显式输入和输出预算由现有入口传递。PTY 设备可见性由[设备视图](filesystem.md#linux-设备视图)单独控制。
+
+交互任务建立自己的会话。非交互任务沿用启动器的会话，并建立独立进程组。载荷启动后的 `setsid` 权限由 `syscalls.session_control` 控制。继承 PID 并选择外层资源模式时的启动要求见[只读继承 procfs](policy.md#只读继承-proc)。
+
 ## 终端与预算
 
 父进程以 O_NOCTTY 打开独占 master，用 TIOCGPTPEER 固定 slave，全部内部 FD 至少为 3 且 CLOEXEC。master 独立非阻塞，不更改调用者的共享 OFD flags。子进程在安装 filter 前使用原始 syscall 建立 `setsid`、stdio dup、`TIOCSCTTY` 和初始前台组；保留零堆分配、ready/go 和错误报告协议。
@@ -25,7 +31,7 @@ Runtime 是 PTY master 的唯一读取者。输出在 `JobResult.stdout` 合并�
 
 信号处理器只记录原子标志，转发及回收在普通线程完成。`JobHandle.signal` / `Runtime.signal` 仅接受 INT/TERM/WINCH，执行前请求保留到 exec 确认后再送出；不是任意 kill 接口。`terminate(Killed/Revoked)` 仍是立即回收请求，不包含一秒 CLI 宽限。
 
-非交互保持固定 PGID。交互的 filter 始终拒绝 `setsid`，允许同私有 SID 内 `setpgid`，供 shell 建立前后台作业。回收优先 cgroup.kill，无 cgroup 则清理整个私有 SID。保留未回收 root 身份锚定 SID；动态前台组按 SID/PGID 校验并经稳定 pidfd 逐进程转发，不在检查后向可能被复用的动态数字 PGID 群杀。固定 root PGID 有锚定身份才使用 killpg。外层禁止 pidfd API 时，动态组转发可能失败并报告 125；清理仍可逐层收养后代，使用自有未回收孩子的稳定数字 PID 回退。不会抢收宿主无关孩子。
+非交互保持固定 PGID。交互过滤器默认拒绝 `setsid`，允许同私有 SID 内 `setpgid`，供 shell 建立前后台作业。回收优先 cgroup.kill，无任务 cgroup 的私有会话按 SID 清理。保留未回收 root 身份锚定 SID；动态前台组按 SID/PGID 校验并经稳定 pidfd 逐进程转发，不在检查后向可能被复用的动态数字 PGID 群杀。固定 root PGID 有锚定身份才使用 killpg。外层禁止 pidfd API 时，动态组转发可能失败并报告 125；清理仍可逐层收养后代，使用自有未回收孩子的稳定数字 PID 回退。不会抢收宿主无关孩子。
 
 交互组信号继续拒绝 `kill(-1)`、Runtime PID 及负 Runtime PGID。嵌入者在 Runtime 使用期间不得改变编译策略时的宿主 PGID；同 uid 其它正 PID 信号仍是 ABI3 的已知残留。其余 wait、subreaper、procfs 契约见 [Lifecycle](lifecycle.md)。
 

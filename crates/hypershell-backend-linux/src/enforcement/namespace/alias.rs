@@ -1,7 +1,7 @@
-//! Explicit grant names whose final host path component is a symbolic link.
+//! Filesystem grant path resolution and explicit final-component aliases.
 
 use super::{
-    cstring, cvt, errno, filesystem_type, invalid, reject_pseudo, relative, set_attributes,
+    check_mount_kind, cstring, cvt, errno, filesystem_type, invalid, relative, set_attributes,
     stat_fd, validate_path, Grant, OpenHow, AT_EMPTY_PATH, AT_RECURSIVE, MOUNT_ATTR_NODEV,
     MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOVE_MOUNT_EMPTY, OPEN_TREE_CLONE,
 };
@@ -47,19 +47,38 @@ pub(super) struct Alias {
 /// Open the named object without traversing any alias. O_PATH and O_NOFOLLOW
 /// allow inspecting a link at the final component itself.
 pub(super) fn open_declared(path: &Path) -> Result<OwnedFd, LaunchError> {
+    open_grant(path, false).map(|(fd, _)| fd)
+}
+
+/// Only an exact read-only file grant can use a regular link in a parent
+/// component. Preserve the declared mount point and pin the resolved source.
+pub(super) fn open_grant(
+    path: &Path,
+    readonly: bool,
+) -> Result<(OwnedFd, Option<PathBuf>), LaunchError> {
     let name = cstring(path.as_os_str().as_bytes())?;
-    open_owned(
-        libc::AT_FDCWD,
-        &name,
-        libc::O_NOFOLLOW,
-        NO_MAGICLINKS | NO_SYMLINKS,
-    )
-    .map_err(|error| {
+    let open = |resolve| open_owned(libc::AT_FDCWD, &name, libc::O_NOFOLLOW, resolve);
+    let pin_error = |error: io::Error| {
         invalid(format!(
             "cannot pin namespace grant {}: {error}",
             path.display()
         ))
-    })
+    };
+    match open(NO_MAGICLINKS | NO_SYMLINKS) {
+        Ok(source) => Ok((source, None)),
+        Err(error) if readonly && error.raw_os_error() == Some(libc::ELOOP) => {
+            let source = open(NO_MAGICLINKS).map_err(pin_error)?;
+            if stat_fd(source.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(pin_error(error));
+            }
+            let resolved = pinned_path(&source)?;
+            let reopened = open_declared(&resolved)?;
+            require_same_object(source.as_raw_fd(), reopened.as_raw_fd())
+                .map_err(io::Error::from_raw_os_error)?;
+            Ok((source, Some(resolved)))
+        }
+        Err(error) => Err(pin_error(error)),
+    }
 }
 
 impl RequestedAlias {
@@ -67,8 +86,14 @@ impl RequestedAlias {
         path: &Path,
         link: &OwnedFd,
         writable: bool,
+        private_pid: bool,
     ) -> Result<Self, LaunchError> {
-        reject_pseudo(path, filesystem_type(link.as_raw_fd())?)?;
+        check_mount_kind(
+            path,
+            filesystem_type(link.as_raw_fd())?,
+            writable,
+            private_pid,
+        )?;
         let source = resolve_link(path, link).map_err(|error| {
             invalid(format!(
                 "cannot resolve filesystem alias {}: {error}",
@@ -79,7 +104,13 @@ impl RequestedAlias {
         // including any normal links in the alias target. A later reopen checks
         // that this spelling really names the same object inside the sandbox.
         let target = pinned_path(&source)?;
-        validate_path(&target)?;
+        validate_path(&target, writable, private_pid)?;
+        check_mount_kind(
+            &target,
+            filesystem_type(source.as_raw_fd())?,
+            writable,
+            private_pid,
+        )?;
         if target.to_str().is_none() {
             return Err(invalid(format!(
                 "filesystem alias target is not UTF-8: {target:?}"
@@ -228,14 +259,16 @@ impl Alias {
                 // An internal symlink could resolve back through the writable
                 // spelling of this tree, so traversal in a readonly view stops
                 // at symlinks. The original mount retains its own attributes.
-                set_attributes(
-                    tree,
-                    MOUNT_ATTR_RDONLY
-                        | MOUNT_ATTR_NOSUID
-                        | MOUNT_ATTR_NODEV
-                        | MOUNT_ATTR_NOSYMFOLLOW,
-                    AT_EMPTY_PATH | extra_flags,
-                )?;
+                if !crate::kernel_compat::legacy_mounts() {
+                    set_attributes(
+                        tree,
+                        MOUNT_ATTR_RDONLY
+                            | MOUNT_ATTR_NOSUID
+                            | MOUNT_ATTR_NODEV
+                            | MOUNT_ATTR_NOSYMFOLLOW,
+                        AT_EMPTY_PATH | extra_flags,
+                    )?;
+                }
                 let target = open_in_root(root, &self.path_relative)?;
                 cvt(libc::syscall(
                     libc::SYS_move_mount,
@@ -245,6 +278,16 @@ impl Alias {
                     c"".as_ptr(),
                     MOVE_MOUNT_EMPTY,
                 ))?;
+                if crate::kernel_compat::legacy_mounts() {
+                    set_attributes(
+                        tree,
+                        MOUNT_ATTR_RDONLY
+                            | MOUNT_ATTR_NOSUID
+                            | MOUNT_ATTR_NODEV
+                            | MOUNT_ATTR_NOSYMFOLLOW,
+                        AT_EMPTY_PATH | extra_flags,
+                    )?;
+                }
                 libc::close(tree);
                 libc::close(target);
             }
@@ -369,17 +412,21 @@ mod tests {
 
         let prepare = |writable| {
             let fd = open_declared(&link).unwrap();
-            RequestedAlias::resolve(&link, &fd, writable).unwrap()
+            RequestedAlias::resolve(&link, &fd, writable, false).unwrap()
         };
-        let grant = |path: &Path, writable| Grant {
-            path: path.to_owned(),
-            host_path: cstring(path.as_os_str().as_bytes()).unwrap(),
-            relative: relative(path).unwrap(),
-            source: open_declared(path).unwrap(),
-            writable,
-            directory: true,
-            device: false,
-            nested_mount_count: 0,
+        let grant = |path: &Path, writable| {
+            let source = open_declared(path).unwrap();
+            Grant {
+                path: path.to_owned(),
+                host_path: cstring(path.as_os_str().as_bytes()).unwrap(),
+                relative: relative(path).unwrap(),
+                identity: super::super::MountIdentity::read(source.as_raw_fd()).unwrap(),
+                source,
+                writable,
+                directory: true,
+                device: false,
+                nested_mounts: Vec::new(),
+            }
         };
         let readonly = grant(&target, false);
         let alias = prepare(false)
@@ -418,5 +465,18 @@ mod tests {
             resolve_link(&magic, &fd).unwrap_err().raw_os_error(),
             Some(libc::ELOOP)
         );
+
+        fs::write(target.join("data"), b"data").unwrap();
+        symlink("absent", root.join("dangling")).unwrap();
+        symlink("cycle", root.join("cycle")).unwrap();
+        for rejected in [
+            magic.join("data"),
+            root.join("dangling/data"),
+            root.join("cycle/data"),
+            link.join("cache"),
+        ] {
+            assert!(open_grant(&rejected, true).is_err(), "{rejected:?}");
+        }
+        assert!(open_grant(&link.join("data"), false).is_err());
     }
 }

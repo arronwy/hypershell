@@ -31,24 +31,8 @@ impl LinuxBackend {
     }
 }
 
-fn supported(available: bool) -> ControlSupport {
-    if available {
-        ControlSupport::Native
-    } else {
-        ControlSupport::Unsupported
-    }
-}
-
-impl Backend for LinuxBackend {
-    fn descriptor(&self) -> BackendDescriptor {
-        BackendDescriptor {
-            id: "linux.process",
-            boundary: Boundary::Process,
-            cleanup_scope: CleanupScope::ProcessTree,
-        }
-    }
-
-    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+impl LinuxBackend {
+    fn probe_options(&self, external_resources: bool) -> Result<BackendProbe, ExecutionError> {
         let probe = &self.probe;
         let offline_network = probe.namespaces.network && probe.seccomp_ok;
         let controls = [
@@ -73,7 +57,10 @@ impl Backend for LinuxBackend {
             (probe.namespace_ok, "user and mount namespace"),
             (probe.nnp_ok, "no_new_privs"),
             (probe.seccomp_ok, "seccomp"),
-            (probe.cgroup_writable, "cgroup v2 lifecycle delegation"),
+            (
+                probe.cgroup_writable || external_resources,
+                "cgroup v2 lifecycle delegation",
+            ),
         ] {
             if !available {
                 let stage = match requirement {
@@ -90,6 +77,7 @@ impl Backend for LinuxBackend {
             }
         }
         let mut details = json!(probe);
+
         details["default_network_mode"] = json!(NetMode::Host);
         details["network_modes"] = if offline_network {
             json!(["offline"])
@@ -105,6 +93,36 @@ impl Backend for LinuxBackend {
             details,
         })
     }
+}
+
+fn supported(available: bool) -> ControlSupport {
+    if available {
+        ControlSupport::Native
+    } else {
+        ControlSupport::Unsupported
+    }
+}
+
+impl Backend for LinuxBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: "linux.process",
+            boundary: Boundary::Process,
+            cleanup_scope: CleanupScope::ProcessTree,
+        }
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        self.probe_options(false)
+    }
+    fn probe_for_policy(
+        &self,
+        policy: &hypershell_core::policy::PolicySnapshot,
+    ) -> Result<BackendProbe, ExecutionError> {
+        self.probe_options(
+            policy.declaration().resources.mode == hypershell_policy::v1::ResourceMode::External,
+        )
+    }
 
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
         if job.pool.is_some() {
@@ -113,9 +131,10 @@ impl Backend for LinuxBackend {
             ));
         }
         let resources = &job.snapshot.declaration().resources;
-        if job
-            .timeout
-            .is_some_and(|timeout| timeout > std::time::Duration::from_millis(resources.wall_time))
+        if resources.wall_time != 0
+            && job.timeout.is_some_and(|timeout| {
+                timeout > std::time::Duration::from_millis(resources.wall_time)
+            })
         {
             return Err(ExecutionError::Rejected(
                 "Job timeout would broaden resources.wall_time".into(),
@@ -136,7 +155,12 @@ impl Backend for LinuxBackend {
         let plan = plan
             .compile_enforcement(&self.probe)
             .map_err(backend_error)?;
-        let controls: BTreeMap<_, _> = self.probe()?.controls;
+        if job.interactive_stdio && plan.inherits_procfs() {
+            return Err(ExecutionError::Unsupported(
+                "inherited procfs requires noninteractive fixed-process-group cleanup".into(),
+            ));
+        }
+        let controls: BTreeMap<_, _> = self.probe_for_policy(&job.snapshot)?.controls;
         let mut details = json!(plan.enforcement_report());
         if job.python.is_some() {
             details["python_worker"] = crate::worker::definition();
@@ -192,6 +216,18 @@ impl PreparedTask for LinuxTask {
         let verified_capabilities =
             exec_confirmed.then(|| &self.report.details["capability_target"]);
         let applied_hostname = exec_confirmed.then(|| &self.report.details["requested_hostname"]);
+        let mut details = json!({
+            "used_clone3": outcome.used_clone3,
+            "cgroup_stats": outcome.cgroup_stats,
+            "capabilities_verified_before_exec": verified_capabilities,
+            "resource_limits_installed": exec_confirmed && self.report.details["resource_limits_enforced"] == true,
+            "applied_hostname": applied_hostname,
+        });
+        if exec_confirmed {
+            if let Some(setup) = self.report.resource_setup_after_exec() {
+                details["resource_setup"] = setup;
+            }
+        }
         Ok(TaskOutcome {
             pid: (outcome.pid != 0).then_some(outcome.pid),
             reason,
@@ -201,13 +237,7 @@ impl PreparedTask for LinuxTask {
             elapsed: outcome.elapsed,
             queue_duration: outcome.queue_duration,
             cleanup_completed: true,
-            details: json!({
-                "used_clone3": outcome.used_clone3,
-                "cgroup_stats": outcome.cgroup_stats,
-                "capabilities_verified_before_exec": verified_capabilities,
-                "resource_limits_installed": exec_confirmed,
-                "applied_hostname": applied_hostname,
-            }),
+            details,
         })
     }
 
@@ -255,6 +285,7 @@ fn portable_stage(stage: Stage) -> hypershell_core::backend::Stage {
         Stage::Credentials => Portable::Credentials,
         Stage::Capabilities => Portable::Capabilities,
         Stage::ResourceLimits => Portable::ResourceLimits,
+        Stage::ProcfsMount => Portable::ProcfsMount,
     }
 }
 

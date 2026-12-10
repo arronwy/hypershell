@@ -22,7 +22,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const CPU_PERIOD_USEC: u64 = 100_000;
 
 /// Exact finite v1 limits written to an isolated task cgroup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CgroupResourceLimits {
     pub cpu_max: u64,
     pub cpu_quota_usec: u64,

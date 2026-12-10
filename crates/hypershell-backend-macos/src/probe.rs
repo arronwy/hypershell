@@ -110,10 +110,9 @@ pub fn probe_helper() -> io::Result<()> {
     if !PROFILE.is_empty() && super::compiled::kernel_build()? == KERNEL {
         apply_compiled(PROFILE, KERNEL)?;
     } else {
-        let source = std::ffi::CStr::from_bytes_with_nul(
-            concat!(include_str!("probe.sb"), "\0").as_bytes(),
-        )
-        .map_err(io::Error::other)?;
+        let source =
+            std::ffi::CStr::from_bytes_with_nul(concat!(include_str!("probe.sb"), "\0").as_bytes())
+                .map_err(io::Error::other)?;
         super::seatbelt::apply(source)?;
     }
     match std::fs::File::open("/etc/hosts") {

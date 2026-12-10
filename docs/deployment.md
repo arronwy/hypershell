@@ -10,6 +10,11 @@ against the canonical upstream revision, and keep those URLs pointed at it.
 
 ## System dependencies
 
+The Linux runtime probes the kernel interfaces it needs for mounting and file
+descriptor handling. Linux 5.10 is the oldest kernel tested for these paths.
+When a supported interface is absent, the runtime can use a checked fallback.
+Permission failures still prevent installation of the required isolation.
+
 Linux source builds need a native C compiler/linker for host build scripts as
 well as the Rust toolchain and the selected musl standard-library target.
 On Debian/Ubuntu, `build-essential` supplies the native toolchain; install `git`

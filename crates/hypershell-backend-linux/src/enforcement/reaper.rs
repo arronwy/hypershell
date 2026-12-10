@@ -10,6 +10,7 @@
 
 use std::{
     fs, io,
+    io::Read,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr, thread,
     time::{Duration, Instant},
@@ -17,6 +18,61 @@ use std::{
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_millis(2);
+
+pub(super) fn verify_proc_view() -> io::Result<()> {
+    verify_proc_view_at(fs::File::open("/proc")?.as_raw_fd())
+}
+
+pub(super) fn verify_proc_view_at(root: libc::c_int) -> io::Result<()> {
+    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: root is borrowed and the kernel initializes valid statfs storage.
+    if unsafe { libc::fstatfs(root, filesystem.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // libc uses a signed f_type on glibc and an unsigned one on musl.
+    #[allow(clippy::unnecessary_cast)]
+    let magic = unsafe { filesystem.assume_init().f_type } as u64;
+    if magic != libc::PROC_SUPER_MAGIC as u64 {
+        return Err(invalid("cleanup requires real procfs"));
+    }
+
+    fn read(root: libc::c_int, path: &std::ffi::CStr) -> io::Result<Vec<u8>> {
+        // The trusted procfs root is pinned; self resolves for this caller.
+        let fd = unsafe { libc::openat(root, path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut text = Vec::new();
+        unsafe { fs::File::from_raw_fd(fd) }
+            .take(65536)
+            .read_to_end(&mut text)?;
+        Ok(text)
+    }
+    let stat = read(root, c"self/stat")?;
+    let status = read(root, c"self/status")?;
+    verify_proc_identity(&stat, &status, unsafe { libc::getpid() })
+}
+
+fn verify_proc_identity(stat: &[u8], status: &[u8], pid: libc::pid_t) -> io::Result<()> {
+    let mut namespace_ids = status
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"NStgid:"))
+        .unwrap_or(b"")
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|id| !id.is_empty());
+    if parse_stat(stat)?.pid != pid
+        || namespace_ids
+            .next()
+            .and_then(|id| std::str::from_utf8(id).ok()?.parse::<libc::pid_t>().ok())
+            != Some(pid)
+        || namespace_ids.next().is_some()
+    {
+        return Err(invalid(
+            "procfs does not match the launcher's PID namespace",
+        ));
+    }
+    Ok(())
+}
 
 /// This process-wide setting remains enabled for the embedding process's life.
 /// Disabling it on one launcher's drop would race other launchers and orphans.
@@ -113,11 +169,7 @@ impl ProcessTree {
         // A procfs mounted for an ancestor PID namespace uses different
         // numbers. Refuse that view rather than inspecting/signaling a process
         // that merely shares the child's namespace-local numeric PID.
-        if parse_stat(&fs::read("/proc/self/stat")?)?.pid != owner {
-            return Err(invalid(
-                "procfs does not match the launcher's PID namespace",
-            ));
-        }
+        verify_proc_view()?;
         let stat = read_stat(root_pid)?.ok_or_else(|| invalid("child vanished before capture"))?;
         if stat.ppid != owner {
             return Err(invalid("cleanup root is not the launcher's direct child"));
@@ -611,6 +663,23 @@ mod tests {
         assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
         group.cleanup().unwrap();
         other.cleanup().unwrap();
+    }
+
+    #[test]
+    fn proc_view_rejects_equal_pids_in_nested_namespaces() {
+        let stat = stat(b"caller");
+        let pid = parse_stat(&stat).unwrap().pid;
+        assert!(verify_proc_identity(&stat, format!("NStgid:\t{pid}\n").as_bytes(), pid).is_ok());
+        for status in [
+            format!("NStgid:\t{pid}\t{pid}\n"),
+            String::new(),
+            "NStgid:\t0\n".into(),
+        ] {
+            assert!(
+                verify_proc_identity(&stat, status.as_bytes(), pid).is_err(),
+                "{status}"
+            );
+        }
     }
 
     fn stat(comm: &[u8]) -> Vec<u8> {

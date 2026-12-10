@@ -1,0 +1,202 @@
+#![cfg(target_os = "linux")]
+
+#[path = "support/inherited.rs"]
+mod support;
+use std::{fs, process::Command};
+
+#[test]
+fn inherited_procfs_is_readonly_and_matches_the_callers_pid_view() {
+    if !support::available() {
+        return;
+    }
+    let fixture = support::Fixture::new();
+    let runtime = support::runtime();
+    let caller_user = fs::read_link("/proc/self/ns/user").unwrap();
+    let caller_mount = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let caller_pid = fs::read_link("/proc/self/ns/pid").unwrap();
+    let payload = format!(
+        r#"import os, pathlib, errno
+assert pathlib.Path('/proc/self/stat').read_text().split()[0] == str(os.getpid())
+assert pathlib.Path('/proc/{}/status').is_file()
+assert os.readlink('/proc/self/ns/user') != {caller_user:?}
+assert os.readlink('/proc/self/ns/mnt') != {caller_mount:?}
+assert os.readlink('/proc/self/ns/pid') == {caller_pid:?}
+try:
+    os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
+except OSError as e:
+    assert e.errno == errno.EROFS, e
+else:
+    raise AssertionError('procfs is writable')
+print('INHERITED_PROC_OK')
+"#,
+        std::process::id()
+    );
+    let result = runtime.run(fixture.job(&payload));
+    let result = result.unwrap();
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    assert_eq!(result.stdout, b"INHERITED_PROC_OK\n");
+    assert!(result.enforcement_installed && result.workload_executed && result.reaped);
+}
+
+#[test]
+fn inherited_procfs_preserves_container_masks_and_rejects_mismatched_views() {
+    if let Ok(case) = std::env::var("HYPERSHELL_PROCFS_TEST_CASE") {
+        if case == "masked" || case == "empty-mask" {
+            for args in [
+                vec!["--make-rprivate", "/"],
+                vec!["--bind", "/dev/null", "/proc/kcore"],
+                vec!["--bind", "/proc/sys/kernel", "/proc/sys/kernel"],
+                vec!["--bind", "/proc/sys", "/proc/sys"],
+                vec!["-o", "remount,bind,ro,nosuid,nodev,noexec", "/proc/sys"],
+            ] {
+                assert!(Command::new("mount").args(args).status().unwrap().success());
+            }
+            if case == "empty-mask" {
+                assert!(Command::new("mount")
+                    .args([
+                        "-t",
+                        "tmpfs",
+                        "-o",
+                        "ro,nosuid,nodev,noexec",
+                        "none",
+                        "/proc/sys"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            let fixture = support::Fixture::new();
+            let result = support::runtime()
+                .run(fixture.job(
+                    r#"
+import os, pathlib, errno, stat
+assert stat.S_ISCHR(os.stat('/proc/kcore').st_mode)
+assert os.stat('/proc/kcore').st_rdev == os.makedev(1, 3)
+try: assert pathlib.Path('/proc/kcore').read_bytes() == b''
+except PermissionError: pass  # Recursive nodev also prevents using the mask device.
+mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
+sys = [line.split()[5].split(',') for line in mounts if line.split()[4] == '/proc/sys']
+assert sys and all({'ro', 'nosuid', 'nodev', 'noexec'} <= set(options) for options in sys), sys
+try: os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
+except OSError as error: assert error.errno in (errno.EROFS, errno.ENOENT), error
+else: raise AssertionError('masked procfs became writable')
+print('MASKS_PRESERVED')
+"#,
+                ))
+                .unwrap();
+            assert_eq!(
+                result.exit_code,
+                0,
+                "{:?}: {}",
+                result.reason,
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(result.stdout, b"MASKS_PRESERVED\n");
+        } else {
+            use hypershell_core::execution::ExecutionBackend;
+            if case == "non-proc" {
+                assert!(Command::new("mount")
+                    .args(["-t", "tmpfs", "none", "/proc"])
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            let fixture = support::Fixture::new();
+            let result = support::runtime().prepare(&fixture.job("print('must not execute')"));
+            assert!(result.is_err(), "invalid procfs source accepted");
+        }
+        return;
+    }
+    if !support::available() {
+        return;
+    }
+    let prerequisite = Command::new("unshare")
+        .args(["--mount", "--fork", "/bin/true"])
+        .output()
+        .unwrap();
+    if !prerequisite.status.success() {
+        assert!(
+            std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
+            "mount fixture requires CAP_SYS_ADMIN: {}",
+            String::from_utf8_lossy(&prerequisite.stderr)
+        );
+        eprintln!("SKIP: mount fixture requires CAP_SYS_ADMIN");
+        return;
+    }
+    // Execute namespace changes in separate processes; the test harness and
+    // concurrent tests retain their original mount/PID views.
+    for case in ["masked", "empty-mask", "non-proc", "pid-mismatch"] {
+        let mut command = Command::new("unshare");
+        command.args(["--mount", "--fork"]);
+        if case == "pid-mismatch" {
+            command.arg("--pid");
+        }
+        let output = command
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "inherited_procfs_preserves_container_masks_and_rejects_mismatched_views",
+                "--nocapture",
+            ])
+            .env("HYPERSHELL_PROCFS_TEST_CASE", case)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(fs::read_to_string("/proc/self/stat")
+        .unwrap()
+        .starts_with(&std::process::id().to_string()));
+}
+
+#[test]
+fn fixed_group_cleanup_requires_an_effective_proc_grant_and_noninteractive_io() {
+    use hypershell_core::{
+        execution::ExecutionBackend,
+        policy::{JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration},
+    };
+
+    if !support::available() {
+        return;
+    }
+    let runtime = support::runtime();
+    let fixture = support::Fixture::new();
+    let mut interactive = fixture.job("print('must not execute')");
+    interactive.interactive_stdio = true;
+    let error = runtime
+        .prepare(&interactive)
+        .err()
+        .expect("interactive job was accepted");
+    assert!(error.to_string().contains("noninteractive"), "{error}");
+
+    let mut no_proc = fixture.job("print('must not execute')");
+    no_proc.snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "no-proc",
+            &PolicyDeclaration::parse(&fixture.source).unwrap(),
+            no_proc.snapshot.context(),
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(vec!["/usr".into()]),
+                    read_write: None,
+                    deny: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into();
+    let error = runtime
+        .prepare(&no_proc)
+        .err()
+        .expect("job without procfs was accepted");
+    assert!(
+        error.to_string().contains("explicit read-only /proc grant"),
+        "{error}"
+    );
+}
