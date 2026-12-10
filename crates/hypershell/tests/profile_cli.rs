@@ -419,6 +419,71 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
 }
 
 #[test]
+fn profile_init_escapes_binding_paths_and_preserves_template_comments() {
+    let fixture = Fixture::new();
+    // One component carries every TOML-sensitive byte the binding renderer
+    // must not reinterpret: space, #, quote, backslash, and a literal TAB.
+    let directory = "a b#c\"d\\te\tf";
+    let weird = fixture.root.join(directory);
+    let weird = weird.to_str().unwrap();
+
+    let created = fixture.run(&[
+        "profile",
+        "init",
+        "escaped",
+        "--from",
+        "hermes",
+        "--workspace",
+        weird,
+        "--agent-root",
+        weird,
+        "--json",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(report["workspace"].as_str(), Some(weird));
+    assert_eq!(report["agent_root"].as_str(), Some(weird));
+
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // The personalized copy must retain the template header, including the
+    // documented commented private-home variant.
+    assert!(
+        text.contains("# Verified launcher template for the Hermes agent CLI."),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("# HERMES_HOME")),
+        "{text}"
+    );
+
+    // Parsing the generated document must return the caller's bytes exactly:
+    // no unescaping of the backslash, no quote break-out, no TAB rewrite.
+    let document: toml::Value = toml::from_str(&text).unwrap();
+    let read_write = document["filesystem"]["read_write"].as_array().unwrap();
+    let bound = read_write
+        .iter()
+        .filter(|value| value.as_str() == Some(weird))
+        .count();
+    assert_eq!(
+        bound, 2,
+        "agent root and workspace must both bind literally"
+    );
+    assert_eq!(
+        document["identity"]["working_directory"].as_str(),
+        Some(weird)
+    );
+    assert_eq!(
+        document["identity"]["environment"]["PATH"].as_str(),
+        Some(format!("{weird}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin").as_str())
+    );
+}
+
+#[test]
 fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
     let fixture = Fixture::new();
     let workspace = fixture.root.join("agent-root");
@@ -648,7 +713,10 @@ fn profile_init_parses_quoted_toml_and_rejects_overlong_names() {
     let text = std::fs::read_to_string(report["path"].as_str().unwrap()).unwrap();
     assert_eq!(
         text.lines()
-            .filter(|line| line.starts_with("name ="))
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("name =") || line.starts_with("\"name\" =")
+            })
             .count(),
         1,
         "duplicate name key: {text}"
