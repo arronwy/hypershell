@@ -356,6 +356,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "toml_edit",
  "windows-sys 0.61.2",
 ]
 
@@ -372,10 +373,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypershell-exec-rules"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "hypershell-policy"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "hypershell-exec-rules",
  "serde",
  "serde_json",
  "toml",

@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use hypershell_exec_rules::ExecRules;
 use serde::{ser::SerializeStruct, Serialize};
 use toml::{Table, Value};
 
+mod exec_rules;
 mod linux;
 mod operations;
 pub use linux::*;
@@ -29,6 +31,8 @@ pub struct PolicyDocumentV1 {
     pub network: Option<Network>,
     pub resources: Resources,
     pub execution: Execution,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_rules: Option<ExecRules>,
     #[serde(flatten)]
     pub operations: CommonOperations,
     pub workspace: Workspace,
@@ -743,6 +747,7 @@ const ROOT_KEYS: &[&str] = &[
     "network",
     "resources",
     "execution",
+    "exec_rules",
     "workspace",
     "secrets",
     "audit",
@@ -797,6 +802,7 @@ impl PolicyDocumentV1 {
             );
         }
         let execution = read_execution(&scope, &mut v);
+        let exec_rules = exec_rules::read(&scope, &mut v);
         let workspace = read_workspace(&scope, &mut v, process_backend);
         let secrets = read_secrets(&scope, &mut v, network.as_ref(), process_backend);
         let audit = read_audit(&scope, &mut v, process_backend);
@@ -842,6 +848,7 @@ impl PolicyDocumentV1 {
             network,
             resources,
             execution,
+            exec_rules,
             operations,
             workspace,
             secrets,
@@ -2070,6 +2077,137 @@ rules = []
             .into_iter()
             .map(|issue| issue.path)
             .collect()
+    }
+
+    #[test]
+    fn builtin_default_profiles_expose_permissive_exec_rules() {
+        use hypershell_exec_rules::{Action, Decision, RuleSource};
+
+        let expected: Table = r#"default = "allow"
+allowlist = []
+denylist = []"#
+            .parse()
+            .unwrap();
+        let argv = ["tool".into(), "one argument".into()];
+        for (name, source) in [
+            ("default", include_str!("../../../profiles/default.toml")),
+            ("python-code", PYTHON),
+            ("macos-tool-execution", MACOS),
+            (
+                "windows-tool-execution",
+                include_str!("../../../profiles/windows/tool-execution.toml"),
+            ),
+        ] {
+            let table: Table = source.parse().unwrap();
+            assert_eq!(
+                table.get("exec_rules").and_then(Value::as_table),
+                Some(&expected),
+                "{name}"
+            );
+            let policy = PolicyDocumentV1::parse(source).unwrap();
+            assert_eq!(
+                policy.exec_rules.unwrap().evaluate(&argv),
+                Decision {
+                    action: Action::Allow,
+                    source: RuleSource::Default,
+                },
+                "{name}"
+            );
+        }
+    }
+
+    fn legacy_python_source() -> String {
+        let mut table: Table = PYTHON.parse().unwrap();
+        table.remove("exec_rules");
+        toml::to_string(&table).unwrap()
+    }
+
+    #[test]
+    fn exec_rules_reports_schema_issue_paths() {
+        let source = legacy_python_source();
+        for (table, field) in [
+            ("[exec_rules]", "exec_rules.default"),
+            ("[exec_rules]\ndefault = \"ask\"", "exec_rules.default"),
+            (
+                "[exec_rules]\ndefault = \"allow\"\nextra = true",
+                "exec_rules.extra",
+            ),
+            (
+                "[exec_rules]\ndefault = \"deny\"\nallowlist = 1",
+                "exec_rules.allowlist",
+            ),
+            (
+                "[exec_rules]\ndefault = \"deny\"\nallowlist = [true]",
+                "exec_rules.allowlist[0]",
+            ),
+            (
+                "[exec_rules]\ndefault = \"deny\"\nallowlist = [[false]]",
+                "exec_rules.allowlist[0][0]",
+            ),
+            (
+                "[exec_rules]\ndefault = \"deny\"\nallowlist = [[]]",
+                "exec_rules.allowlist[0]",
+            ),
+            (
+                r#"[exec_rules]
+default = "deny"
+denylist = [["bad\u0000token"]]"#,
+                "exec_rules.denylist[0][0]",
+            ),
+            (
+                "[unexpected_rules]\ndefault = \"allow\"\n[exec_rules]\ndefault = \"deny\"",
+                "unexpected_rules",
+            ),
+            (
+                "[exec_rules]\ndefault = \"allow\"\nallow = []\ndenylist = []",
+                "exec_rules.allow",
+            ),
+            (
+                "[exec_rules]\ndefault = \"allow\"\nallowlist = []\ndeny = []",
+                "exec_rules.deny",
+            ),
+        ] {
+            assert!(
+                issue_paths(&format!("{source}\n{table}\n")).contains(&field.into()),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_rules_is_optional_and_serializes_alongside_execution() {
+        let source = legacy_python_source();
+        let old = PolicyDocumentV1::parse(&source).unwrap();
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(old_json.get("exec_rules").is_none());
+
+        let configured =
+            PolicyDocumentV1::parse(&format!("{source}\n[exec_rules]\ndefault = \"deny\"\n"))
+                .unwrap();
+        let configured_json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            configured_json.as_object().unwrap().len(),
+            old_json.as_object().unwrap().len() + 1
+        );
+        assert!(configured_json.get("exec").is_none());
+        assert_eq!(configured_json["execution"], old_json["execution"]);
+        assert_eq!(
+            configured_json["exec_rules"],
+            serde_json::json!({"default": "deny", "allowlist": [], "denylist": []})
+        );
+        assert_ne!(
+            crate::document_hash(&old).unwrap(),
+            crate::document_hash(&configured).unwrap()
+        );
+    }
+
+    #[test]
+    fn unknown_root_sections_are_rejected_instead_of_ignoring_rules() {
+        let source = legacy_python_source();
+        for suffix in ["", "\n[exec_rules]\ndefault = \"allow\""] {
+            let source = format!("{source}\n[exec]\ndefault = \"deny\"{suffix}\n");
+            assert!(issue_paths(&source).contains(&"exec".into()));
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use hypershell_core::{
         PreparationReport, PreparedTask, TaskControl, TaskOutcome,
     },
     execution::{
-        CleanupScope, ExecutionBackend, ExecutionError, JobSpec, Runtime, TerminationReason,
+        CleanupScope, ExecutionBackend, ExecutionError, JobSpec, PythonJob, Runtime,
+        TerminationReason,
     },
 };
 use std::{
@@ -243,13 +244,19 @@ fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
     fs::write(&child, b"data").unwrap();
     fs::create_dir(&denied).unwrap();
 
-    let source = Fixture::optional_readonly(&[
+    let mut source: toml::Value = Fixture::optional_readonly(&[
         "${AGENT_ROOT}/present",
         "${AGENT_ROOT}/missing",
         "${AGENT_ROOT}/denied",
     ])
-    .replace("\ndeny = []", &format!("\ndeny = [{denied:?}]"));
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    .parse()
+    .unwrap();
+    let filesystem = source["filesystem"].as_table_mut().unwrap();
+    filesystem.insert(
+        "deny".into(),
+        toml::Value::Array(vec![denied.to_str().unwrap().into()]),
+    );
+    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
     assert!(declaration.active_bindings().contains(&"AGENT_ROOT"));
     let compiler = PolicyCompiler::new(None);
     let snapshot = compiler
@@ -390,7 +397,12 @@ impl PreparedTask for MockPlan {
     }
 }
 
-struct MockBackend(Arc<AtomicU32>);
+#[derive(Default)]
+struct MockBackend {
+    discarded: Arc<AtomicU32>,
+    prepared: AtomicU32,
+    probed: AtomicU32,
+}
 
 impl Backend for MockBackend {
     fn descriptor(&self) -> BackendDescriptor {
@@ -402,6 +414,7 @@ impl Backend for MockBackend {
     }
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        self.probed.fetch_add(1, Ordering::Relaxed);
         Ok(BackendProbe {
             controls: [
                 "identity",
@@ -419,6 +432,7 @@ impl Backend for MockBackend {
     }
 
     fn prepare(&self, _: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        self.prepared.fetch_add(1, Ordering::Relaxed);
         let descriptor = self.descriptor();
         Ok(Box::new(MockPlan {
             report: PreparationReport {
@@ -428,7 +442,7 @@ impl Backend for MockBackend {
                 details: serde_json::Value::Null,
             },
             effective: serde_json::json!({"revision": 1}),
-            discarded: Arc::clone(&self.0),
+            discarded: Arc::clone(&self.discarded),
         }))
     }
 }
@@ -436,10 +450,13 @@ impl Backend for MockBackend {
 #[test]
 fn runtime_shares_hash_and_lifecycle_without_a_native_backend() {
     let fixture = Fixture::new();
-    let source = Fixture::source()
+    let mut source: toml::Table = Fixture::source()
         .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
-        .replace(", \"${SANDBOX_TMP}\"", "");
-    let declaration = PolicyDeclaration::parse(&source).unwrap();
+        .replace(", \"${SANDBOX_TMP}\"", "")
+        .parse()
+        .unwrap();
+    assert!(source.remove("exec_rules").is_some());
+    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
     let snapshot = Arc::new(
         PolicyCompiler::new(None)
             .prepare(
@@ -452,8 +469,11 @@ fn runtime_shares_hash_and_lifecycle_without_a_native_backend() {
             .unwrap(),
     );
     let discarded = Arc::new(AtomicU32::new(0));
-    let registry =
-        BackendRegistry::new(vec![Arc::new(MockBackend(Arc::clone(&discarded)))]).unwrap();
+    let registry = BackendRegistry::new(vec![Arc::new(MockBackend {
+        discarded: Arc::clone(&discarded),
+        ..MockBackend::default()
+    })])
+    .unwrap();
     let runtime = Runtime::new(registry).unwrap();
     let first = runtime
         .prepare(&JobSpec::new(Arc::clone(&snapshot), ["one"]))
@@ -476,11 +496,88 @@ fn runtime_shares_hash_and_lifecycle_without_a_native_backend() {
 }
 
 #[test]
+fn exec_rules_reject_before_backend_selection_and_preparation() {
+    let fixture = Fixture::new();
+    let mut source: toml::Table = Fixture::source()
+        .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
+        .replace(", \"${SANDBOX_TMP}\"", "")
+        .parse()
+        .unwrap();
+    let exec_rules: toml::Table = r#"
+default = "deny"
+denylist = [["echo", "blocked", "*"]]
+allowlist = [["echo", "*"]]
+"#
+    .parse()
+    .unwrap();
+    source.insert("exec_rules".into(), exec_rules.into());
+    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
+    let snapshot = Arc::new(
+        PolicyCompiler::new(None)
+            .prepare(
+                "test",
+                &declaration,
+                &fixture.context(),
+                7,
+                &JobRestrictions::default(),
+            )
+            .unwrap(),
+    );
+    let backend = Arc::new(MockBackend::default());
+    let registry = BackendRegistry::new(vec![backend.clone()]).unwrap();
+    let runtime = Runtime::new(registry).unwrap();
+
+    for (argv, expected_index, reason) in [
+        (
+            ["echo", "blocked", "private value"],
+            Some(0),
+            "exec_rules.denylist[0]",
+        ),
+        (
+            ["unknown", "unused", "private value"],
+            None,
+            "exec_rules.default",
+        ),
+    ] {
+        let error = runtime
+            .prepare(&JobSpec::new(Arc::clone(&snapshot), argv))
+            .err()
+            .expect("the command permission must reject the task");
+        assert_eq!(error.exit_code(), 126);
+        assert!(
+            matches!(error, ExecutionError::CommandPermissionDenied { rule_index }
+            if rule_index == expected_index)
+        );
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("private value"), "{message}");
+        assert_eq!(backend.probed.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.prepared.load(Ordering::Relaxed), 0);
+    }
+    let diagnostics = runtime.inspect_policy(Arc::clone(&snapshot)).unwrap();
+    assert_eq!(diagnostics.enforcement.backend, "linux.process");
+    assert!(!diagnostics.policy_hash.is_empty());
+    assert_eq!(backend.prepared.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.discarded.load(Ordering::Relaxed), 1);
+
+    let argv_job = JobSpec::new(Arc::clone(&snapshot), ["echo", "two words"]);
+    runtime.prepare(&argv_job).unwrap().discard().unwrap();
+    assert_eq!(backend.prepared.load(Ordering::Relaxed), 2);
+
+    let mut python_job = JobSpec::new(snapshot, std::iter::empty::<&str>());
+    python_job.python = Some(PythonJob::Code {
+        code: "pass".into(),
+    });
+    runtime.prepare(&python_job).unwrap().discard().unwrap();
+    assert_eq!(backend.prepared.load(Ordering::Relaxed), 3);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
     let fixture = Fixture::new();
     let compiler = PolicyCompiler::new(None);
-    let registry =
-        BackendRegistry::new(vec![Arc::new(MockBackend(Arc::new(AtomicU32::new(0))))]).unwrap();
+    let registry = BackendRegistry::new(vec![Arc::new(MockBackend::default())]).unwrap();
     let runtime = Runtime::new(registry).unwrap();
 
     for selected in ["linux.process", "auto"] {

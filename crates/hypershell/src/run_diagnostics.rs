@@ -12,6 +12,7 @@ pub(crate) fn write_execution_failure(
             output,
             "hypershell: sandbox failure: required native capabilities unavailable: {reason}"
         ),
+        ExecutionError::CommandPermissionDenied { .. } => writeln!(output, "hypershell: {error}"),
         _ => writeln!(output, "hypershell: sandbox failure: {error}"),
     }
 }

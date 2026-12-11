@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hypershell-exec-rules",
     "crates/hypershell-policy",
     "crates/hypershell-core",
     "crates/hypershell-backend-linux",

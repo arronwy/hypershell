@@ -1,6 +1,7 @@
 """Check the Windows MXC CLI with temporary, controller-owned fixtures."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -141,6 +142,73 @@ def workspace_smoke_passed(workspace, exit_code, stdout):
             and result.read_text(encoding="ascii").strip() == "workspace-write")
 
 
+def exec_rules_smoke(runtime, workspace, shell, *, sdk):
+    # Exercise the native Windows profile with overlapping allow and deny rules.
+    shown = subprocess.run(
+        [str(runtime), "profile", "show", "windows-tool-execution"],
+        check=True, capture_output=True, timeout=30,
+    )
+    allowed = [*shell, "Write-Output 'one argument'"]
+    denied = [*shell, "Set-Content -LiteralPath 'permission marker.txt' -Value unexpected"]
+    program = Path(denied[0])
+    deny_rule = [str(program.with_suffix(program.suffix.swapcase())), *denied[1:]]
+    source = shown.stdout.decode("utf-8").partition("\n[exec_rules]")[0] + (
+        "\n[exec_rules]\ndefault = 'deny'\n"
+        f"allowlist = {json.dumps([allowed, denied], ensure_ascii=False)}\n"
+        f"denylist = {json.dumps([deny_rule], ensure_ascii=False)}\n"
+    )
+    profile = workspace.parent / "exec-rules.toml"
+    profile.write_bytes(source.encode("utf-8"))
+    marker = workspace / "permission marker.txt"
+    context = ["--workspace", str(workspace)]
+    cli = [str(runtime), "run", *context, "--profile", str(profile), "--"]
+
+    blocked = subprocess.run([*cli, *denied], capture_output=True, timeout=30)
+    if (blocked.returncode != 126 or b"exec_rules.denylist[0]" not in blocked.stderr
+            or blocked.stdout or marker.exists()):
+        raise RuntimeError(f"Windows CLI did not reject the command: {blocked!r}")
+    passed = subprocess.run([*cli, *allowed], capture_output=True, timeout=150)
+    if passed.returncode or passed.stdout.strip() != b"one argument":
+        raise RuntimeError(f"Windows CLI did not allow the exact command: {passed!r}")
+
+    for diagnostic in (["check", "--profile"], ["policy", "explain"]):
+        checked = subprocess.run(
+            [str(runtime), *diagnostic, str(profile), "--json", *context],
+            capture_output=True, timeout=30,
+        )
+        if checked.returncode:
+            raise RuntimeError(f"Windows diagnostics failed for a strict permission profile: {checked!r}")
+        report = json.loads(checked.stdout)
+        if not report["policy_hash"] or report["enforcement_installed"]:
+            raise RuntimeError(f"Windows diagnostics did not report preparation only: {report!r}")
+
+    if sdk:
+        from hypershell import HypershellError
+        from hypershell.client import Client
+
+        with Client(binary=runtime) as client:
+            registered = client.request("policy.register", source=source, workspace=str(workspace))
+            policy = {key: registered[key] for key in ("instance_id", "generation")}
+            try:
+                client.request("job.run", **policy, argv=denied)
+            except HypershellError as error:
+                if (error.code, error.exit_code) != ("command_permission_denied", 126):
+                    raise
+                if "exec_rules.denylist[0]" not in str(error):
+                    raise RuntimeError(f"Windows IPC did not report the deny rule: {error}") from error
+                if "job_id" in error.details:
+                    raise RuntimeError("Windows IPC created a task for a rejected command") from error
+            else:
+                raise RuntimeError("Windows IPC accepted a denied command")
+            if client.request("job.list")["jobs"] or marker.exists():
+                raise RuntimeError("Windows IPC rejection had side effects")
+            started = client.request("job.run", **policy, argv=allowed)
+            result = wait_job(client, started["job_id"])
+            if result.exit_code or result.stdout.strip() != b"one argument":
+                raise RuntimeError(f"Windows IPC did not allow the exact command: {result.reason}")
+    print("PASS: native Windows execution rules and diagnostics")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -175,6 +243,8 @@ def main() -> int:
             if not workspace_smoke_passed(workspace, sandbox.returncode, sandbox.stdout):
                 sys.stderr.buffer.write(sandbox.stderr)
                 parser.exit(1, f"FAIL: {mode} CLI profile launch or filesystem enforcement\n")
+
+        exec_rules_smoke(runtime, workspace, shell, sdk=args.sdk)
 
         missing = str(workspace / "missing.exe")
         failed = subprocess.run(

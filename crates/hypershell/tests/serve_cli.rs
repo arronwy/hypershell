@@ -324,8 +324,12 @@ struct Started {
 }
 
 fn run(client: &mut Client, policy: &Registration, script: &str) -> Started {
+    run_argv(client, policy, &["/bin/sh", "-c", script])
+}
+
+fn run_argv(client: &mut Client, policy: &Registration, argv: &[&str]) -> Started {
     let response = client.request(json!({"type":"job.run", "instance_id":policy.instance_id,
-        "generation":policy.generation, "argv":["/bin/sh", "-c", script]}));
+        "generation":policy.generation, "argv":argv}));
     expect_type(&response, "job.started");
     policy.validate_association(&response);
     let policy_hash = response["policy_hash"].as_str().unwrap().to_owned();
@@ -614,6 +618,64 @@ fn register_and_run_reject_invalid_declarations_unknown_instances_and_job_fields
         server.client().request(json!({"type":"job.list"}))["jobs"],
         json!([])
     );
+}
+
+#[test]
+fn exec_rules_follow_registered_generation_and_create_no_denied_job() {
+    let fixture = Fixture::new();
+    let mut server = Server::stdio(&fixture);
+    let client = server.client();
+    expect_type(&client.hello(), "hello_ok");
+    let mut source: toml::Table = PROFILE.parse().unwrap();
+    let exec_rules: toml::Table = r#"
+default = "deny"
+allowlist = [['/usr/bin/python3', '-S', '-c', 'import sys; print(sys.argv[1])', 'one argument']]
+denylist = [['/bin/sh', '*']]
+"#
+    .parse()
+    .unwrap();
+    source.insert("exec_rules".into(), exec_rules.into());
+    let source = toml::to_string(&source).unwrap();
+    let strict = Registration::from_reply(&client.request(json!({
+        "type": "policy.register", "source": source, "workspace": fixture.root,
+    })));
+    let other = register(client, &fixture);
+    assert_ne!(strict.generation, other.generation);
+    let denied = client.request(json!({
+        "type": "job.run", "instance_id": strict.instance_id, "generation": strict.generation,
+        "argv": ["/bin/sh", "-c", "printf unexpected > marker"],
+    }));
+    expect_error(&denied, "command_permission_denied");
+    assert_eq!(denied["exit_code"], 126);
+    assert!(denied["message"]
+        .as_str()
+        .unwrap()
+        .contains("exec_rules.denylist[0]"));
+    assert_eq!(denied["document_hash"], strict.document_hash);
+    assert!(denied["policy_hash"].is_null(), "{denied}");
+    assert!(denied.get("job_id").is_none(), "{denied}");
+    assert_eq!(
+        client.request(json!({"type": "job.list"}))["jobs"],
+        json!([])
+    );
+    assert!(!fixture.root.join("marker").exists());
+
+    if execution_available() {
+        let allowed = run_argv(
+            client,
+            &strict,
+            &[
+                "/usr/bin/python3",
+                "-S",
+                "-c",
+                "import sys; print(sys.argv[1])",
+                "one argument",
+            ],
+        );
+        let result = done(client, &strict, &allowed);
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "b25lIGFyZ3VtZW50Cg==", "{result}");
+    }
 }
 
 #[test]

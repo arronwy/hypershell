@@ -55,9 +55,16 @@ fn bind_alias_stays_accessible_until_its_path_is_denied() {
             deny.push(alias.to_str().unwrap());
         }
         deny.sort_unstable();
+        let mut in_filesystem = false;
         let source = include_str!("../../../profiles/default.toml")
             .lines()
             .map(|line| {
+                if line.starts_with('[') {
+                    in_filesystem = line == "[filesystem]";
+                }
+                if !in_filesystem {
+                    return line.to_owned();
+                }
                 if let Some(readonly) = line.strip_prefix("read_only = [") {
                     format!("read_only = [{alias_root:?}, {readonly}")
                 } else if line.starts_with("deny = ") {

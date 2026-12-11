@@ -4,6 +4,7 @@ CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建�
 
 | Crate | 边界 |
 |---|---|
+| `hypershell-exec-rules` | 跨平台的命令参数匹配、规则优先级和准入判定 |
 | `hypershell-policy` | 严格 TOML Schema、规范化声明、结构化诊断和 `document_hash` |
 | `hypershell-core` | 策略注册、Job 收紧、统一后端接口、选择和门禁、有效策略摘要、任务与协议 |
 | `hypershell-backend-linux` | Linux 凭证与能力探测、namespace、挂载、Landlock、seccomp、cgroup、Python Worker 和回收 |
@@ -13,7 +14,7 @@ CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建�
 
 ![Hypershell 实现架构](architecture.svg)
 
-Core 先检查后端标识、最低隔离边界和必需控制。后端负责检查实际凭证和资源，将策略翻译为本机启动计划。Core 获得抽象准备句柄、能力报告和有效策略投影。准备句柄持有本机资源，只能由创建它的后端启动或释放。Core 计算摘要并编排等待、取消与结果回收。任务报告区分准备成功、实际安装和载荷启动。
+Core 对真实命令任务先按已选 profile 检查提交的参数，再检查后端标识、最低隔离边界和必需控制。后端负责检查实际凭证和资源，将策略翻译为本机启动计划。Core 获得抽象准备句柄、能力报告和有效策略投影。准备句柄持有本机资源，只能由创建它的后端启动或释放。Core 计算摘要并编排等待、取消与结果回收。任务报告区分准备成功、实际安装和载荷启动。
 
 Linux Process 是本阶段的普通用户执行主线。macOS 能独立探测 Seatbelt，并报告私有 namespace 等要求的支持缺口。用户声明无法由所选后端落实时，执行在启动前失败。MicroVM 名称可用于 Schema 校验和最低边界要求。
 

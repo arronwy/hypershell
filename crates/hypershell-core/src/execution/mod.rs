@@ -12,6 +12,7 @@ use crate::{
     policy::PolicySnapshot,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use hypershell_policy::exec_rules::{Action, RuleSource};
 pub use python::{PoolInfo, PythonJob};
 use serde::Serialize;
 use std::{
@@ -160,7 +161,11 @@ pub enum ExecutionError {
     Unsupported(String),
     ExecutableNotFound,
     ExecutableDenied,
+    CommandPermissionDenied {
+        rule_index: Option<usize>,
+    },
     Io(io::Error),
+    InspectionCleanup(io::Error),
     WorkerStopped,
     WaitTimeout,
     UnknownJob,
@@ -177,7 +182,10 @@ impl ExecutionError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::ExecutableNotFound => 127,
-            Self::Rejected(_) | Self::Unsupported(_) | Self::ExecutableDenied => 126,
+            Self::Rejected(_)
+            | Self::Unsupported(_)
+            | Self::ExecutableDenied
+            | Self::CommandPermissionDenied { .. } => 126,
             _ => 125,
         }
     }
@@ -190,7 +198,13 @@ impl fmt::Display for ExecutionError {
             Self::Unsupported(message) => write!(formatter, "execution unavailable: {message}"),
             Self::ExecutableNotFound => formatter.write_str("executable not found"),
             Self::ExecutableDenied => formatter.write_str("execution of the requested program is denied"),
-            Self::Io(error) => error.fmt(formatter),
+            Self::CommandPermissionDenied { rule_index: Some(index) } => {
+                write!(formatter, "command permission denied by exec_rules.denylist[{index}]")
+            }
+            Self::CommandPermissionDenied { rule_index: None } => {
+                formatter.write_str("command permission denied by exec_rules.default")
+            }
+            Self::Io(error) | Self::InspectionCleanup(error) => error.fmt(formatter),
             Self::WorkerStopped => formatter.write_str("launcher thread has stopped"),
             Self::WaitTimeout => formatter.write_str("wait budget expired; job continues running"),
             Self::UnknownJob => formatter.write_str("unknown job or released job handle"),
@@ -212,7 +226,7 @@ impl fmt::Display for ExecutionError {
 impl Error for ExecutionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::InspectionCleanup(error) => Some(error),
             _ => None,
         }
     }
@@ -309,6 +323,13 @@ impl PreparedJob {
     }
 }
 
+/// Metadata from a policy inspection whose prepared resources have been discarded.
+pub struct PreparationDiagnostics {
+    pub job_id: JobId,
+    pub policy_hash: String,
+    pub enforcement: PreparationReport,
+}
+
 struct JobProgress {
     history: Vec<JobState>,
     result: Option<JobResult>,
@@ -403,6 +424,11 @@ pub struct Runtime {
     collector_failed: AtomicBool,
 }
 
+enum PreparationPurpose {
+    Execution,
+    Inspection,
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[allow(deprecated)] // Keep compatibility with the declared Rust 1.85 MSRV.
@@ -471,6 +497,30 @@ impl Runtime {
         self.wait_inner(&handle, None)
     }
 
+    /// Exercise backend preparation for an internal placeholder and release its
+    /// resources. The caller only receives metadata, never an executable plan.
+    pub fn inspect_policy(
+        &self,
+        snapshot: Arc<PolicySnapshot>,
+    ) -> Result<PreparationDiagnostics, ExecutionError> {
+        let program = OsString::from(snapshot.declaration().preparation_entry());
+        let job = JobSpec::new(snapshot, [program]);
+        let PreparedJob {
+            id,
+            plan,
+            policy_hash,
+            ..
+        } = self.prepare_job(&job, PreparationPurpose::Inspection)?;
+        let enforcement = plan.report().clone();
+        plan.discard()
+            .map_err(|error| ExecutionError::InspectionCleanup(io::Error::other(error)))?;
+        Ok(PreparationDiagnostics {
+            job_id: id,
+            policy_hash,
+            enforcement,
+        })
+    }
+
     pub fn backends(&self) -> &BackendRegistry {
         &self.backends
     }
@@ -505,10 +555,12 @@ impl Runtime {
             Ok(())
         }
     }
-}
 
-impl ExecutionBackend for Runtime {
-    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
+    fn prepare_job(
+        &self,
+        job: &JobSpec,
+        purpose: PreparationPurpose,
+    ) -> Result<PreparedJob, ExecutionError> {
         let accepted = Instant::now();
         if job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
@@ -548,16 +600,25 @@ impl ExecutionBackend for Runtime {
                 "output budget must be positive and fit usize".into(),
             ));
         }
+        let declaration = job.snapshot.declaration();
+        if let (PreparationPurpose::Execution, None, Some(exec_rules)) =
+            (purpose, &job.python, &declaration.exec_rules)
+        {
+            let decision = exec_rules.evaluate(&job.argv);
+            if decision.action == Action::Deny {
+                let rule_index = match decision.source {
+                    RuleSource::Deny(index) => Some(index),
+                    _ => None,
+                };
+                return Err(ExecutionError::CommandPermissionDenied { rule_index });
+            }
+        }
         let backend = self
             .backends
             .select_for_policy(&job.snapshot)
             .map_err(ExecutionError::Unsupported)?;
         let descriptor = backend.descriptor();
-        if let Some(field) = job
-            .snapshot
-            .declaration()
-            .unsupported_operation(descriptor.id)
-        {
+        if let Some(field) = declaration.unsupported_operation(descriptor.id) {
             return Err(ExecutionError::Unsupported(format!(
                 "{} cannot enforce {field}",
                 descriptor.id
@@ -606,6 +667,12 @@ impl ExecutionBackend for Runtime {
             max_output_bytes,
             interactive_stdio: job.interactive_stdio,
         })
+    }
+}
+
+impl ExecutionBackend for Runtime {
+    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
+        self.prepare_job(job, PreparationPurpose::Execution)
     }
 
     fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError> {

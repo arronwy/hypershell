@@ -32,6 +32,8 @@
 
 `job.run` 在非空 `argv`、Python `code`、绝对脚本 `path` 或函数 `call` 中恰选一项。可选的 `args` 仅用于 `call`。可选 `cwd` 使用已授权的绝对路径或策略保留变量表达式。`env` 提供任务环境变量，`identity.environment` 中固定的值受保护。`stdin` 可通过 Base64 提供最多 1 MiB 的任务输入。`timeout_ms` 是正整数毫秒，在 Linux 可收紧策略的 `wall_time`。`max_output_bytes` 控制 stdout 与 stderr 的合计预算，协议上限 1 MiB。Linux 同时执行策略的独立 `stdout_max` 与 `stderr_max`。
 
+对含 `argv` 的请求，Runtime 用本次任务引用的已注册声明评估 [命令权限](policy.md#命令权限)。请求拒绝时返回 `command_permission_denied` 和退出码 126。响应携 `document_hash`，`policy_hash` 为空，且无已注册任务 ID。
+
 `restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝。填写绝对路径。Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通文件或目录，仍须通过设备视图校验。`read_write` 和 `deny` 拒绝该树，设备节点由可信 profile 的设备视图决定。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。能力和 syscall 字段使用精确注册名称，本次任务收紧只作用于本次准备。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
 | 请求 | 响应及效果 |
@@ -56,6 +58,7 @@ Linux Process 在单次受限 Worker 中执行 Python 载荷。`call` 使用 `mo
 |---|---|
 | `policy_invalid` | TOML 或 Schema 声明无效。响应的 `issues` 携字段路径、原因和可用建议。 |
 | `policy_unsupported` | 声明有效，但选择的后端或任务分支无法落实要求。 |
+| `command_permission_denied` | 本次提交的命令被 profile 的命令权限规则或默认动作拒绝。 |
 | `policy_rejected` | 策略载入、绑定或任务收紧不满足约束。 |
 | `unknown_policy` | 注册不存在、已释放或不属于当前服务实例。 |
 | `registry_full`、`policy_in_use`、`job_not_reaped` | 达到注册上限或释放条件未满足。 |

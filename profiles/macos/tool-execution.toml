@@ -50,3 +50,8 @@ process_model = "fresh"
 [backend.macos.seatbelt.process]
 signal_scope = "same_sandbox"
 info_scope = "same_sandbox"
+
+[exec_rules]
+default = "allow"
+allowlist = []
+denylist = []
