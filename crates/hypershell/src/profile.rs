@@ -35,6 +35,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
 pub const BUILTINS: &[(&str, &str)] = &[
     ("default", WINDOWS_PROFILE),
     (DEFAULT_PROFILE, WINDOWS_PROFILE),
+    (
+        "windows-legacy",
+        include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+    ),
 ];
 
 #[cfg(windows)]

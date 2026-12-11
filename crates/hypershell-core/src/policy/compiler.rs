@@ -303,7 +303,7 @@ fn compile_filesystem(
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
     if let Some(job) = job {
-        let protected = (backend == "windows.mxc")
+        let protected = matches!(backend, "windows.mxc" | v1::WINDOWS_LEGACY_BACKEND)
             .then(|| readonly.union(&optional).cloned().collect::<BTreeSet<_>>())
             .unwrap_or_default();
         if let Some(paths) = &job.read_only {

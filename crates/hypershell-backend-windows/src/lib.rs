@@ -6,11 +6,42 @@ use mxc_sdk::{mxc_common::cmdline, v1};
 use std::io;
 
 mod backend;
+mod compatibility;
 mod job;
 mod launcher;
+mod legacy_account_secret;
+mod legacy_acl;
+#[cfg(feature = "legacy-dev-trial")]
+mod legacy_boot;
+mod legacy_file_plan;
+mod legacy_identity;
+mod legacy_installation;
+mod legacy_journal;
+mod legacy_journal_dir;
+mod legacy_journal_io;
+mod legacy_launch;
+mod legacy_local_pipe;
+mod legacy_network;
+mod legacy_run_guard;
+mod legacy_run_record;
+// Kept disconnected from the status service until authorization and teardown are qualified.
+#[cfg(feature = "legacy-dev-trial")]
+mod legacy_namespace;
+#[cfg(feature = "legacy-dev-trial")]
+mod legacy_provision;
+mod legacy_registration;
+mod legacy_run_request;
+mod legacy_service;
+mod legacy_token;
+#[cfg(feature = "legacy-dev-trial")]
+mod legacy_trial;
 mod python;
-pub use backend::WindowsBackend;
+pub use backend::{WindowsBackend, WindowsLegacyBackend};
 pub use launcher::run_helper;
+#[cfg(feature = "cli")]
+pub use legacy_service::run_service_dispatcher;
+#[cfg(feature = "legacy-dev-trial")]
+pub use legacy_provision::provision_legacy;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct LaunchRequest {
@@ -34,9 +65,7 @@ fn capabilities() -> io::Result<Capabilities> {
     Ok(Capabilities {
         psec,
         deny_paths: result.probes.base_container_supports_deny_paths,
-        blocker: result
-            .error
-            .or_else(|| (!psec).then(|| "MXC PSEC unavailable".into())),
+        blocker: compatibility::launch_blocker(psec, result.error.as_deref()),
     })
 }
 

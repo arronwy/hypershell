@@ -1,6 +1,7 @@
-"""Check the Windows MXC CLI with temporary, controller-owned fixtures."""
+"""Run the same public Windows CLI and SDK contract against a chosen profile."""
 
 import argparse
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ try {
     Get-Content -LiteralPath '../private.txt' | Out-Null
     exit 19
 } catch [System.UnauthorizedAccessException] {
-    Write-Output 'windows-mxc-smoke-passed'
+    Write-Output 'windows-smoke-passed'
 }
 """
 
@@ -46,13 +47,16 @@ foreach ($endpoint in @(@{{host='127.0.0.1'; port={port4}}}, @{{host='::1'; port
 
 TREE_PAYLOAD = r"""
 $ErrorActionPreference = 'Stop'
-$p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+$p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @(
     '-NoProfile', '-NonInteractive', '-Command', '"Start-Sleep -Seconds 60"'
-) -PassThru
+) -NoNewWindow -PassThru
 Set-Content -LiteralPath 'descendant.pid' -Value $p.Id -Encoding ASCII
 while (!(Test-Path -LiteralPath 'foreground.exit')) {
     Start-Sleep -Milliseconds 50
 }
+[Console]::Out.Write('stdout-tail')
+[Console]::Error.Write('stderr-tail')
+exit 19
 """
 
 BINARY_PAYLOAD = r"""
@@ -76,6 +80,8 @@ def wait_job(client, job_id):
 
 
 def start_tree(client, workspace, selector, shell):
+    from hypershell.result import Result
+
     fields = {"workspace": str(workspace)}
     profile = Path(selector)
     if profile.is_file():
@@ -85,14 +91,18 @@ def start_tree(client, workspace, selector, shell):
     policy = client.request("policy.register", **fields)
     started = client.request(
         "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
-        argv=[*shell, TREE_PAYLOAD], timeout_ms=30_000,
+        argv=[*shell, TREE_PAYLOAD], cwd=str(workspace), timeout_ms=30_000,
     )
     pid_file = workspace / "descendant.pid"
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
             pid = int(pid_file.read_text(encoding="ascii"))
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, PermissionError, ValueError):
+            event = client.request("job.wait", job_id=started["job_id"], timeout_ms=50)
+            if event["type"] == "job.done":
+                result = Result.from_wire(event)
+                raise RuntimeError(f"descendant did not start: {result.reason}; {result.stderr!r}")
             time.sleep(0.05)
         else:
             return started["job_id"], pid
@@ -128,6 +138,11 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
                 expected = "killed" if mode == "cancel" else "exited"
                 if result.reason["kind"] != expected or not result.cleanup_completed:
                     raise RuntimeError(f"{mode} did not confirm process-tree cleanup: {result.reason}")
+                if mode == "foreground exit":
+                    if result.exit_code != 19 or result.reason != {"kind": "exited", "code": 19}:
+                        raise RuntimeError(f"foreground exit status changed: {result.reason}")
+                    if result.stdout != b"stdout-tail" or result.stderr != b"stderr-tail":
+                        raise RuntimeError(f"foreground exit lost output: {result.stdout!r}; {result.stderr!r}")
             if kernel.WaitForSingleObject(process, 3000) != 0:
                 raise RuntimeError("descendant survived cleanup")
         finally:
@@ -137,7 +152,7 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
 def workspace_smoke_passed(workspace, exit_code, stdout):
     result = workspace / "result.txt"
     return (exit_code == 0
-            and b"windows-mxc-smoke-passed" in stdout.splitlines()
+            and b"windows-smoke-passed" in stdout.splitlines()
             and result.is_file()
             and result.read_text(encoding="ascii").strip() == "workspace-write")
 
@@ -209,24 +224,45 @@ def exec_rules_smoke(runtime, workspace, shell, *, sdk):
     print("PASS: native Windows execution rules and diagnostics")
 
 
+def launch_failure_passed(exit_code, stdout, diagnostic):
+    return exit_code == 125 and stdout == b"" and bool(diagnostic.strip())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
-    parser.add_argument("--profile", default="windows-tool-execution")
+    parser.add_argument("--profile", help="run every common case explicitly with this profile")
+    parser.add_argument("--powershell", type=Path,
+                        help="PowerShell executable to use for every backend (default: built-in PowerShell)")
     parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
-        parser.exit(2, "UNVERIFIED: requires Windows x64 and a native MXC runtime\n")
+        parser.exit(2, "UNVERIFIED: requires a native Windows x64 runtime\n")
 
     runtime = args.runtime.resolve(strict=True)
-    powershell = (
+    if args.sdk:
+        try:
+            from hypershell.client import bundled_runtime_path
+
+            if not filecmp.cmp(runtime, bundled_runtime_path(), shallow=False):
+                parser.exit(2, "UNVERIFIED: installed SDK wheel does not contain this candidate runtime.\n")
+        except (ImportError, OSError, RuntimeError) as error:
+            parser.exit(2, f"UNVERIFIED: cannot confirm installed SDK candidate: {error}\n")
+    powershell = (args.powershell or (
         Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell"
         / "v1.0" / "powershell.exe"
-    ).resolve(strict=True)
+    )).resolve(strict=True)
     shell = [str(powershell), "-NoProfile", "-NonInteractive", "-Command"]
-    profile = Path(args.profile)
-    selector = str(profile.resolve()) if profile.is_file() else args.profile
-    with tempfile.TemporaryDirectory(prefix="hypershell-mxc-") as root:
+    requested = args.profile or "windows-tool-execution"
+    profile = Path(requested)
+    selector = str(profile.resolve()) if profile.is_file() else requested
+    explicit = ["--profile", selector]
+    # An explicit run is identical for either backend. Omission additionally
+    # tests the platform default; it is not a Legacy fallback request.
+    variants = [("explicit", explicit)]
+    if args.profile is None:
+        variants.insert(0, ("default", []))
+    with tempfile.TemporaryDirectory(prefix="hypershell-windows-") as root:
         workspace = Path(root) / "workspace"
         workspace.mkdir()
         (workspace.parent / "private.txt").write_text("host fixture", encoding="ascii")
@@ -234,7 +270,7 @@ def main() -> int:
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
         cli = [str(runtime), "run", "--workspace", str(workspace)]
-        for mode, profile_args in [("default", []), ("explicit", ["--profile", selector])]:
+        for mode, profile_args in variants:
             (workspace / "result.txt").unlink()
             sandbox = subprocess.run(
                 [*cli, *profile_args, "--", *shell, PAYLOAD],
@@ -244,39 +280,49 @@ def main() -> int:
                 sys.stderr.buffer.write(sandbox.stderr)
                 parser.exit(1, f"FAIL: {mode} CLI profile launch or filesystem enforcement\n")
 
-        exec_rules_smoke(runtime, workspace, shell, sdk=args.sdk)
+            missing = str(workspace / "missing.exe")
+            failed = subprocess.run(
+                [*cli, *profile_args, "--max-output-bytes", "1", "--", missing],
+                cwd=workspace, capture_output=True, timeout=30,
+            )
+            if not launch_failure_passed(failed.returncode, failed.stdout, failed.stderr):
+                sys.stderr.buffer.write(failed.stderr)
+                parser.exit(1, f"FAIL: {mode} CLI did not report a process launch failure")
 
-        missing = str(workspace / "missing.exe")
-        failed = subprocess.run(
-            [*cli, "--max-output-bytes", "1", "--", missing],
-            cwd=workspace, capture_output=True, timeout=30,
-        )
-        if failed.returncode != 125 or b"CreateProcessW failed" not in failed.stderr or failed.stdout:
-            sys.stderr.buffer.write(failed.stderr)
-            parser.exit(1, "FAIL: CLI did not report the MXC launch failure\n")
+        # This check intentionally exercises the upstream MXC profile only.
+        if selector == "windows-tool-execution":
+            exec_rules_smoke(runtime, workspace, shell, sdk=args.sdk)
         if args.sdk:
             from hypershell import Executor, HypershellError, Sandbox
 
-            (workspace / "result.txt").unlink()
-            with Sandbox(workspace=workspace) as sdk:
-                checked = sdk.run([*shell, PAYLOAD])
-                if (not workspace_smoke_passed(workspace, checked.exit_code, checked.stdout)
-                        or not checked.cleanup_completed):
-                    raise RuntimeError(f"default SDK profile failed: {checked.reason}; {checked.stderr!r}")
-                for status in (256, -1073741515):
-                    exited = sdk.run([*shell, f"exit {status}"])
-                    if (exited.exit_code != status
-                            or exited.reason != {"kind": "exited", "code": status}):
-                        raise RuntimeError(f"SDK changed the Windows exit status: {exited.reason}")
-                failed = sdk.run([missing], max_output_bytes=1)
-                if (failed.exit_code != 125 or failed.pid is not None or failed.stdout
-                        or failed.reason["kind"] != "runtime_error"
-                        or "CreateProcessW failed" not in failed.reason["message"]):
-                    raise RuntimeError(f"SDK did not report the MXC launch failure: {failed.reason}")
+            def selected_sandbox():
+                return (Sandbox.from_file(selector, workspace=workspace) if profile.is_file()
+                        else Sandbox(profile=selector, workspace=workspace))
 
-            policy = (Sandbox.from_file(selector, workspace=workspace) if Path(selector).is_file()
-                      else Sandbox(profile=selector, workspace=workspace))
-            with policy as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
+            sdk_variants = [("explicit", selected_sandbox)]
+            if args.profile is None:
+                sdk_variants.insert(0, ("default", lambda: Sandbox(workspace=workspace)))
+            for mode, make_sandbox in sdk_variants:
+                (workspace / "result.txt").unlink()
+                with make_sandbox() as sdk:
+                    checked = sdk.run([*shell, PAYLOAD])
+                    if (not workspace_smoke_passed(workspace, checked.exit_code, checked.stdout)
+                            or not checked.cleanup_completed):
+                        raise RuntimeError(f"{mode} SDK profile failed: {checked.reason}; {checked.stderr!r}")
+                    for status in (256, -1073741515):
+                        exited = sdk.run([*shell, f"exit {status}"])
+                        if (exited.exit_code != status
+                                or exited.reason != {"kind": "exited", "code": status}):
+                            raise RuntimeError(f"SDK changed the Windows exit status: {exited.reason}")
+                    failed = sdk.run([missing], max_output_bytes=1)
+                    if (failed.pid is not None
+                            or failed.reason["kind"] != "runtime_error"
+                            or not launch_failure_passed(
+                                failed.exit_code, failed.stdout, failed.reason.get("message") or "",
+                            )):
+                        raise RuntimeError(f"{mode} SDK did not report a process launch failure: {failed.reason}")
+
+            with selected_sandbox() as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
                 for name in (".git", ".agents", ".codex"):
                     directory = workspace / name
                     directory.mkdir()
@@ -335,7 +381,7 @@ def main() -> int:
                 for marker in ("descendant.pid", "foreground.exit"):
                     (workspace / marker).unlink(missing_ok=True)
                 verify_tree_cleanup(runtime, workspace, selector, shell, mode)
-            print("PASS: SDK IPv4/IPv6 offline, binary stdio and task cleanup")
+            print("PASS: SDK IPv4/IPv6 direct loopback denial, binary stdio and task cleanup")
     print("PASS: workspace write and denial of a host-readable sibling file")
     return 0
 

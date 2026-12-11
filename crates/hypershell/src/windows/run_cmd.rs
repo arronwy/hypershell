@@ -7,18 +7,18 @@ use std::{
     io::{self, Read, Write},
     os::windows::io::AsRawHandle,
     path::Path,
-    ptr,
     process::ExitCode,
+    ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
-    Globalization::{MultiByteToWideChar, CP_OEMCP},
-    System::Console::{GetConsoleMode, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+    Globalization::{CP_OEMCP, MultiByteToWideChar},
+    System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetConsoleMode, SetConsoleCtrlHandler},
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -94,10 +94,14 @@ pub(crate) fn interrupted_signal() -> i32 {
 
 fn decode_legacy_output(bytes: &[u8], code_page: u32) -> io::Result<String> {
     let len = i32::try_from(bytes.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "console output exceeds Win32 size limit")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "console output exceeds Win32 size limit",
+        )
     })?;
     // SAFETY: the input slice is readable for len bytes. A null output queries the size.
-    let needed = unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, ptr::null_mut(), 0) };
+    let needed =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, ptr::null_mut(), 0) };
     if needed == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -174,7 +178,7 @@ pub fn run(
     }
     let mut signals = SignalHandlers::install()?;
     let mut audit = Audit::new(audit_log)?;
-    let (runtime, _, probe) = platform::runtime()?;
+    let (runtime, _, probe) = platform::runtime_for(&job.snapshot)?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {
             Ok(prepared) => prepared,

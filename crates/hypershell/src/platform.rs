@@ -61,29 +61,38 @@ pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
 pub fn runtime_for(
     snapshot: &hypershell_core::policy::PolicySnapshot,
 ) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
-    let backend = native()?;
-    let descriptor = backend.descriptor();
-    let probe = backend
-        .probe_for_policy(snapshot)
-        .map_err(io::Error::other)?;
-    let registry = BackendRegistry::new(vec![backend]).map_err(io::Error::other)?;
-    Ok((
-        Runtime::new(registry).map_err(io::Error::other)?,
-        descriptor,
-        probe,
-    ))
+    runtime_with_policy(Some(snapshot))
 }
 
 pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
+    runtime_with_policy(None)
+}
+
+fn runtime_with_policy(
+    snapshot: Option<&hypershell_core::policy::PolicySnapshot>,
+) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
     let backend = native()?;
-    let descriptor = backend.descriptor();
-    let probe = probe_native(backend.as_ref())?;
-    let registry = BackendRegistry::new(vec![backend]).map_err(io::Error::other)?;
-    Ok((
-        Runtime::new(registry).map_err(io::Error::other)?,
-        descriptor,
-        probe,
-    ))
+    #[cfg(windows)]
+    let (backends, observation) = {
+        let legacy: Arc<dyn Backend> = Arc::new(hypershell_backend_windows::WindowsLegacyBackend);
+        let observation = if snapshot.is_some_and(|policy| {
+            policy.declaration().runtime.backend == legacy.descriptor().id
+        }) {
+            Arc::clone(&legacy)
+        } else {
+            Arc::clone(&backend)
+        };
+        (vec![backend, legacy], observation)
+    };
+    #[cfg(not(windows))]
+    let (backends, observation) = (vec![Arc::clone(&backend)], backend);
+    let descriptor = observation.descriptor();
+    let probe = match snapshot {
+        Some(policy) => observation.probe_for_policy(policy).map_err(io::Error::other)?,
+        None => probe_native(observation.as_ref())?,
+    };
+    let registry = BackendRegistry::new(backends).map_err(io::Error::other)?;
+    Ok((Runtime::new(registry).map_err(io::Error::other)?, descriptor, probe))
 }
 
 #[cfg(target_os = "linux")]
@@ -124,6 +133,15 @@ pub fn handle_native_helper() -> Option<io::Result<()>> {
 
 #[cfg(windows)]
 pub fn handle_native_helper() -> Option<io::Result<()>> {
+    #[cfg(feature = "legacy-dev-trial")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__legacy-provision")) {
+        return Some(hypershell_backend_windows::provision_legacy(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        ));
+    }
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("__legacy-service")]) {
+        return Some(hypershell_backend_windows::run_service_dispatcher());
+    }
     (std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--__hypershell-mxc")))
         .then(|| hypershell_backend_windows::run_helper())
 }
