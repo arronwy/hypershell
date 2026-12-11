@@ -65,7 +65,7 @@ class ExecContracts(unittest.TestCase):
         profile = self.root / "policy.toml"
         profile.write_text(self.source if source is None else source, encoding="utf-8")
         return [
-            str(RUNTIME), "run", "--policy", str(profile),
+            str(RUNTIME), "run", "--profile", str(profile),
             "--workspace", str(self.workspace), "--", *argv,
         ]
 
