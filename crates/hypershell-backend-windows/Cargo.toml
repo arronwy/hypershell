@@ -21,6 +21,7 @@ legacy-dev-trial = ["cli", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# Used by the shared CLI profile editor (the binary target above).
 toml_edit = "0.22"
 hypershell-core = { path = "../hypershell-core" }
 serde_json = "1"

@@ -11,6 +11,11 @@ authenticated writes under the installed project scope and account-scoped
 direct traffic denial. Reports continue to mark the broader filesystem and
 network controls partial; no global file-read allowlist or DNS block is claimed.
 Existing private data outside the project relies on ordinary account ACLs.
+Machine-readable reports identify the host ACL exceptions
+(`global_reads` and `world_writable_writes`), inherited DNS and the lack of
+an offline boundary. Traffic delegated to system services is not covered by
+the account-scoped fence. The fence does not survive a Base Filtering Engine
+(BFE) restart, and the preview does not continuously verify it during a run.
 
 ## Install the explicit Legacy preview
 
@@ -32,9 +37,13 @@ $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powe
 
 Choose a fixed, local NTFS project parent on the same volume as ProgramData,
 not the drive root. The approved user owns each work directory below it; use
-normal directory traversal permissions for standard accounts. The installer
-registers the approved local or domain caller's SID and creates a separate
-standard local worker. Obtain the caller SID from `whoami /user` in the
+normal directory traversal permissions for standard accounts. The current
+exact-file plan accepts at most 64 existing objects, including the workspace
+root, before ownership-based filtering; use a small disposable workspace for
+preview validation. The installer registers an approved local caller SID and
+creates a separate standard local worker. Both SIDs must belong to the
+same machine's local account namespace; domain caller SIDs are not accepted
+by this preview. Obtain the caller SID from `whoami /user` in the
 ordinary user's session, not from the LocalSystem deployment session.
 It does not add the caller or worker to administrators. Nothing is downloaded;
 the worker credential is provisioned locally and never written in plaintext
@@ -57,9 +66,13 @@ hypershell run --profile windows-legacy --workspace C:\Projects\MyProject -- `
 ```
 
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
-The script refuses an unrecognized service or pending recovery; leave its
-record and worker intact until recovery is resolved. Neither install nor
-uninstall changes the MXC profile or the user's project files.
+The script refuses an unrecognized service or pending recovery. A service
+crash or host power loss may leave pending recovery records; the preview
+does not provide in-place recovery for that state. Do not delete records,
+remove the worker, or force uninstallation: a task ACL may still require
+restoration. Use disposable VMs and take a checkpoint before installation
+that includes the workspace volume so preview tests can be rolled back.
+Normal install and uninstall do not change the MXC profile.
 
 ### Worker logon denied (Windows error 1385)
 

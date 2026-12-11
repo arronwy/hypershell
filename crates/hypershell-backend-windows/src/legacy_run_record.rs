@@ -83,7 +83,8 @@ impl RunRecord {
             entry.verify()?;
             out.extend_from_slice(&entry.file.volume_serial.to_le_bytes());
             out.extend_from_slice(&entry.file.file_index.to_le_bytes());
-            // Bits 0..2: ACL revision, bits 3..6: DACL mode, bit 7: object kind.
+            // Bits 0..2: ACL revision (verify accepts only 2 and 4);
+            // bits 3..6: DACL mode; bit 7: object kind.
             out.push(
                 entry.revision
                     | ((entry.mode as u8) << 3)

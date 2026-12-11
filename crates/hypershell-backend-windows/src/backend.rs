@@ -71,15 +71,14 @@ impl Backend for WindowsLegacyBackend {
                 blockers.extend(probe_error);
                 blockers
             },
-            details: json!({
+            details: legacy_boundary_details(json!({
                 "local_status_reachable": ready || crate::legacy_service::probe_status().is_ok(),
                 "scoped_registration_ready": ready,
-                "filesystem_scope": "installed_workspace",
                 "system_dns_policy": "inherit",
                 "system_dns_enforced": false,
                 "direct_network_available": ready,
                 "direct_network_enforced": false,
-            }),
+            })),
         })
     }
 
@@ -103,6 +102,19 @@ impl Backend for WindowsLegacyBackend {
         #[cfg(not(feature = "legacy-dev-trial"))]
         Err(ExecutionError::Unsupported(LEGACY_RUNTIME_BLOCKER.into()))
     }
+}
+
+// Report the scoped grants separately from host permissions that the
+// compatibility profile does not override.
+pub(crate) fn legacy_boundary_details(mut details: serde_json::Value) -> serde_json::Value {
+    details["filesystem_scope"] = json!("installed_workspace");
+    details["global_reads"] = json!("host_acl");
+    details["world_writable_writes"] = json!("host_acl");
+    details["system_dns"] = json!("inherit");
+    details["system_service_egress"] = json!("not_enforced");
+    details["offline_boundary"] = json!(false);
+    details["direct_network_fence_survives_bfe_restart"] = json!(false);
+    details
 }
 
 pub(crate) fn legacy_controls(ready: bool) -> BTreeMap<String, ControlSupport> {
@@ -142,6 +154,14 @@ mod legacy_tests {
         assert_eq!(report.details["system_dns_policy"], "inherit");
         assert_eq!(report.details["system_dns_enforced"], false);
         assert_eq!(report.details["direct_network_enforced"], false);
+        assert_eq!(report.details["global_reads"], "host_acl");
+        assert_eq!(report.details["world_writable_writes"], "host_acl");
+        assert_eq!(report.details["system_service_egress"], "not_enforced");
+        assert_eq!(report.details["offline_boundary"], false);
+        assert_eq!(
+            report.details["direct_network_fence_survives_bfe_restart"],
+            false
+        );
     }
 }
 

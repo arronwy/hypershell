@@ -1,6 +1,5 @@
-//! Feature-gated, registered-workspace-only VM trial. Not a supported backend:
+//! Feature-gated Legacy execution using an installed workspace and exact-file grants.
 #![forbid(unsafe_op_in_unsafe_fn)]
-//! genuine workspace policy enforcement must replace these exact-file grants.
 use crate::{
     legacy_acl::{self, ExactAccess, ExactTarget, PlannedAcl},
     legacy_file_plan::LegacyFilePlan,
@@ -269,9 +268,12 @@ impl TrialPrepared {
                 backend: "windows.legacy",
                 cleanup_scope: CleanupScope::ProcessTree,
                 controls: crate::backend::legacy_controls(true),
-                details: serde_json::json!({"filesystem_scope": "installed_workspace", "system_dns": "inherit"}),
+                details: crate::backend::legacy_boundary_details(serde_json::json!({})),
             },
-            effective: serde_json::json!({"filesystem_scope":"installed_workspace","direct_network":"deny","system_dns":"inherit","live_checks_at_launch":true}),
+            effective: crate::backend::legacy_boundary_details(serde_json::json!({
+                "direct_network": "deny",
+                "live_checks_at_launch": true,
+            })),
         })
     }
 
@@ -331,7 +333,7 @@ impl TrialPrepared {
             elapsed: start.elapsed(),
             queue_duration: Duration::ZERO,
             cleanup_completed: result.kind <= 4,
-            details: serde_json::json!({"filesystem_scope":"installed_workspace"}),
+            details: crate::backend::legacy_boundary_details(serde_json::json!({})),
         })
     }
 }
@@ -417,7 +419,11 @@ fn plan_exact(
             directory: object.directory,
         };
         let (file, pins) = crate::legacy_file_plan::open_scoped_acl_target(
-            &object.path, object.directory, root, root_id, READ_CONTROL | WRITE_DAC,
+            &object.path,
+            object.directory,
+            root,
+            root_id,
+            READ_CONTROL | WRITE_DAC,
         )?;
         if legacy_acl::FileIdentity::inspect(&file)? != expected {
             return Err(refused("Legacy trial object changed after policy compile"));
@@ -442,10 +448,20 @@ fn plan_exact(
         });
         Ok(())
     };
-    if !same_local_path(&plan.workspace, root)?
-        || plan.workspace_objects.len() > legacy_acl::MAX_TARGETS
-    {
-        return Err(refused("unsupported installed Legacy trial workspace shape"));
+    if !same_local_path(&plan.workspace, root)? {
+        return Err(refused(
+            "Legacy workspace does not match the installed plan",
+        ));
+    }
+    if plan.workspace_objects.len() > legacy_acl::MAX_TARGETS {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Legacy workspace contains {} objects; the current limit is {} (including the workspace root)",
+                plan.workspace_objects.len(),
+                legacy_acl::MAX_TARGETS,
+            ),
+        ));
     }
     let mut saw_root = false;
     for object in &plan.workspace_objects {
@@ -561,7 +577,13 @@ pub(crate) fn run(
                 if registered_again.workspace_identity() != workspace_id {
                     return Err(refused("Legacy caller-owned workspace identity changed"));
                 }
-                plan_exact(registered_again.workspace(), &plan, sid, cap, (caller, workspace_id))
+                plan_exact(
+                    registered_again.workspace(),
+                    &plan,
+                    sid,
+                    cap,
+                    (caller, workspace_id),
+                )
             },
         )?;
         let limits = TrialLimits::from_restrictions(
