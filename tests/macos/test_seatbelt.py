@@ -140,7 +140,7 @@ class SeatbeltTests(unittest.TestCase):
     def test_unsupported_v1_never_runs_the_cli_payload(self):
         policy, _ = self.profile()
         result = self.cli(
-            "run", "--policy", str(policy), "--workspace", str(self.root), "--",
+            "run", "--profile", str(policy), "--workspace", str(self.root), "--",
             "/bin/sh", "-c", "printf unexpected > marker",
         )
         self.assertEqual(result.returncode, 126, result.stderr)
