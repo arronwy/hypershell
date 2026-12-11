@@ -76,6 +76,12 @@ ACLs, and cleans up recorded network and namespace state. Starting the service
 or running `hypershell check` does not repair files. A successful readiness
 probe is not proof of completed recovery.
 
+A protected directory created just before an interruption can be recognized
+even if the file-identity receipt was not yet written. The service checks its
+original protected owner and access descriptor, including the unique marker
+set at creation, and removes it only if empty. Already recorded directories
+still require the exact saved file identity.
+
 If the workspace, ACLs or saved identities no longer match, or if an older
 or incomplete record cannot prove ownership of a created directory, the
 service refuses the run and preserves the unresolved record. Do not delete

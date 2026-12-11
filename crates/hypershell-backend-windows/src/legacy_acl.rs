@@ -273,6 +273,37 @@ impl Snapshot {
     }
 }
 
+/// Check the protected owner and exact ACE bytes against the descriptor used
+/// at creation. This neither grants rights nor accepts a caller-supplied ACL.
+pub(crate) unsafe fn has_creation_descriptor(
+    file: &File,
+    expected: *mut core::ffi::c_void,
+) -> io::Result<bool> {
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut present = 0;
+    let mut defaulted = 0;
+    // SAFETY: caller holds the converted, native security descriptor alive;
+    // these output pointers and all descriptor interior data are live here.
+    if unsafe {
+        GetSecurityDescriptorOwner(expected, &mut owner, &mut defaulted) == 0
+            || GetSecurityDescriptorDacl(expected, &mut present, &mut dacl, &mut defaulted) == 0
+            || owner.is_null()
+            || present == 0
+            || dacl.is_null()
+            || IsValidSid(owner) == 0
+            || IsValidAcl(dacl) == 0
+    } {
+        return Err(unsupported("invalid Legacy directory creation descriptor"));
+    }
+    let observed = Snapshot::of(file, true)?;
+    let mode = AclMode::from_control(observed.control, true)?;
+    // SAFETY: owner and DACL were validated above and the descriptor is live.
+    let owner: &[u8] = unsafe { slice::from_raw_parts(owner.cast(), GetLengthSid(owner) as usize) };
+    Ok(observed.owner == owner && observed.entries(mode)? == unsafe { acl_entries(dacl, mode)? })
+}
+
 pub(crate) fn inspect_owner(file: &File) -> io::Result<Vec<u8>> {
     FileIdentity::inspect(file)?;
     Ok(Snapshot::of(file, true)?.owner.clone())

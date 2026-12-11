@@ -279,6 +279,7 @@ impl InstalledController {
         // Only one authenticated request can enter recovery or admission.
         let mut records = std::fs::read_dir(&self.record_path)?;
         if let Some(entry) = records.next().transpose()? {
+            crate::legacy_namespace::require_completed_creation(&self._root)?;
             if records.next().transpose()?.is_some() {
                 return Err(invalid("multiple pending Legacy run records"));
             }
@@ -304,7 +305,13 @@ impl InstalledController {
             .record_path
             .parent()
             .ok_or_else(|| invalid("missing Legacy install path"))?;
-        crate::legacy_namespace::recover(&self._root, install_path, &self.caller, boot)
+        crate::legacy_namespace::recover(
+            &self._root,
+            install_path,
+            &self.caller,
+            &self.worker_sid,
+            boot,
+        )
     }
 
     #[cfg(feature = "legacy-dev-trial")]

@@ -32,6 +32,26 @@ fn status(code: u32) -> io::Result<()> {
     }
 }
 
+pub(crate) fn random_marker() -> io::Result<[u8; 16]> {
+    let mut marker = [0u8; 16];
+    // SAFETY: the bounded writable buffer is live; the system selects its RNG.
+    if unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            marker.as_mut_ptr(),
+            marker.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+        || marker == [0; 16]
+    {
+        return Err(io::Error::other(
+            "Legacy could not generate a recovery marker",
+        ));
+    }
+    Ok(marker)
+}
+
 // Only the trusted service uses this function. The parent is the system-owned
 // Control key, not a per-user or installer-controlled registry hive. The
 // service calls it while holding the exclusive installation binding.
@@ -57,19 +77,7 @@ pub(crate) fn current() -> io::Result<[u8; 16]> {
     let mut marker = [0u8; 16];
     let mut len = marker.len() as u32;
     if disposition == REG_CREATED_NEW_KEY {
-        // SAFETY: the bounded, writable RNG output buffer is live.
-        if unsafe {
-            BCryptGenRandom(
-                null_mut(),
-                marker.as_mut_ptr(),
-                len,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        } != 0
-            || marker == [0; 16]
-        {
-            return Err(io::Error::other("Legacy could not create a boot marker"));
-        }
+        marker = random_marker()?;
         // SAFETY: REG_BINARY stores exactly the live marker bytes.
         status(unsafe { RegSetValueExW(key.0, w!("Id"), 0, REG_BINARY, marker.as_ptr(), len) })?;
     } else if disposition == REG_OPENED_EXISTING_KEY {
