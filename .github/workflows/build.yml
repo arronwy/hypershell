@@ -1,0 +1,244 @@
+# Package builds for every supported platform.
+#
+# Linux (x86_64 + aarch64): musl static Runtime, RPM + DEB (including the
+#   optional Ubuntu AppArmor companion), and the architecture-independent
+#   SDK wheel (py3-none-any). Both architectures cross-build on one runner
+#   through .cargo/config.toml (bundled musl via rust-lld).
+# macOS (arm64): standalone CLI tar archive and the wheel bundling the
+#   native Seatbelt Runtime (built by tools/build_release.py, which also
+#   runs the native probe and wheel verification).
+# Windows (x64): the separate crates/hypershell-backend-windows workspace
+#   builds the CLI; the win_amd64 wheel bundles it. The runner performs
+#   build, wheel verification and an install/import smoke; full sandbox
+#   acceptance stays on a Windows 11 x64 VM per tests/windows/README.md.
+#
+# Every push to master builds all packages and uploads them as workflow
+# artifacts (downloadable from the Actions run page). Tag pushes (v*) do
+# the same and additionally create a draft GitHub Release with all
+# artifacts attached. workflow_dispatch behaves like a branch push.
+
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux packages (x86_64 + aarch64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+          components: rust-docs
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+
+      - name: Install Python build tool
+        run: python -m pip install build
+
+      - name: Build x86_64 RPM and DEB
+        run: python tools/build_release.py --artifacts rpm deb --arch x86_64 --output dist/linux-x86_64
+
+      - name: Build aarch64 RPM and DEB
+        run: python tools/build_release.py --artifacts rpm deb --arch aarch64 --output dist/linux-aarch64
+
+      - name: Build SDK wheel
+        run: python tools/build_release.py --artifacts wheel --output dist/sdk
+
+      - name: Checksums
+        run: |
+          cd dist
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    name: macOS packages (arm64)
+    # The SDK wheel tag is hardcoded to macosx_26_0_arm64
+    # (python/hypershell/_platform.py), so the build host must be macOS 26:
+    # a macos-15 runner cannot pip-install the produced wheel.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: rust-docs
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Python build tool
+        run: python -m pip install build
+
+      # Native macOS acceptance from docs/deployment.md; a GH arm64 runner
+      # is a native host, so the Seatbelt probe and plan tests are real.
+      - name: Test macOS backend
+        run: |
+          cargo test -p hypershell-backend-macos --target aarch64-apple-darwin
+          cargo test -p hypershell --target aarch64-apple-darwin --test macos_plan
+
+      # tests/macos/test_seatbelt.py drives the release CLI and imports the
+      # SDK (python/hypershell/bin/hypershell), so build and stage the
+      # runtime first; docs/deployment.md runs it after `cargo build`.
+      - name: Build and stage the release runtime
+        run: |
+          cargo build --release -p hypershell --target aarch64-apple-darwin
+          python python/tools/stage_runtime.py
+
+      - name: Seatbelt acceptance
+        run: PYTHONPATH=python python -B tests/macos/test_seatbelt.py -v
+
+      - name: Build CLI archive and wheel
+        run: python tools/build_release.py --artifacts tar wheel --output dist
+
+      - name: Install and import the bundled-runtime wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/hs-venv"
+          "$RUNNER_TEMP/hs-venv/bin/python" -m pip install dist/*-macosx_*_arm64.whl
+          "$RUNNER_TEMP/hs-venv/bin/python" -c "import hypershell; print(hypershell.__version__)"
+
+      - name: Checksums
+        run: |
+          cd dist
+          shasum -a 256 ./* > SHA256SUMS.macos
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: Windows packages (x64)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rust-docs
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # rust-cache expects the workspace *directory* (optionally
+          # "dir -> target"), not a path to Cargo.toml.
+          workspaces: crates/hypershell-backend-windows -> target
+
+      # The Windows backend is its own cargo workspace (mxc-sdk is a git
+      # dependency, deliberately kept out of the Unix workspace resolver).
+      - name: Test Windows backend
+        # The Legacy filesystem planner rejects non-canonical (8.3 alias
+        # and redirected) paths by design. GitHub runners set TEMP to the
+        # RUNNER~1 short-name alias, so give the tests a canonical temp
+        # directory first.
+        run: |
+          $temp = Join-Path $env:USERPROFILE 'AppData\Local\Temp\hypershell-tests'
+          New-Item -ItemType Directory -Force $temp | Out-Null
+          $env:TEMP = $temp
+          $env:TMP = $temp
+          cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib
+
+      - name: Build Windows CLI release
+        run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features cli --locked --release
+
+      - name: Probe the built runtime
+        # Informational on the runner image: the authoritative gate is the
+        # Windows 11 x64 VM acceptance in tests/windows/README.md.
+        continue-on-error: true
+        run: crates/hypershell-backend-windows/target/x86_64-pc-windows-msvc/release/hypershell.exe check --probe-only --json
+
+      - name: Install Python build tool
+        run: python -m pip install build
+
+      - name: Build win_amd64 wheel
+        run: python -m build --wheel --outdir dist python
+
+      - name: Verify wheel
+        shell: pwsh
+        run: python python/tools/verify_wheel.py (Get-ChildItem dist -Filter *-win_amd64.whl | Select-Object -First 1 -ExpandProperty FullName)
+
+      - name: Install and import the wheel
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\hs-venv"
+          $wheel = Get-ChildItem dist -Filter *-win_amd64.whl | Select-Object -First 1 -ExpandProperty FullName
+          & "$env:RUNNER_TEMP\hs-venv\Scripts\python.exe" -m pip install $wheel
+          & "$env:RUNNER_TEMP\hs-venv\Scripts\python.exe" -c "import hypershell; print(hypershell.__version__)"
+
+      - name: Package CLI archive
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
+          $runtime = "crates/hypershell-backend-windows/target/x86_64-pc-windows-msvc/release/hypershell.exe"
+          Compress-Archive -Path $runtime, LICENSE, python\THIRD_PARTY_NOTICES.txt, python\RUST_LIBRARY_COPYRIGHT.html -DestinationPath "dist\hypershell-$version-windows-x86_64.zip"
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content dist\SHA256SUMS.windows
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-packages"
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: dist/**
