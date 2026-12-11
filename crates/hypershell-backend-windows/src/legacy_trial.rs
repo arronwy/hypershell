@@ -498,15 +498,10 @@ pub(crate) fn run(
     if request.registration != ID || request.generation != GENERATION {
         return Err(refused("Legacy trial registration is unavailable"));
     }
-    let (receipt, plan) = installed.preflight_registered_run(peer, request)?;
     let binding = &request.trial;
     if stopped() || !connection.connected() {
         return Err(refused("Legacy trial client disconnected before admission"));
     }
-    let workspace_id = receipt.workspace_identity();
-    let caller = installed.bound_caller_sid();
-    let root = receipt.workspace().to_owned();
-    let program = receipt.program().to_owned();
     let profile = crate::legacy_registration::legacy_profile()?;
     if binding.document_hash != profile.document_hash() {
         return Err(refused(
@@ -521,6 +516,12 @@ pub(crate) fn run(
             "Legacy trial client disconnected or cancelled during admission",
         ));
     }
+    installed.recover_before_run(peer)?;
+    let (receipt, plan) = installed.preflight_registered_run(peer, request)?;
+    let workspace_id = receipt.workspace_identity();
+    let caller = installed.bound_caller_sid();
+    let root = receipt.workspace().to_owned();
+    let program = receipt.program().to_owned();
     let worker = installed.open_worker_primary(peer)?;
     let words = random_cap()?;
     let desktop = Desktop::create(installed.worker_sid(), words)?;
@@ -559,6 +560,8 @@ pub(crate) fn run(
     let namespace = crate::legacy_namespace::Namespace::begin(
         installed.install_root(),
         receipt.workspace_pin(),
+        &root,
+        root_id,
         &plan.absent_optional,
         &plan.create_scratch,
         installed.worker_sid(),

@@ -220,6 +220,24 @@ impl Registration {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn pin_recovery_workspace(
+        root: &TrustedJournalDir,
+        workspace: &Path,
+        caller: &[u8; 28],
+    ) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
+        let (_file, record) = Self::read(root)?;
+        crate::legacy_file_plan::pin_caller_workspace(
+            workspace,
+            &record.workspace,
+            crate::legacy_file_plan::FileIdentity {
+                volume_serial: record.workspace_id.volume_serial,
+                file_index: record.workspace_id.file_index,
+            },
+            caller,
+        )
+    }
+
     fn read(root: &TrustedJournalDir) -> io::Result<(File, Self)> {
         let mut record = open_registration_record(root.as_handle(), JournalOpen::Read)?;
         verify_record_security(&record)?;
@@ -334,11 +352,11 @@ impl RegisteredIntent {
     }
 
     #[cfg(feature = "legacy-dev-trial")]
+    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn workspace_pin(&self) -> std::os::windows::io::BorrowedHandle<'_> {
         self._workspace.handle()
     }
 
-    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn workspace_identity(&self) -> crate::legacy_file_plan::FileIdentity {
         self._workspace.object.identity
     }

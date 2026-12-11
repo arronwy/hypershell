@@ -194,51 +194,14 @@ impl<'a> TrustedRunJournal<'a> {
     }
 
     fn reopen(&self, identity: FileIdentity) -> io::Result<File> {
-        use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
-                FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                FileIdType, OpenFileById, READ_CONTROL, WRITE_DAC,
-            },
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
         };
-        if identity.volume_serial != self.0.volume_serial() || identity.file_index == 0 {
-            return Err(invalid(
-                "run file identity does not match trusted recovery volume",
-            ));
-        }
-        let descriptor = FILE_ID_DESCRIPTOR {
-            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
-            Type: FileIdType,
-            Anonymous: FILE_ID_DESCRIPTOR_0 {
-                FileId: identity.file_index as i64,
-            },
-        };
-        // SAFETY: the verified directory handle pins the volume independently
-        // of drive letter and the descriptor selects an exact NTFS file.
-        let raw = unsafe {
-            OpenFileById(
-                self.0.as_handle().as_raw_handle(),
-                &descriptor,
-                FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                null(),
-                FILE_FLAG_OPEN_REPARSE_POINT
-                    | if identity.directory {
-                        FILE_FLAG_BACKUP_SEMANTICS
-                    } else {
-                        0
-                    },
-            )
-        };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let file = unsafe { File::from_raw_handle(raw) };
-        if FileIdentity::inspect(&file)? != identity {
-            return Err(invalid("reopened Legacy recovery file identity differs"));
-        }
-        Ok(file)
+        open_by_id(
+            self.0,
+            identity,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        )
     }
 
     pub(crate) fn remove_after_cleanup(&self, record: &RunRecord) -> io::Result<()> {
@@ -249,6 +212,57 @@ impl<'a> TrustedRunJournal<'a> {
         }
         legacy_journal_io::retire_record(file)
     }
+}
+
+pub(crate) fn open_by_id(
+    directory: &TrustedJournalDir,
+    identity: FileIdentity,
+    access: u32,
+) -> io::Result<File> {
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+            FILE_ID_DESCRIPTOR_0, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById,
+        },
+    };
+    if identity.volume_serial != directory.volume_serial() || identity.file_index == 0 {
+        return Err(invalid(
+            "run file identity does not match trusted recovery volume",
+        ));
+    }
+    let descriptor = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: identity.file_index as i64,
+        },
+    };
+    // SAFETY: the verified directory handle pins the volume independently
+    // of drive letter and the descriptor selects an exact NTFS file.
+    let raw = unsafe {
+        OpenFileById(
+            directory.as_handle().as_raw_handle(),
+            &descriptor,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if identity.directory {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                } else {
+                    0
+                },
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_handle(raw) };
+    if FileIdentity::inspect(&file)? != identity {
+        return Err(invalid("reopened Legacy recovery file identity differs"));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

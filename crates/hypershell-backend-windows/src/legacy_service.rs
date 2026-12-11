@@ -101,7 +101,7 @@ fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
                     legacy_local_pipe::Request::Status => pipe.reply_status(budget),
                     #[cfg(feature = "legacy-dev-trial")]
                     legacy_local_pipe::Request::ScopedProbe => {
-                        if installed.cleanup_clear().unwrap_or(false)
+                        if installed.ready_or_recoverable().unwrap_or(false)
                             && crate::legacy_registration::Registration::validate_scoped_installation(
                                 installed.install_root(),
                             ).is_ok()

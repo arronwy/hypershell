@@ -66,13 +66,22 @@ hypershell run --profile windows-legacy --workspace C:\Projects\MyProject -- `
 ```
 
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
-The script refuses an unrecognized service or pending recovery. A service
-crash or host power loss may leave pending recovery records; the preview
-does not provide in-place recovery for that state. Do not delete records,
-remove the worker, or force uninstallation: a task ACL may still require
-restoration. Use disposable VMs and take a checkpoint before installation
-that includes the workspace volume so preview tests can be rolled back.
-Normal install and uninstall do not change the MXC profile.
+The script refuses an unrecognized service or pending recovery. After a
+service crash or host power loss, use Windows **Restart**, not a service
+restart, sleep, hibernation or Fast Startup shutdown. Once the installed
+service is running again, the approved ordinary caller can use the usual
+`hypershell run --profile windows-legacy` command. Before admitting that
+request, the service checks the prior Windows boot marker, restores recorded
+ACLs, and cleans up recorded network and namespace state. Starting the service
+or running `hypershell check` does not repair files. A successful readiness
+probe is not proof of completed recovery.
+
+If the workspace, ACLs or saved identities no longer match, or if an older
+or incomplete record cannot prove ownership of a created directory, the
+service refuses the run and preserves the unresolved record. Do not delete
+records, remove the worker, or force uninstallation. Preview tests should
+use a disposable VM with a pre-install checkpoint that includes the workspace
+volume. Normal install and uninstall do not change the MXC profile.
 
 ### Worker logon denied (Windows error 1385)
 

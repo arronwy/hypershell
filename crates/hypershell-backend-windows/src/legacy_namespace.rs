@@ -46,7 +46,6 @@ const MAX_DEPTH: usize = 16;
 
 pub(crate) struct Namespace {
     marker: File,
-    marker_id: FileIdentity,
     marker_text: Vec<u8>,
     reservations: Vec<File>,
     scratch: Option<(PathBuf, File)>,
@@ -56,11 +55,39 @@ impl Namespace {
     pub(crate) fn begin(
         root: &TrustedJournalDir,
         workspace: BorrowedHandle<'_>,
+        workspace_path: &Path,
+        workspace_id: FileIdentity,
         reserved: &[PathBuf],
         scratch: &Path,
         worker: &str,
     ) -> io::Result<Self> {
         crate::legacy_identity::pinned_sid(worker)?;
+        let header = RecoveryHeader {
+            boot: crate::legacy_boot::current()?,
+            workspace: checked_text(workspace_path)?,
+            workspace_serial: workspace_id.volume_serial,
+            workspace_file: workspace_id.file_index,
+            reserved: reserved
+                .iter()
+                .map(|p| checked_text(p))
+                .collect::<io::Result<_>>()?,
+            scratch: checked_text(scratch)?,
+        };
+        let mut marker_text = format!(
+            "HSLNAMESPACE2\n{}\n",
+            serde_json::to_string(&header).map_err(io::Error::other)?
+        )
+        .into_bytes();
+        // Reserve space for every bounded full-path receipt before any mutation.
+        let receipts_bytes = header
+            .reserved
+            .iter()
+            .chain([&header.scratch])
+            .map(|p| 27 + p.len())
+            .sum::<usize>();
+        if marker_text.len() + receipts_bytes > 4096 {
+            return Err(io::Error::other("Legacy namespace record limit"));
+        }
         let mut marker =
             open_namespace_record(root.as_handle(), JournalOpen::CreateNew).map_err(|e| {
                 io::Error::new(
@@ -69,8 +96,6 @@ impl Namespace {
                 )
             })?;
         verify_record_security(&marker)?;
-        let marker_id = FileIdentity::inspect(&marker)?;
-        let mut marker_text = b"HSLNAMESPACE1\n".to_vec();
         marker.write_all(&marker_text)?;
         marker.sync_all()?;
 
@@ -78,9 +103,8 @@ impl Namespace {
         // Keep cleanup access on normally inherited descendants, including
         // per-user Windows cache files whose creator default DACL omits SYSTEM.
         // Reserved project directories keep their separate non-inheriting ACL.
-        let writable = format!(
-            "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{worker})"
-        );
+        let writable =
+            format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{worker})");
         let mut reservations = Vec::new();
         let setup = (|| -> io::Result<(PathBuf, File)> {
             for name in reserved {
@@ -116,7 +140,6 @@ impl Namespace {
         };
         Ok(Self {
             marker,
-            marker_id,
             marker_text,
             reservations,
             scratch,
@@ -142,17 +165,197 @@ impl Namespace {
                 io::Error::other(format!("Legacy protected reservation retirement: {error}"))
             })?;
         }
-        let id = self.marker_id;
-        drop(self.marker);
-        let mut marker = open_namespace_record(root.as_handle(), JournalOpen::Retire)?;
-        verify_record_security(&marker)?;
-        let mut observed = Vec::new();
-        (&mut marker).take(4097).read_to_end(&mut observed)?;
-        if FileIdentity::inspect(&marker)? != id || observed != self.marker_text {
-            return Err(io::Error::other("Legacy namespace record changed"));
-        }
-        retire_record(marker)
+        retire_marker(root, self.marker, &self.marker_text)
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryHeader {
+    boot: [u8; 16],
+    workspace: String,
+    workspace_serial: u32,
+    workspace_file: u64,
+    reserved: Vec<String>,
+    scratch: String,
+}
+
+fn checked_text(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .filter(|s| !s.contains(['\r', '\n']) && !s.contains('\0'))
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("Legacy namespace path is not canonical text"))
+}
+
+fn read_recovery_marker(root: &TrustedJournalDir) -> io::Result<(File, Vec<u8>, RecoveryHeader)> {
+    let mut marker = open_namespace_record(root.as_handle(), JournalOpen::Read)?;
+    verify_record_security(&marker)?;
+    let mut bytes = Vec::new();
+    (&mut marker).take(4097).read_to_end(&mut bytes)?;
+    let header = parse_recovery_header(&bytes)?;
+    Ok((marker, bytes, header))
+}
+
+fn parse_recovery_header(bytes: &[u8]) -> io::Result<RecoveryHeader> {
+    let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    let (line, _) = text
+        .strip_prefix("HSLNAMESPACE2\n")
+        .and_then(|body| body.split_once('\n'))
+        .filter(|_| bytes.len() <= 4096 && bytes.ends_with(b"\n"))
+        .ok_or_else(|| {
+            io::Error::other("Legacy namespace recovery record is incomplete or unsupported")
+        })?;
+    let header: RecoveryHeader = serde_json::from_str(line).map_err(io::Error::other)?;
+    if header.boot == [0; 16] || header.reserved.len() > 3 {
+        return Err(io::Error::other("invalid Legacy namespace recovery header"));
+    }
+    Ok(header)
+}
+
+pub(crate) fn from_earlier_boot(root: &TrustedJournalDir, boot: [u8; 16]) -> io::Result<bool> {
+    let (_, _, header) = read_recovery_marker(root)?;
+    Ok(header.boot != boot)
+}
+
+pub(crate) fn recover(
+    root: &TrustedJournalDir,
+    install_path: &Path,
+    caller: &[u8; 28],
+    boot: [u8; 16],
+) -> io::Result<()> {
+    use crate::legacy_file_plan::same_local_path;
+    let (marker, bytes, header) = read_recovery_marker(root)?;
+    if header.boot == boot {
+        return Err(io::Error::other(
+            "Legacy recovery requires a full Windows restart",
+        ));
+    }
+    let workspace = Path::new(&header.workspace);
+    let workspace =
+        crate::legacy_registration::Registration::pin_recovery_workspace(root, workspace, caller)?;
+    if workspace.object.identity.volume_serial != header.workspace_serial
+        || workspace.object.identity.file_index != header.workspace_file
+        || header.workspace_serial != root.volume_serial()
+    {
+        return Err(io::Error::other(
+            "Legacy recovery workspace identity changed",
+        ));
+    }
+    let mut targets = std::collections::BTreeMap::new();
+    for path in &header.reserved {
+        let path = Path::new(path);
+        let leaf = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| matches!(*name, ".git" | ".agents" | ".codex"))
+            .ok_or_else(|| io::Error::other("invalid Legacy reserved recovery name"))?;
+        if !same_local_path(
+            path.parent().unwrap_or(Path::new("")),
+            Path::new(&header.workspace),
+        )? || targets
+            .insert(leaf, (path, workspace.handle(), false, None))
+            .is_some()
+        {
+            return Err(io::Error::other("invalid Legacy reserved recovery path"));
+        }
+    }
+    let scratch = Path::new(&header.scratch);
+    let leaf = scratch
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| scratch_leaf(name))
+        .ok_or_else(|| io::Error::other("invalid Legacy scratch recovery name"))?;
+    if !same_local_path(scratch.parent().unwrap_or(Path::new("")), install_path)?
+        || targets
+            .insert(leaf, (scratch, root.as_handle(), true, None))
+            .is_some()
+    {
+        return Err(io::Error::other("invalid Legacy scratch recovery path"));
+    }
+    // The flushed header describes every intended creation. Refuse a path
+    // that exists without a matching receipt, even after restart.
+    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    for line in text.lines().skip(2) {
+        let mut fields = line.splitn(3, ':');
+        let serial = fields.next().and_then(|s| u32::from_str_radix(s, 16).ok());
+        let index = fields.next().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let path = fields.next().map(Path::new);
+        let Some((serial, index, path)) = serial.zip(index).zip(path).map(|((a, b), c)| (a, b, c))
+        else {
+            return Err(io::Error::other("invalid Legacy namespace receipt"));
+        };
+        let leaf = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let (expected, _, _, id) = targets
+            .get_mut(leaf)
+            .ok_or_else(|| io::Error::other("unexpected Legacy namespace receipt"))?;
+        if *expected != path || id.is_some() || index == 0 || serial != root.volume_serial() {
+            return Err(io::Error::other(
+                "invalid Legacy namespace receipt identity",
+            ));
+        }
+        *id = Some(FileIdentity {
+            volume_serial: serial,
+            file_index: index,
+            directory: true,
+        });
+    }
+
+    // Validate all handles before touching any target. For a missing recorded
+    // target, also verify it did not move elsewhere on the pinned volume.
+    let mut pinned = Vec::new();
+    for (leaf, (path, parent, is_scratch, id)) in targets {
+        match relative(parent, OsStr::new(leaf), null_mut(), false) {
+            Ok(file) if id == Some(FileIdentity::inspect(&file)?) => {
+                if !is_scratch {
+                    verify_record_security(&file)?;
+                }
+                pinned.push((path, file, is_scratch));
+            }
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "Legacy recovery found an unrecognized directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(id) = id {
+                    match crate::legacy_run_record::open_by_id(root, id, FILE_READ_ATTRIBUTES) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(io::Error::other("Legacy recovery directory moved")),
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    for (path, file, is_scratch) in pinned {
+        if is_scratch {
+            remove_descendants(&file, path, 0, &mut { MAX_OBJECTS })?;
+        }
+        // Protected reservations are deleted only if empty.
+        retire_record(file)?;
+    }
+    retire_marker(root, marker, &bytes)
+}
+
+fn scratch_leaf(name: &str) -> bool {
+    name.starts_with("hypershell-")
+        && name.len() < 64
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn retire_marker(root: &TrustedJournalDir, marker: File, expected: &[u8]) -> io::Result<()> {
+    let id = FileIdentity::inspect(&marker)?;
+    drop(marker);
+    let mut marker = open_namespace_record(root.as_handle(), JournalOpen::Retire)?;
+    verify_record_security(&marker)?;
+    let mut observed = Vec::new();
+    (&mut marker).take(4097).read_to_end(&mut observed)?;
+    if FileIdentity::inspect(&marker)? != id || observed != expected {
+        return Err(io::Error::other("Legacy namespace record changed"));
+    }
+    retire_record(marker)
 }
 
 fn record_created(
@@ -271,7 +474,9 @@ fn remove_descendants(root: &File, path: &Path, depth: usize, left: &mut usize) 
         return Err(io::Error::other("Legacy scratch depth exceeded"));
     }
     let entries = fs::read_dir(path).map_err(|error| {
-        io::Error::other(format!("Legacy directory enumeration at depth {depth}: {error}"))
+        io::Error::other(format!(
+            "Legacy directory enumeration at depth {depth}: {error}"
+        ))
     })?;
     for entry in entries {
         if *left == 0 {
@@ -279,17 +484,51 @@ fn remove_descendants(root: &File, path: &Path, depth: usize, left: &mut usize) 
         }
         *left -= 1;
         let entry = entry?;
-        let file = relative(root.as_handle(), &entry.file_name(), null_mut(), false)
-            .map_err(|error| {
-                io::Error::other(format!("Legacy scratch object open at depth {depth}: {error}"))
+        let file =
+            relative(root.as_handle(), &entry.file_name(), null_mut(), false).map_err(|error| {
+                io::Error::other(format!(
+                    "Legacy scratch object open at depth {depth}: {error}"
+                ))
             })?;
         // An unexpected alias, link or reparse keeps the run fail-closed.
         if FileIdentity::inspect(&file)?.directory {
             remove_descendants(&file, &entry.path(), depth + 1, left)?;
         }
         retire_record(file).map_err(|error| {
-            io::Error::other(format!("Legacy scratch object retirement at depth {depth}: {error}"))
+            io::Error::other(format!(
+                "Legacy scratch object retirement at depth {depth}: {error}"
+            ))
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_header_requires_version_complete_framing_and_boot_marker() {
+        let mut record = RecoveryHeader {
+            boot: [7; 16],
+            workspace: "C:/Projects/Test".into(),
+            workspace_serial: 123,
+            workspace_file: 456,
+            reserved: vec!["C:/Projects/Test/.git".into()],
+            scratch: "C:/ProgramData/HyperShell/Legacy/hypershell-test".into(),
+        };
+        let encode = |record: &RecoveryHeader| {
+            format!(
+                "HSLNAMESPACE2\n{}\n",
+                serde_json::to_string(record).unwrap()
+            )
+            .into_bytes()
+        };
+        let bytes = encode(&record);
+        assert_eq!(parse_recovery_header(&bytes).unwrap().boot, [7; 16]);
+        assert!(parse_recovery_header(&bytes[..bytes.len() - 1]).is_err());
+        assert!(parse_recovery_header(b"HSLNAMESPACE1\n").is_err());
+        record.boot = [0; 16];
+        assert!(parse_recovery_header(&encode(&record)).is_err());
+    }
 }

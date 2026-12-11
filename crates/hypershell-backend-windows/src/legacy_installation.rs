@@ -251,6 +251,63 @@ impl InstalledController {
     }
 
     #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn ready_or_recoverable(&self) -> io::Result<bool> {
+        if self.cleanup_clear()? {
+            return Ok(true);
+        }
+        crate::legacy_namespace::from_earlier_boot(&self._root, crate::legacy_boot::current()?)
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn recover_before_run(
+        &self,
+        peer: &crate::legacy_local_pipe::AuthenticatedPeer,
+    ) -> io::Result<()> {
+        self.verify_status_peer(peer)?;
+        if self.cleanup_clear()? {
+            return Ok(());
+        }
+        let boot = crate::legacy_boot::current()?;
+        if !crate::legacy_namespace::from_earlier_boot(&self._root, boot)? {
+            return Err(io::Error::other(
+                "Legacy recovery requires a full Windows restart",
+            ));
+        }
+        crate::legacy_registration::Registration::validate_scoped_installation(&self._root)?;
+        legacy_identity::verify_local_account(&self.worker, &self.worker_sid)?;
+        // The installed controller holds the exclusive configuration handle.
+        // Only one authenticated request can enter recovery or admission.
+        let mut records = std::fs::read_dir(&self.record_path)?;
+        if let Some(entry) = records.next().transpose()? {
+            if records.next().transpose()?.is_some() {
+                return Err(invalid("multiple pending Legacy run records"));
+            }
+            let name = entry.file_name();
+            let lease = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".run"))
+                .filter(|stem| stem.len() == 32)
+                .and_then(|stem| u128::from_str_radix(stem, 16).ok())
+                .filter(|id| *id != 0)
+                .ok_or_else(|| invalid("unrecognized pending Legacy run record"))?;
+            let journal = crate::legacy_run_record::TrustedRunJournal::new(&self.records);
+            let record = journal.read(lease)?;
+            if record.fence.account != self.worker || record.fence.sid != self.worker_sid {
+                return Err(invalid("pending Legacy run belongs to another worker"));
+            }
+            journal.restore_files_after_reap(&record)?;
+            crate::legacy_network::RetainedFenceKeys::from_journal_words(record.fence.keys)?
+                .retire_after_reap()?;
+            journal.remove_after_cleanup(&record)?;
+        }
+        let install_path = self
+            .record_path
+            .parent()
+            .ok_or_else(|| invalid("missing Legacy install path"))?;
+        crate::legacy_namespace::recover(&self._root, install_path, &self.caller, boot)
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn installed_worker(&self) -> (&str, &str) {
         (&self.worker, &self.worker_sid)
     }

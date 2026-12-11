@@ -15,7 +15,7 @@ required-features = ["cli"]
 
 [features]
 cli = []
-legacy-dev-trial = ["cli", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_System_StationsAndDesktops"]
+legacy-dev-trial = ["cli", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_System_StationsAndDesktops", "windows-sys/Win32_System_Registry"]
 
 [dependencies]
 libc = "0.2"

@@ -11,6 +11,8 @@ mod job;
 mod launcher;
 mod legacy_account_secret;
 mod legacy_acl;
+#[cfg(feature = "legacy-dev-trial")]
+mod legacy_boot;
 mod legacy_file_plan;
 mod legacy_identity;
 mod legacy_installation;
