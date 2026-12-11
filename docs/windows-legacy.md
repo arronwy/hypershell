@@ -1,0 +1,147 @@
+# Windows Legacy compatibility
+
+`windows-legacy` is an explicit compatibility profile, not the MXC offline
+profile. It requires a dedicated standard account, scoped file permissions,
+and a Windows Filtering Platform (WFP) fence for that account's direct
+network traffic. Windows system DNS is inherited. Existing World-writable
+objects can still be writable under the Codex-compatible token unless an
+explicit filesystem rule denies or protects an object. Legacy must not be
+advertised as the native MXC offline boundary. Its required controls describe
+authenticated writes under the installed project scope and account-scoped
+direct traffic denial. Reports continue to mark the broader filesystem and
+network controls partial; no global file-read allowlist or DNS block is claimed.
+Existing private data outside the project relies on ordinary account ACLs.
+
+## Install the explicit Legacy preview
+
+Build the Windows release with the opt-in `legacy-dev-trial` Cargo feature.
+Use `tools/windows/legacy-setup.ps1` from a trusted **LocalSystem** software
+deployment session on 64-bit Windows 11. The script does not self-elevate.
+Prepare the release executable and its SHA-256 from an independently trusted
+source. Register the built-in Windows PowerShell or a machine-wide PowerShell
+installation. For Python Executor, optionally register a Python interpreter
+under administrator-controlled Program Files. Do not register an installation
+whose DLL or module directories are writable by ordinary users.
+
+```powershell
+$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+.\tools\windows\legacy-setup.ps1 -Runtime C:\Staging\hypershell.exe `
+  -Sha256 <trusted-sha256> -CallerSid <approved-caller-sid> -ProjectParent C:\Projects `
+  -PowerShell $shell
+```
+
+Choose a fixed, local NTFS project parent on the same volume as ProgramData,
+not the drive root. The approved user owns each work directory below it; use
+normal directory traversal permissions for standard accounts. The installer
+registers the approved local or domain caller's SID and creates a separate
+standard local worker. Obtain the caller SID from `whoami /user` in the
+ordinary user's session, not from the LocalSystem deployment session.
+It does not add the caller or worker to administrators. Nothing is downloaded;
+the worker credential is provisioned locally and never written in plaintext
+to a file. Only one installation is supported. The service startup is manual;
+start it again from a trusted management session when needed after a reboot.
+
+For PowerShell scripts that use relative paths, choose a project parent
+outside another user's private profile, such as the intended `C:\Projects`
+layout with ordinary directory traversal. PowerShell can start at the drive
+root when its file-system provider cannot resolve the workspace under the
+worker's existing access rights, even though the process working directory
+is correct. Legacy does not grant access to private ancestor directories.
+
+In the ordinary caller's shell, use their normal copy of the same release CLI:
+
+```powershell
+$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+hypershell run --profile windows-legacy --workspace C:\Projects\MyProject -- `
+  $shell -NoProfile -Command 'Get-Location'
+```
+
+Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
+The script refuses an unrecognized service or pending recovery; leave its
+record and worker intact until recovery is resolved. Neither install nor
+uninstall changes the MXC profile or the user's project files.
+
+### Worker logon denied (Windows error 1385)
+
+Installation and `hypershell check` can succeed even when Windows policy
+does not grant the dedicated worker the required logon type. On error 1385,
+`run` reports that the worker logon was denied and the command was not
+executed. Legacy does not change Windows login rights, retry as the caller,
+or fall back to an unsandboxed or `unelevated` run. On managed devices, ask
+the administrator whether the dedicated worker deployment is permitted; if
+not, use a supported host.
+
+## First execution path
+
+1. The trusted installer/provisioner establishes a local standard account
+   and binds its SID to the host installation. Its credentials are never
+   taken from project configuration, the command line, or workload ambient
+   environment. Do not discover the expected account by trusting whichever
+   token a workload supplies. No request may switch to another account.
+   The installer separately registers the approved NTFS project parent and
+   PowerShell/Python image identities. The scoped path accepts only a strict
+   descendant owned by the authenticated caller under that parent; each
+   task rechecks its stable file identity. Keep normal caller-only inherited
+   access for private files and directory traversal for the worker where
+   needed by Windows tools. No executable can be registered from the writable
+   project tree. The exact Windows PowerShell executable in System32 may
+   have servicing hard links; registration still verifies its file identity
+   and pins its path. Workspace files subject to ACL changes must remain
+   single-linked.
+2. The controller opens the account's direct-traffic fence and verifies
+   required sandbox controls before allowing a child to run. Filesystem
+   authorization must cover both normal and restricting SID checks and give
+   protected descendants explicit denial. If a path cannot be enforced,
+   reject the job before creating a runnable child. Windows path aliases and
+   junctions cannot be accepted based only on string-prefix comparisons.
+3. The trusted runner derives a fresh task token and asks Windows to
+   enroll the suspended workload in the controller's kill-on-close Job
+   Object at process creation. Before resuming it, verify its Job
+   membership. Only the designated stdin/stdout/stderr handles are
+   inherited; the Job handle itself is not. The execution context is
+   isolated from the interactive desktop, and the runner builds the
+   initial environment from trusted inputs and an authorized private
+   user directory, not the host user's environment.
+4. On exit, cancellation, or launch failure, confirm the job contains no
+   live processes before releasing the direct-traffic fence and removing
+   task-specific authorization. If the trusted controller crashes, the
+   same lifetime owner must not let the firewall fence disappear while an
+   untrusted process is still running. A tested session-independent fence can
+   retain exact account-scoped block rules after its WFP handle closes. To
+   use it at runtime, the controller must durably record the exact keys before
+   installation, recover them only from a trusted record, and handle a BFE
+   restart. Static WFP rules do not persist across BFE restart or reboot.
+
+## Status endpoint during integration
+
+The Windows Service Control Manager (SCM) owns the named
+`HyperShellLegacy` service. For the Legacy profile, `check` can report
+`probe.details.local_status_reachable`. The client compares the local
+pipe server's process ID with the active dedicated SCM service before
+sending its fixed status greeting. The service verifies the caller from
+the Windows token attached to that message. No command, environment, or
+path can be passed through the status protocol. A reachable endpoint
+does not make the Legacy execution backend available. In a build with
+the opt-in Legacy feature, a separate authenticated readiness response confirms
+an installed scoped registration and lets the explicit profile enter the same
+Runtime used by CLI and SDK. Every launch still checks its selected workspace,
+registered executable and stored policy again before applying host changes.
+
+## First acceptance
+
+Use a disposable workspace and account. Start one fixed PowerShell command
+through the real launch primitive. Validate argument boundaries, binary
+stdio, workspace writes, readable-but-protected files, an explicit deny,
+and a paired IPv4/IPv6 TCP/UDP direct-network witness. Observe a descendant
+that has started, cancel the job, and confirm the descendant is gone before
+removing grants or rules. Launch/setup failures must not start the workload.
+Run both profiles with the same registered PowerShell, including the built-in
+Windows PowerShell 5.1 baseline. A VM with MXC can
+qualify the Legacy implementation when it is explicitly selected, but it
+cannot qualify operation on a genuinely non-MXC Windows build. Both
+explicit profiles are held to the same public smoke-test contract.
+
+Builds without the opt-in Legacy feature, installations without a trusted
+scoped registration, and policies other than the registered built-in profile
+fail closed. The privileged account-native fixture is separate from the documented installer;
+its passing probes are not a substitute for the common suite.
