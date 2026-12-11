@@ -1,22 +1,28 @@
-//! A controller-owned lifetime boundary around the dedicated MXC launcher.
+//! A controller-owned lifetime boundary for Windows workload processes.
 
 use std::{
     io,
     mem::{size_of, zeroed},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     process::Child,
     ptr, thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 
 #[derive(Debug)]
 pub(crate) struct Job(OwnedHandle);
+
+impl AsHandle for Job {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
 
 impl Job {
     pub(crate) fn new() -> io::Result<Self> {
@@ -79,7 +85,7 @@ impl Job {
         }
     }
 
-    fn active_processes(&self) -> io::Result<u32> {
+    pub(crate) fn active_processes(&self) -> io::Result<u32> {
         // SAFETY: all-zero is a valid initial accounting structure.
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         // SAFETY: the output buffer matches the requested information class.

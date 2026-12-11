@@ -1,12 +1,21 @@
-use super::{capabilities, job::Job, launcher, probe_request, LaunchRequest};
+use super::{
+    LaunchRequest, capabilities,
+    compatibility::{LEGACY_BLOCKER, LEGACY_RUNTIME_BLOCKER},
+    job::Job,
+    launcher, probe_request,
+};
 use hypershell_core::{
     backend::{
         Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
         PreparedTask, TaskControl, TaskOutcome, TaskStop,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
+    policy::v1::{
+        WINDOWS_LEGACY_BACKEND, WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL,
+        WINDOWS_LEGACY_WORKSPACE_CONTROL,
+    },
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -14,8 +23,8 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf, Prefix},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -25,6 +34,116 @@ const ID: &str = "windows.mxc";
 const SCOPE: CleanupScope = CleanupScope::ProcessTree;
 
 pub struct WindowsBackend;
+
+/// Explicit Windows compatibility profile; never substitutes for native MXC.
+pub struct WindowsLegacyBackend;
+
+impl Backend for WindowsLegacyBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: WINDOWS_LEGACY_BACKEND,
+            boundary: Boundary::Process,
+            cleanup_scope: SCOPE,
+        }
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        #[cfg(feature = "legacy-dev-trial")]
+        let (ready, probe_error) = match crate::legacy_service::probe_scoped() {
+            Ok(()) => (true, None),
+            Err(error) => (
+                false,
+                Some(format!(
+                    "Legacy readiness probe: {:?}, OS status {:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                )),
+            ),
+        };
+        #[cfg(not(feature = "legacy-dev-trial"))]
+        let (ready, probe_error): (bool, Option<String>) = (false, None);
+        Ok(BackendProbe {
+            controls: legacy_controls(ready),
+            blockers: if ready {
+                Vec::new()
+            } else {
+                let mut blockers = vec![LEGACY_RUNTIME_BLOCKER.into()];
+                blockers.extend(probe_error);
+                blockers
+            },
+            details: json!({
+                "local_status_reachable": ready || crate::legacy_service::probe_status().is_ok(),
+                "scoped_registration_ready": ready,
+                "filesystem_scope": "installed_workspace",
+                "system_dns_policy": "inherit",
+                "system_dns_enforced": false,
+                "direct_network_available": ready,
+                "direct_network_enforced": false,
+            }),
+        })
+    }
+
+    fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        let policy = job.snapshot.declaration();
+        if policy.runtime.backend != WINDOWS_LEGACY_BACKEND
+            || !policy
+                .network
+                .as_ref()
+                .is_some_and(|network| network.is_legacy_direct_deny())
+        {
+            return Err(ExecutionError::Unsupported(
+                "windows.legacy requires an explicit Legacy policy with inherited DNS and denied direct traffic".into(),
+            ));
+        }
+        #[cfg(feature = "legacy-dev-trial")]
+        {
+            crate::legacy_trial::TrialPrepared::prepare(job.clone())
+                .map(|prepared| Box::new(prepared) as Box<dyn PreparedTask>)
+        }
+        #[cfg(not(feature = "legacy-dev-trial"))]
+        Err(ExecutionError::Unsupported(LEGACY_RUNTIME_BLOCKER.into()))
+    }
+}
+
+pub(crate) fn legacy_controls(ready: bool) -> BTreeMap<String, ControlSupport> {
+    let native = if ready {
+        ControlSupport::Native
+    } else {
+        ControlSupport::Unsupported
+    };
+    let general = if ready {
+        ControlSupport::Partial
+    } else {
+        ControlSupport::Unsupported
+    };
+    [
+        ("identity".into(), native),
+        ("filesystem".into(), general),
+        ("network".into(), general),
+        (WINDOWS_LEGACY_WORKSPACE_CONTROL.into(), native),
+        (WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL.into(), native),
+    ]
+    .into()
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    use hypershell_core::backend::BackendRegistry;
+
+    #[test]
+    fn unqualified_legacy_never_becomes_a_launch_candidate() {
+        let registry = BackendRegistry::new(vec![Arc::new(WindowsLegacyBackend)]).unwrap();
+        for requested in ["auto", WINDOWS_LEGACY_BACKEND] {
+            let result = registry.select(requested, &[], Boundary::Process, &[]);
+            assert!(matches!(result, Err(reason) if reason.contains(LEGACY_RUNTIME_BLOCKER)));
+        }
+        let report = WindowsLegacyBackend.probe().unwrap();
+        assert_eq!(report.details["system_dns_policy"], "inherit");
+        assert_eq!(report.details["system_dns_enforced"], false);
+        assert_eq!(report.details["direct_network_enforced"], false);
+    }
+}
 
 fn controls() -> BTreeMap<String, ControlSupport> {
     ["identity", "filesystem", "network"]
@@ -97,10 +216,21 @@ impl Backend for WindowsBackend {
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
         let native = capabilities()?;
+        let mut details = json!({
+            "psec_api_present": native.psec,
+            "deny_paths": native.deny_paths,
+            "policy_installation": "at_launch",
+        });
+        if !native.psec {
+            details["legacy_fallback"] = json!({
+                "available": false,
+                "reason": LEGACY_BLOCKER,
+            });
+        }
         Ok(BackendProbe {
             controls: controls(),
             blockers: native.blocker.into_iter().collect(),
-            details: json!({"psec_api_present": native.psec, "deny_paths": native.deny_paths, "policy_installation": "at_launch"}),
+            details,
         })
     }
 
@@ -418,13 +548,13 @@ impl PreparedTask for Prepared {
                 Ok(Some(status)) => {
                     break TerminationReason::Exited {
                         code: status.code().unwrap_or(125),
-                    }
+                    };
                 }
                 Ok(None) => {}
                 Err(_) => {
                     break TerminationReason::RuntimeError {
                         message: "MXC exit observation failed".into(),
-                    }
+                    };
                 }
             }
             thread::sleep(Duration::from_millis(10));

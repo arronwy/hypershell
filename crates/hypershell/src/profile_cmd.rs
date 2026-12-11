@@ -134,7 +134,7 @@ pub fn policy_report(
     if document
         .network
         .as_ref()
-        .is_some_and(|network| !network.is_offline())
+        .is_some_and(|network| !network.is_offline() && !network.is_legacy_direct_deny())
     {
         dispositions.insert("network".into(), json!("deferred"));
     }
@@ -168,6 +168,13 @@ pub fn policy_report(
         report["warnings"] = json!([
             "On Linux, filesystem.devices_default = \"all\" requests device passthrough from the host /dev tree"
         ]);
+    }
+    if document.runtime.backend == hypershell_core::policy::v1::WINDOWS_LEGACY_BACKEND {
+        report["network_contract"] = json!({
+            "direct_ingress": "deny",
+            "direct_egress": "deny",
+            "system_dns": "inherit",
+        });
     }
     let preparation = if !explain {
         Ok(())
