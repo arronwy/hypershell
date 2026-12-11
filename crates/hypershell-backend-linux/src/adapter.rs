@@ -77,7 +77,11 @@ impl LinuxBackend {
             }
         }
         let mut details = json!(probe);
-
+        details["resource_mode"] = json!(if external_resources {
+            "external"
+        } else {
+            "required"
+        });
         details["default_network_mode"] = json!(NetMode::Host);
         details["network_modes"] = if offline_network {
             json!(["offline"])
@@ -297,5 +301,66 @@ fn backend_error(error: LaunchError) -> ExecutionError {
         LaunchError::ExecutableDenied => ExecutionError::ExecutableDenied,
         LaunchError::Io(error) => error.into(),
         LaunchError::WorkerStopped => ExecutionError::WorkerStopped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_resource_mode_preserves_observations_and_required_controls() {
+        let launcher = Arc::new(Launcher::new().unwrap());
+        for writable in [false, true] {
+            for seccomp_ok in [false, true] {
+                let probe = ProbeReport {
+                    abi: None,
+                    namespace_ok: true,
+                    namespaces: Default::default(),
+                    landlock_ok: false,
+                    nnp_ok: true,
+                    seccomp_ok,
+                    listener_ok: false,
+                    listener_errno: None,
+                    cgroup_writable: writable,
+                    cgroup_delegated_path: None,
+                    wsl2: false,
+                    ptrace_scope: None,
+                    issues: Vec::new(),
+                };
+                let backend = LinuxBackend {
+                    probe: probe.clone(),
+                    launcher: Arc::clone(&launcher),
+                };
+                let required = backend.probe().unwrap();
+                let external = backend.probe_options(true).unwrap();
+                assert_eq!(required.details["resource_mode"], "required");
+                assert_eq!(external.details["resource_mode"], "external");
+                for report in [&required, &external] {
+                    for (key, value) in serde_json::to_value(&probe).unwrap().as_object().unwrap() {
+                        assert_eq!(&report.details[key], value, "{key}");
+                    }
+                    assert_eq!(
+                        report
+                            .blockers
+                            .iter()
+                            .any(|item| item.starts_with("seccomp")),
+                        !seccomp_ok
+                    );
+                }
+                assert_eq!(required.controls, external.controls);
+                assert_eq!(
+                    required
+                        .blockers
+                        .iter()
+                        .any(|item| item.starts_with("cgroup")),
+                    !writable
+                );
+                assert!(!external
+                    .blockers
+                    .iter()
+                    .any(|item| item.starts_with("cgroup")));
+            }
+        }
     }
 }

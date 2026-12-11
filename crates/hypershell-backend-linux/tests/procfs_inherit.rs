@@ -25,10 +25,11 @@ stat = os.statvfs('/proc/sys/kernel')
 assert stat.f_flag & os.ST_RDONLY, (stat.f_flag, 'procfs is not mounted read-only')
 # Ordinary users may hit EACCES before the read-only mount check; the mount flag above is authoritative.
 try:
-    os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
+    fd = os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
 except OSError as e:
     assert e.errno in (errno.EROFS, errno.EACCES), e
 else:
+    os.close(fd)
     raise AssertionError('procfs is writable')
 print('INHERITED_PROC_OK')
 "#,
@@ -70,8 +71,9 @@ fn inherited_procfs_preserves_container_masks_and_rejects_mismatched_views() {
             }
             let fixture = support::Fixture::new();
             let result = support::runtime()
-                .run(fixture.job(
-                    r#"
+                .run(
+                    fixture.job(
+                        &r#"
 import os, pathlib, errno, stat
 assert stat.S_ISCHR(os.stat('/proc/kcore').st_mode)
 assert os.stat('/proc/kcore').st_rdev == os.makedev(1, 3)
@@ -80,12 +82,26 @@ except PermissionError: pass  # Recursive nodev also prevents using the mask dev
 mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
 sys = [line.split()[5].split(',') for line in mounts if line.split()[4] == '/proc/sys']
 assert sys and all({'ro', 'nosuid', 'nodev', 'noexec'} <= set(options) for options in sys), sys
-try: os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
-except OSError as error: assert error.errno in (errno.EROFS, errno.ENOENT), error
-else: raise AssertionError('masked procfs became writable')
+expected = EXPECTED_PROC_ERRORS
+if expected != (errno.ENOENT,):
+    assert os.statvfs('/proc/sys/kernel/hostname').f_flag & os.ST_RDONLY
+try: fd = os.open('/proc/sys/kernel/hostname', os.O_WRONLY)
+except OSError as error: assert error.errno in expected, error
+else:
+    os.close(fd)
+    raise AssertionError('masked procfs became writable')
 print('MASKS_PRESERVED')
-"#,
-                ))
+"#
+                        .replace(
+                            "EXPECTED_PROC_ERRORS",
+                            if case == "empty-mask" {
+                                "(errno.ENOENT,)"
+                            } else {
+                                "(errno.EROFS, errno.EACCES)"
+                            },
+                        ),
+                    ),
+                )
                 .unwrap();
             assert_eq!(
                 result.exit_code,

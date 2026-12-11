@@ -633,8 +633,12 @@ mod tests {
                 evaluate(&program, AUDIT_ARCH_NATIVE, X32_BIT | 1000, [0; 6]),
                 KILL
             );
-            plan.apply_job_additional_deny(&["setuid".into()].into());
-            assert_eq!(action(&compile(&plan), libc::SYS_setuid, [0; 6]), deny);
+            plan.apply_job_additional_deny(
+                &["setuid".into(), "setfsuid".into(), "setfsgid".into()].into(),
+            );
+            for number in [libc::SYS_setuid, libc::SYS_setfsuid, libc::SYS_setfsgid] {
+                assert_eq!(action(&compile(&plan), number, [0; 6]), deny);
+            }
         }
     }
 
@@ -671,7 +675,7 @@ mod tests {
             if enabled {
                 plan.set_linux_policy(
                     &serde_json::from_value(serde_json::json!({
-                        "allow_from_default": ["setuid", "setgid"]
+                        "allow_from_default": ["setuid", "setgid", "setfsuid", "setfsgid"]
                     }))
                     .unwrap(),
                 )
@@ -734,6 +738,26 @@ mod tests {
                             }
                         } else if result != -1 || *libc::__errno_location() != libc::EPERM {
                             libc::_exit(13);
+                        }
+                    }
+                    for (number, id) in [
+                        (libc::SYS_setfsuid, libc::getuid()),
+                        (libc::SYS_setfsgid, libc::getgid()),
+                    ] {
+                        let previous = libc::syscall(number, id);
+                        if enabled {
+                            // These calls return the previous ID even on failure.
+                            // An invalid ID queries the unchanged filesystem ID.
+                            if previous != libc::c_long::from(id)
+                                || libc::syscall(number, if id == 0 { 1_u32 } else { 0_u32 })
+                                    != previous
+                                || libc::syscall(number, u32::MAX) != previous
+                                || libc::syscall(number, id) != previous
+                            {
+                                libc::_exit(16);
+                            }
+                        } else if previous != -1 || *libc::__errno_location() != libc::EPERM {
+                            libc::_exit(17);
                         }
                     }
                     if libc::syscall(libc::SYS_setuid, 0) != -1
