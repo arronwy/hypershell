@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use hypershell_exec_rules::ExecRules;
-use serde::{ser::SerializeStruct, Serialize};
+use serde::{Serialize, ser::SerializeStruct};
 use toml::{Table, Value};
 
 mod exec_rules;
@@ -150,8 +150,17 @@ pub struct Network {
 impl Network {
     /// Whether the declaration only asks to deny external network access.
     pub fn is_offline(&self) -> bool {
+        self.dns == "deny" && self.denies_direct_network()
+    }
+
+    /// Opt-in Windows Legacy policy: deny direct traffic, but do not claim
+    /// isolation from the inherited system DNS resolver.
+    pub fn is_legacy_direct_deny(&self) -> bool {
+        self.dns == "inherit" && self.denies_direct_network()
+    }
+
+    fn denies_direct_network(&self) -> bool {
         self.ingress_default == "deny"
-            && self.dns == "deny"
             && self.egress.default == "deny"
             && self.egress.allow.is_empty()
             && self.tls.mode == "passthrough"
@@ -373,6 +382,8 @@ pub const CONTROL_NAMES: &[&str] = &[
     "syscalls",
     seatbelt::CONTROL,
     "network",
+    WINDOWS_LEGACY_WORKSPACE_CONTROL,
+    WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL,
     "resources",
     "execution",
     "workspace",
@@ -381,10 +392,26 @@ pub const CONTROL_NAMES: &[&str] = &[
     "updates",
 ];
 
+pub const WINDOWS_LEGACY_BACKEND: &str = "windows.legacy";
+/// Authenticated NTFS project-scope writes and protected-anchor enforcement,
+/// not a global filesystem allowlist.
+pub const WINDOWS_LEGACY_WORKSPACE_CONTROL: &str = "windows.legacy.workspace_acl";
+/// Account-scoped direct Windows traffic denial, excluding system DNS.
+pub const WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL: &str = "windows.legacy.direct_network";
+
+fn windows_process_backend(backend: &str) -> bool {
+    matches!(backend, "windows.mxc" | WINDOWS_LEGACY_BACKEND)
+}
+
+fn local_process_backend(backend: &str) -> bool {
+    backend == "macos.seatbelt" || windows_process_backend(backend)
+}
+
 pub const CONCRETE_BACKENDS: &[&str] = &[
     "linux.process",
     "macos.seatbelt",
     "windows.mxc",
+    WINDOWS_LEGACY_BACKEND,
     "microvm.libkrun",
     "microvm.libkrucible",
 ];
@@ -784,13 +811,14 @@ impl PolicyDocumentV1 {
         let metadata = read_metadata(&scope, &mut v);
         let runtime = read_runtime(&scope, &mut v);
         let identity = read_identity(&scope, &mut v, &runtime.backend);
-        let windows = runtime.backend == "windows.mxc";
-        let process_backend = runtime.backend == "macos.seatbelt" || windows;
+        let windows = windows_process_backend(&runtime.backend);
+        let legacy = runtime.backend == WINDOWS_LEGACY_BACKEND;
+        let process_backend = local_process_backend(&runtime.backend);
         let filesystem = read_filesystem(&scope, &mut v, &runtime.backend);
-        let isolation = read_isolation(&scope, &mut v, windows);
+        let isolation = read_isolation(&scope, &mut v, &runtime.backend);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
-        let network = read_network(&scope, &mut v, process_backend);
+        let network = read_network(&scope, &mut v, process_backend, legacy);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);
         if resources.mode == ResourceMode::External
@@ -808,11 +836,33 @@ impl PolicyDocumentV1 {
         let audit = read_audit(&scope, &mut v, process_backend);
         let updates = read_updates(&scope, &mut v, process_backend);
         let operations = CommonOperations::read(&scope, &mut v);
+        if !legacy
+            && runtime.required_controls.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    WINDOWS_LEGACY_WORKSPACE_CONTROL | WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL
+                )
+            })
+        {
+            v.error(
+                "runtime.required_controls".into(),
+                "Windows Legacy controls require the explicit windows.legacy backend",
+            );
+        }
         if windows {
             for key in ["capabilities", "syscalls", "ipc", "system"] {
-                scope.prohibit(&mut v, key, "cannot be enforced by windows.mxc");
+                scope.prohibit(
+                    &mut v,
+                    key,
+                    &format!("cannot be enforced by {}", runtime.backend),
+                );
             }
-            if !network.as_ref().is_some_and(Network::is_offline) {
+            if legacy && !network.as_ref().is_some_and(Network::is_legacy_direct_deny) {
+                v.error(
+                    "network".into(),
+                    "windows.legacy requires denied direct ingress/egress and explicit network.dns = inherit",
+                );
+            } else if !legacy && !network.as_ref().is_some_and(Network::is_offline) {
                 v.error(
                     "network".into(),
                     "windows.mxc requires an explicit offline policy",
@@ -901,6 +951,7 @@ fn read_runtime(root: &Scope<'_>, v: &mut Validator) -> Runtime {
             "linux.process",
             "macos.seatbelt",
             "windows.mxc",
+            WINDOWS_LEGACY_BACKEND,
             "microvm.libkrun",
             "microvm.libkrucible",
         ],
@@ -986,7 +1037,7 @@ pub fn valid_path_expression(value: &str) -> bool {
 }
 
 pub fn valid_backend_path(value: &str, backend: &str) -> bool {
-    if backend != "windows.mxc" {
+    if !windows_process_backend(backend) {
         return valid_path_expression(value);
     }
     let bytes = value.as_bytes();
@@ -1025,38 +1076,37 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
         &["unprivileged", "dedicated_user", "inherit"],
         "unprivileged",
     );
-    let windows = backend == "windows.mxc";
+    let windows = windows_process_backend(backend);
     if windows && mode != "unprivileged" {
         v.error(
             t.field("mode"),
-            "windows.mxc requires unprivileged identity",
+            format!("{backend} requires unprivileged identity"),
         );
     }
     let max_id = i64::from(u32::MAX - 1);
-    let (uid, gid) =
-        if mode == "dedicated_user" && !matches!(backend, "macos.seatbelt" | "windows.mxc") {
-            let uid = t
-                .integer(v, "uid", 1..=max_id, None)
-                .map(|value| value as u32);
-            let gid = t
-                .integer(v, "gid", 0..=max_id, None)
-                .map(|value| value as u32);
-            (uid, gid)
-        } else {
-            if !mode.is_empty() {
-                t.prohibit(
-                    v,
-                    "uid",
-                    "only applicable to dedicated_user on a Linux or Linux guest backend",
-                );
-                t.prohibit(
-                    v,
-                    "gid",
-                    "only applicable to dedicated_user on a Linux or Linux guest backend",
-                );
-            }
-            (None, None)
-        };
+    let (uid, gid) = if mode == "dedicated_user" && !local_process_backend(backend) {
+        let uid = t
+            .integer(v, "uid", 1..=max_id, None)
+            .map(|value| value as u32);
+        let gid = t
+            .integer(v, "gid", 0..=max_id, None)
+            .map(|value| value as u32);
+        (uid, gid)
+    } else {
+        if !mode.is_empty() {
+            t.prohibit(
+                v,
+                "uid",
+                "only applicable to dedicated_user on a Linux or Linux guest backend",
+            );
+            t.prohibit(
+                v,
+                "gid",
+                "only applicable to dedicated_user on a Linux or Linux guest backend",
+            );
+        }
+        (None, None)
+    };
     let clear_environment = t.boolean(v, "clear_environment", "true");
     let inherit_environment = sorted_strings(t.strings(
         v,
@@ -1077,7 +1127,7 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
         );
     }
     let umask = if windows {
-        t.prohibit(v, "umask", "cannot be enforced by windows.mxc");
+        t.prohibit(v, "umask", &format!("cannot be enforced by {backend}"));
         0
     } else {
         t.integer(v, "umask", 0..=0o777, Some("0o077")).unwrap_or(0) as u32
@@ -1151,7 +1201,7 @@ pub fn valid_linux_device_path(value: &str, mode: DevicesDefault) -> bool {
 
 fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesystem {
     let linux = backend == "linux.process";
-    let macos = matches!(backend, "macos.seatbelt" | "windows.mxc");
+    let macos = local_process_backend(backend);
     let t = root.child(
         v,
         "filesystem",
@@ -1227,12 +1277,12 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
     }
 }
 
-fn read_isolation(root: &Scope<'_>, v: &mut Validator, windows: bool) -> Isolation {
-    if windows {
+fn read_isolation(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Isolation {
+    if windows_process_backend(backend) {
         root.prohibit(
             v,
             "isolation",
-            "Unix views cannot be enforced by windows.mxc",
+            &format!("Unix views cannot be enforced by {backend}"),
         );
         return Isolation {
             process_view: "inherit".into(),
@@ -1272,7 +1322,7 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator, windows: bool) -> Isolati
 }
 
 fn read_capabilities(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Option<Capabilities> {
-    if !root.has("capabilities") && matches!(backend, "macos.seatbelt" | "windows.mxc" | "") {
+    if !root.has("capabilities") && (backend.is_empty() || local_process_backend(backend)) {
         return None;
     }
     let capabilities = root.child(v, "capabilities", &["linux"]);
@@ -1308,7 +1358,7 @@ fn read_capabilities(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Opti
 }
 
 fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls {
-    if matches!(backend, "macos.seatbelt" | "windows.mxc") && !root.has("syscalls") {
+    if local_process_backend(backend) && !root.has("syscalls") {
         return Syscalls {
             preset: Preset::AgentDefault,
             additional_deny: Vec::new(),
@@ -1408,7 +1458,7 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
     }
 }
 
-fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Option<Network> {
+fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) -> Option<Network> {
     if !root.has("network") {
         return None;
     }
@@ -1426,7 +1476,12 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Option<Netw
         ],
     );
     let ingress_default = t.choice(v, "ingress_default", &["deny"], "deny");
-    let dns = t.choice(v, "dns", &["controlled", "deny"], "deny");
+    let modes: &[&str] = if legacy {
+        &["controlled", "deny", "inherit"]
+    } else {
+        &["controlled", "deny"]
+    };
+    let dns = t.choice(v, "dns", modes, "deny");
     let allow_private_destinations = if macos && !t.has("allow_private_destinations") {
         false
     } else {
@@ -1692,7 +1747,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             ..Resources::default()
         };
     }
-    let mut resources = if matches!(backend, "macos.seatbelt" | "windows.mxc") {
+    let mut resources = if local_process_backend(backend) {
         for field in [
             "cpu_max",
             "memory_max",
@@ -2068,6 +2123,44 @@ rules = []
         assert!(issue_paths(&online).contains(&"network".into()));
         let unix = profile.replace("[identity]", "[identity]\numask = 63");
         assert!(issue_paths(&unix).contains(&"identity.umask".into()));
+    }
+
+    #[test]
+    fn legacy_requires_explicit_inherited_dns_and_denied_direct_network() {
+        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let parsed = PolicyDocumentV1::parse(profile).unwrap();
+        assert_eq!(parsed.runtime.backend, WINDOWS_LEGACY_BACKEND);
+        let network = parsed.network.unwrap();
+        assert!(network.is_legacy_direct_deny());
+        assert!(!network.is_offline());
+        for modified in [
+            profile.replace("dns = \"inherit\"", "dns = \"deny\""),
+            profile.replace("dns = \"inherit\"\n", ""),
+            profile.replace("dns = \"inherit\"", "dns = \"controlled\""),
+            profile.replace("default = \"deny\"", "default = \"allowlist\""),
+            profile.replace(
+                "mode = \"passthrough\"",
+                "mode = \"authorized_termination\"",
+            ),
+        ] {
+            assert!(issue_paths(&modified).contains(&"network".into()));
+        }
+        let ingress = profile.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
+        assert!(issue_paths(&ingress).contains(&"network.ingress_default".into()));
+    }
+
+    #[test]
+    fn inherited_dns_cannot_be_selected_by_other_backends_or_auto() {
+        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        for backend in CONCRETE_BACKENDS.iter().copied().chain(["auto"]) {
+            if backend != WINDOWS_LEGACY_BACKEND {
+                let modified = profile.replace(WINDOWS_LEGACY_BACKEND, backend);
+                assert!(
+                    issue_paths(&modified).contains(&"network.dns".into()),
+                    "{backend}"
+                );
+            }
+        }
     }
 
     fn issue_paths(input: &str) -> Vec<String> {
@@ -2460,10 +2553,12 @@ denylist = [["bad\u0000token"]]"#,
         let input = toml::to_string(&policy).unwrap();
         let document = PolicyDocumentV1::parse(&input).unwrap();
         assert!(document.network.is_none());
-        assert!(serde_json::to_value(document)
-            .unwrap()
-            .get("network")
-            .is_none());
+        assert!(
+            serde_json::to_value(document)
+                .unwrap()
+                .get("network")
+                .is_none()
+        );
 
         let required = input.replace(
             "required_controls = [",
@@ -2535,16 +2630,19 @@ denylist = [["bad\u0000token"]]"#,
                 PolicyDocumentV1::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(doc.metadata.name, name);
             assert_eq!(doc.syscalls.preset, preset);
-            assert!(doc
-                .filesystem
-                .read_write
-                .iter()
-                .any(|path| path == "${WORKSPACE}"));
+            assert!(
+                doc.filesystem
+                    .read_write
+                    .iter()
+                    .any(|path| path == "${WORKSPACE}")
+            );
         }
-        assert!(PolicyDocumentV1::parse(MACOS)
-            .unwrap()
-            .capabilities
-            .is_none());
+        assert!(
+            PolicyDocumentV1::parse(MACOS)
+                .unwrap()
+                .capabilities
+                .is_none()
+        );
     }
 
     #[test]
@@ -2687,9 +2785,11 @@ denylist = [["bad\u0000token"]]"#,
         );
         let paths = issue_paths(&input);
         assert_eq!(paths.len(), 4);
-        assert!(paths
-            .iter()
-            .all(|path| path.starts_with("syscalls.additional_deny")));
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.starts_with("syscalls.additional_deny"))
+        );
     }
 
     #[test]
