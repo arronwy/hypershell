@@ -76,7 +76,13 @@ fn user_directory() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|path| Path::new(path).is_absolute())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| {
+            // A relative HOME must not make the working directory a trusted
+            // profile registry, just as a relative XDG_CONFIG_HOME is ignored.
+            std::env::var_os("HOME")
+                .filter(|home| Path::new(home).is_absolute())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
         .map(|config| config.join("hypershell/profiles"))
 }
 
