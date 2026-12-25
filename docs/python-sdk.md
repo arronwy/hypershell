@@ -51,7 +51,9 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux、Windows 和 macOS 均不得超过策略设定的时限。策略为 `wall_time = "unlimited"` 时，省略 `timeout` 即无运行时限，传入正数可限制本次任务。 |
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
 
-Linux 默认只允许 `filesystem.deny` 指定目录及其子树。目标缺失时，Runtime 在准备报告中发出警告并跳过该项。若可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)，也可拒绝普通文件，目标缺失时任务准备失败。
+Linux 内置的 `python-code` 和 `default` 为普通宿主路径提供只读访问，仍受宿主权限与敏感路径遮罩约束。工作区外普通脚本可由 `Executor.run(path=...)` 加载，但任务只能写入已授权的路径。需要窄读取范围时，可用 `Sandbox.from_file` 或 `Executor.from_file` 选择完整的窄策略，或通过本次任务的 `filesystem.read_only` 收窄读取。
+
+这两个内置 profile 的 `filesystem.deny` 支持普通文件和目录。缺失项在只读区会披露为未遮罩，在可写区则拒绝任务准备。普通窄策略仍只支持拒绝目录，缺失项会警告并跳过。可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)后也可拒绝普通文件，目标缺失时任务准备失败。
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
 

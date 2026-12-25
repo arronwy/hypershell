@@ -107,18 +107,22 @@ Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgr
 
 ### 默认开发策略
 
-Linux、macOS 和 Windows MXC 的内置开发策略会把通过验证的宿主工具安装路径加入任务 `PATH`。
-工作区和任务临时目录可写，仍受策略的只读和拒绝规则约束。策略也可**原地复用**宿主上已存在且通过验证的 npm、pnpm 和 pip
-缓存目录。对共享缓存的修改会保留在宿主上，并可能影响其他任务。缓存不存在或未通过校验时使用
-任务临时目录。Linux 可共享 Cargo registry 及其锁，Git、配置和凭据仍留在任务私有 Cargo
-目录。MXC 仅在宿主 Cargo 配置文件不存在且缓存通过验证时复用 registry 和缓存管理文件。
-macOS 使用私有 Cargo 目录。自动授权只覆盖指定目录和文件，宿主主目录、无关数据和凭据文件
-均不在其范围内。用户策略和显式策略文件使用各自声明的授权。
+Linux 和 macOS 的内置开发策略提供较宽的宿主只读视图，并拒读受保护的敏感路径。实际可读范围
+仍受调用者权限和后端文件系统限制。敏感规则按宿主位置匹配，授权工作区里的项目配置仍可读取。
+保护范围外的数据可能被任务读取。其中可见的已有程序仍按宿主权限和执行规则启动。
 
-Windows MXC 使用从调用者身份取得的可信 Local AppData 位置来配置容器临时目录。该位置本身
-不会产生文件访问授权。商店版 PowerShell 等 MSIX 应用仍可能在部分 MXC 宿主上启动失败。
-Legacy 使用独立 worker，默认临时目录和缓存均为任务私有。如需持久化 Legacy 缓存，请在受信
-策略中显式授权缓存目录，并配置工具使用该目录。见 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state)。
+Windows MXC 只读开放专用工具安装树，覆盖当前 `PATH` 之外的已安装版本，并开放选定的可信工具
+路径。默认策略不开放整个盘或宿主主目录。Windows Legacy 继续以独立 worker 原地访问工作区，
+并由 worker 原有的宿主 ACL 决定公共路径访问权限。见 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state)。
+
+工作区和任务临时目录仍可写，并受策略的只读与拒绝规则约束。Linux、macOS 和 MXC 可原地复用
+宿主已存在且通过验证的 npm、pnpm 和 pip 缓存。共享缓存的修改会保留在宿主上，并可能影响其他
+任务。不符合条件的缓存使用任务临时目录。Linux 在私有 Cargo 目录中复用宿主 registry 和锁。
+MXC 仅在宿主 Cargo 配置不存在且缓存通过验证时共享缓存。macOS 和 Legacy 默认使用私有 Cargo
+目录。用户策略和显式策略文件使用各自声明的授权。
+
+Windows MXC 从调用者身份取得可信的 Local AppData 位置，用于初始化容器临时目录。该位置本身
+不会授予宿主 AppData 访问。商店版 PowerShell 等 MSIX 应用仍可能无法在部分 MXC 宿主启动。
 
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 

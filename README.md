@@ -106,27 +106,33 @@ Linux uses delegated cgroup v2 in the default resource mode. Deployments that en
 
 ### Default development profiles
 
-The built-in development profiles on Linux, macOS and Windows MXC admit
-validated tool installation paths from the host into the task's `PATH`.
-The workspace and task scratch are writable, subject to the profile's
-read-only and deny rules. The profiles can also reuse
-existing, validated npm, pnpm and pip cache directories **in place**. Changes
-to a shared cache persist on the host and can affect other jobs. Missing or
-ineligible caches use task scratch. Linux can share the Cargo registry and its
-locks while keeping Git, configuration and credentials in the task's private
-Cargo home. MXC shares the registry and cache bookkeeping only when the
-host Cargo configuration files are absent and the cache passes validation.
-macOS uses a private Cargo home. These grants cover specific directories and
-files. The host home, unrelated data and credential files stay outside the
-automatic grants. User profiles and explicit policy files use their declared
-grants.
+Linux and macOS built-in development profiles provide a broad read-only host
+view with protected sensitive paths. Reads still depend on the caller's host
+permissions and the backend's filesystem enforcement. Sensitive paths are
+position-specific, so project configuration in the authorized workspace can
+still be read. Data outside the protected paths may be visible to task code. Existing
+executables in that view can run subject to host permissions and command rules.
 
-Windows MXC uses the caller's trusted Local AppData location to provision its
-per-container temporary directories. That location alone grants no file access.
-MSIX applications such as Store PowerShell can still fail to start on some MXC
-hosts. Legacy uses a separate worker with private scratch and caches by default.
-To persist a Legacy cache, explicitly grant its directory and point the tool
-at it in a trusted profile. See [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state).
+Windows MXC reads dedicated tool installation trees, including installed
+versions outside the current `PATH`, and selected trusted tool paths. The
+default does not grant an entire drive or the host home. Windows Legacy
+retains in-place workspace access under a separate worker account. The worker's
+existing host ACLs still govern access to public paths. See
+[Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state).
+
+The workspace and task scratch remain writable subject to the policy's
+read-only and deny rules. Linux, macOS and MXC may reuse existing verified
+npm, pnpm and pip caches in place. Writes to shared caches remain on the host
+and can affect other jobs. Ineligible caches use task scratch. Linux shares
+the Cargo registry and locks from a private Cargo home. MXC shares those cache
+files only when the host Cargo configuration is absent and validation passes.
+macOS and Legacy use private Cargo homes by default. User profiles and
+explicit policy files use their declared grants.
+
+Windows MXC uses the caller's trusted Local AppData location to initialize
+per-container temporary directories. The location itself grants no access to
+host AppData. Store PowerShell and other MSIX apps may still fail to start
+on some MXC hosts.
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 

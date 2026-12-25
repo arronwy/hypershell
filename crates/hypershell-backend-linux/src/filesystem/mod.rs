@@ -59,6 +59,10 @@ impl PreparedFilesystem {
         &self.denied
     }
 
+    pub(crate) fn missing_denies(&self) -> &[PathBuf] {
+        &self.missing_denies
+    }
+
     pub(crate) fn denies_path(&self, path: &Path) -> bool {
         self.denied
             .iter()

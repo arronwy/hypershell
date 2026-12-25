@@ -745,10 +745,11 @@ fn default_profile_blocks_deleting_a_host_file_outside_the_workspace() {
             "--",
             "/bin/sh",
             "-c",
-            r#"rm -- "$1" || exit 1
+            r#"test "$(cat -- "$2")" = "host fixture" || exit 1
+rm -- "$1" || exit 1
 error=$(LC_ALL=C rm -- "$2" 2>&1) && exit 1
 case "$error" in
-    *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*) exit 0 ;;
+    *"Permission denied"*|*"Operation not permitted"*|*"Read-only file system"*) exit 0 ;;
     *) printf '%s\n' "$error" >&2; exit 1 ;;
 esac"#,
             "sh",

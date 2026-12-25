@@ -102,12 +102,38 @@ impl PolicyCompiler {
             None => TaskDirectory::Expression(&document.identity.working_directory),
         };
         let bindings = Bindings::for_task(document, context, &cwd)?;
-        let development = if declaration.builtin {
+        let default_read_root = declaration.builtin
+            && matches!(name, "default" | super::DEFAULT_PROFILE)
+            && matches!(
+                document.runtime.backend.as_str(),
+                "linux.process" | "macos.seatbelt"
+            );
+        let mut development = if declaration.builtin {
             development::DevelopmentEnvironment::for_default(document, &self.environment)
         } else {
             development::DevelopmentEnvironment::default()
         };
-        let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref(), &development)?;
+        let fs = compile_filesystem(
+            document,
+            &bindings,
+            job.filesystem.as_ref(),
+            &development,
+            default_read_root,
+        )?;
+        if default_read_root {
+            development.retain_search_paths(|path| {
+                let Ok(physical) = path.canonicalize() else {
+                    return false;
+                };
+                fs.readonly()
+                    .iter()
+                    .chain(fs.writable())
+                    .any(|root| path.starts_with(root))
+                    && !fs.deny().iter().any(|rule| {
+                        path.starts_with(&rule.declared) || physical.starts_with(&rule.resolved)
+                    })
+            });
+        }
         let cwd = match cwd {
             TaskDirectory::Literal(path) => path.to_owned(),
             TaskDirectory::Expression(text) => bindings.path(text)?,
@@ -278,6 +304,7 @@ fn compile_filesystem(
     bindings: &Bindings<'_>,
     job: Option<&JobFilesystemRestrictions>,
     development: &development::DevelopmentEnvironment,
+    default_read_root: bool,
 ) -> Result<FsPolicy, PolicyError> {
     let fields = &document.filesystem;
     let backend = document.runtime.backend.as_str();
@@ -325,6 +352,9 @@ fn compile_filesystem(
     };
     let mut deny = expand("filesystem.deny", &fields.deny)?;
     let mut readonly = expand("filesystem.read_only", &fields.read_only)?;
+    if default_read_root {
+        readonly.insert(PathBuf::from("/"));
+    }
     let mut optional = expand(
         "filesystem.read_only_if_exists",
         &fields.read_only_if_exists,
@@ -524,7 +554,24 @@ fn compile_filesystem(
     });
     // Narrowing a job's writes must keep the profile's file denies and
     // missing-target checks even when the job no longer mounts the root.
-    let (deny, missing_denies) = resolve_denies(deny, &bindings.scratch, root_access)?;
+    let deny_scope = if root_access {
+        DenyScope::WritableRoot
+    } else if default_read_root {
+        DenyScope::ReadonlyRoot
+    } else {
+        DenyScope::Directories
+    };
+    let (mut deny, mut missing_denies) = resolve_denies(deny, &bindings.scratch, deny_scope)?;
+    let explicit_missing_denies = missing_denies.len();
+    if default_read_root {
+        let (automatic, missing) = resolve_denies(
+            default_sensitive_paths()?,
+            &bindings.scratch,
+            DenyScope::Automatic,
+        )?;
+        deny.extend(automatic);
+        missing_denies.extend(missing);
+    }
     let denied = |grant: &Path| {
         deny.iter()
             .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
@@ -639,6 +686,8 @@ fn compile_filesystem(
         active_readonly_if_exists,
         missing_readonly_if_exists,
         missing_denies,
+        explicit_missing_denies,
+        default_read_root,
         added,
         tmp: TmpMode::Host,
         backend: FsBackend::Plain,
@@ -789,16 +838,125 @@ fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
     Ok(false)
 }
 
+fn default_sensitive_paths() -> Result<BTreeSet<PathBuf>, PolicyError> {
+    let home = account_home()?
+        .filter(|path| path.is_absolute() && path.parent().is_some())
+        .ok_or_else(|| invalid("default read protection requires a trusted account directory"))?;
+    let home = canonical(&home)?;
+    if home.parent().is_none() {
+        return Err(invalid(
+            "default read protection requires a non-root account directory",
+        ));
+    }
+
+    let mut paths = sensitive_paths(&home);
+    paths.extend(
+        [
+            "/etc/shadow",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/gshadow-",
+            "/etc/master.passwd",
+            "/etc/ssh/ssh_host_dsa_key",
+            "/etc/ssh/ssh_host_ecdsa_key",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/etc/ssh/ssh_host_rsa_key",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
+    Ok(paths)
+}
+
+fn sensitive_paths(home: &Path) -> BTreeSet<PathBuf> {
+    [
+        ".ssh",
+        ".gnupg",
+        ".pki",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker/config.json",
+        ".config/gcloud",
+        ".config/gh",
+        ".config/glab-cli",
+        ".config/1Password",
+        ".config/google-chrome",
+        ".config/chromium",
+        ".config/BraveSoftware",
+        ".config/microsoft-edge",
+        ".config/Bitwarden",
+        ".mozilla",
+        ".local/share/keyrings",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        ".gitconfig",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".cargo/config",
+        ".cargo/config.toml",
+        ".codex/auth.json",
+        ".codex/history.jsonl",
+        ".codex/sessions",
+        ".codex/archived_sessions",
+        ".claude/.credentials.json",
+        ".claude/history.jsonl",
+        ".claude/projects",
+        ".claude.json",
+        ".local/share/opencode/auth.json",
+        ".config/opencode/opencode.json",
+        ".config/opencode/opencode.jsonc",
+        ".gemini/oauth_creds.json",
+        ".gemini/google_accounts.json",
+        ".config/git/credentials",
+        ".config/Code/User/globalStorage",
+        ".config/pip/pip.conf",
+        ".pip/pip.conf",
+        ".bash_history",
+        ".zsh_history",
+        ".local/share/fish/fish_history",
+        ".local/share/fish/fish_variables",
+        "Library/Application Support/pip/pip.conf",
+        "Library/Keychains",
+        "Library/Safari",
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Firefox",
+        "Library/Application Support/BraveSoftware",
+        "Library/Application Support/Microsoft Edge",
+        "Library/Application Support/1Password",
+        "Library/Application Support/Bitwarden",
+        "Library/Application Support/Chromium",
+        "Library/Application Support/Arc",
+        "Library/Application Support/com.apple.sharedfilelist",
+        "Library/Containers/com.apple.Safari",
+    ]
+    .into_iter()
+    .map(|name| home.join(name))
+    .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DenyScope {
+    Directories,
+    WritableRoot,
+    ReadonlyRoot,
+    Automatic,
+}
+
 fn resolve_denies(
     paths: BTreeSet<PathBuf>,
     scratch: &Path,
-    root_access: bool,
+    scope: DenyScope,
 ) -> Result<(Vec<DirectoryDeny>, Vec<PathBuf>), PolicyError> {
+    let root_access = scope == DenyScope::WritableRoot;
+    let files = scope != DenyScope::Directories;
     let mut deny = Vec::new();
     let mut missing = Vec::new();
     for declared in paths {
-        if root_access && declared == Path::new("/") {
-            return Err(invalid("filesystem.deny conflicts with writable root"));
+        if files && declared == Path::new("/") {
+            return Err(invalid("filesystem.deny conflicts with the root grant"));
         }
         let resolved = if !root_access && declared == scratch {
             // The trusted backend creates this exact managed directory before
@@ -808,15 +966,13 @@ fn resolve_denies(
             let lookup = fs::canonicalize(&declared)
                 .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
             match lookup {
-                Ok((path, metadata))
-                    if metadata.is_dir() || (root_access && metadata.is_file()) =>
-                {
-                    if root_access && path == Path::new("/") {
-                        return Err(invalid("filesystem.deny resolves to writable root"));
+                Ok((path, metadata)) if metadata.is_dir() || (files && metadata.is_file()) => {
+                    if files && path == Path::new("/") {
+                        return Err(invalid("filesystem.deny resolves to the root grant"));
                     }
                     path
                 }
-                Ok(_) if root_access => {
+                Ok(_) if files => {
                     return Err(unsupported(format!(
                         "filesystem.deny expects a regular file or directory: {declared:?}"
                     )));
@@ -838,6 +994,22 @@ fn resolve_denies(
                             "filesystem.deny target missing under writable root: {declared:?}"
                         )));
                     }
+                    if files {
+                        if let Ok(physical) = physical_location(&declared) {
+                            if physical != declared {
+                                missing.push(physical);
+                            }
+                        }
+                    }
+                    missing.push(declared);
+                    continue;
+                }
+                Err(error)
+                    if scope == DenyScope::Automatic
+                        && error.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    // The caller cannot traverse this path. Keep its name in
+                    // the policy without trying to open inaccessible ancestors.
                     missing.push(declared);
                     continue;
                 }
@@ -1240,6 +1412,105 @@ mod tests {
                     .builtin
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn broad_read_is_limited_to_embedded_defaults_and_preserves_denies() {
+        let root =
+            std::env::temp_dir().join(format!("hypershell-default-read-{}", std::process::id()));
+        let workspace = root.join("workspace");
+        let denied_file = workspace.join("explicitly-denied");
+        let project_config = workspace.join(".env");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&denied_file, "synthetic secret").unwrap();
+        fs::write(&project_config, "synthetic project config").unwrap();
+        let context = CompileContext {
+            workspace: workspace.clone(),
+            job_scratch: root.clone(),
+            agent_root: PathBuf::new(),
+            uid: 0,
+        };
+        let compiler = PolicyCompiler::new(None);
+        for (name, source) in [
+            ("default", DEFAULT_SELECTOR_SOURCE),
+            (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+        ] {
+            let embedded = PolicyDeclaration::parse_builtin(name, source).unwrap();
+            let job = JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_write: Some(vec![workspace.to_string_lossy().into_owned()]),
+                    deny: vec![denied_file.to_string_lossy().into_owned()],
+                    add_read_only: vec![denied_file.to_string_lossy().into_owned()],
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            };
+            let snapshot = compiler
+                .prepare(name, &embedded, &context, 0, &job)
+                .unwrap();
+            assert!(snapshot.fs().has_protected_default_read_root());
+            assert!(snapshot.fs().readonly().contains(&PathBuf::from("/")));
+            assert!(!snapshot.fs().readonly().contains(&denied_file));
+            assert!(snapshot
+                .fs()
+                .writable()
+                .iter()
+                .any(|path| path == snapshot.workspace_root()));
+            assert!(snapshot
+                .fs()
+                .deny()
+                .iter()
+                .any(|path| path.declared == denied_file));
+            assert!(!snapshot
+                .fs()
+                .deny()
+                .iter()
+                .any(|path| project_config.starts_with(&path.declared)));
+            assert!(snapshot.fs().missing_deny_warnings().next().is_none());
+
+            let copy = PolicyDeclaration::parse(source).unwrap();
+            let custom = compiler
+                .prepare(name, &copy, &context, 0, &JobRestrictions::default())
+                .unwrap();
+            assert!(!custom.fs().has_protected_default_read_root());
+            assert!(!custom.fs().readonly().contains(&PathBuf::from("/")));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn host_sensitive_files_directories_and_future_paths_are_selected_by_location() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("hypershell-sensitive-{}", std::process::id()));
+        let home = root.join("account");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir(home.join(".ssh")).unwrap();
+        fs::write(home.join(".codex/auth.json"), "synthetic").unwrap();
+        fs::write(home.join("fixture-auth"), "synthetic").unwrap();
+        symlink(home.join("fixture-auth"), home.join(".npmrc")).unwrap();
+        let (rules, missing) = resolve_denies(
+            sensitive_paths(&home),
+            &root.join("scratch"),
+            DenyScope::Automatic,
+        )
+        .unwrap();
+        assert!(rules
+            .iter()
+            .any(|path| path.declared == home.join(".codex/auth.json")));
+        assert!(rules.iter().any(|path| path.declared == home.join(".ssh")));
+        assert!(rules.iter().any(|path| {
+            path.declared == home.join(".npmrc")
+                && path.resolved == home.join("fixture-auth").canonicalize().unwrap()
+        }));
+        assert!(missing.contains(&home.join(".config/git/credentials")));
+        assert!(!rules
+            .iter()
+            .any(|path| home.join("project/.npmrc").starts_with(&path.declared)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     const MXC: &str = include_str!("../../../../profiles/windows/tool-execution.toml");

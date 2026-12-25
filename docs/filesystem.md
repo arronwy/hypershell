@@ -42,6 +42,25 @@ private tmp 仍不把硬编码 `/tmp` 重定向；载荷应使用上述环境变
 
 原生统计文件可用 `filesystem.read_only` 按业务读取路径逐个授权。部署方应确认外层该路径已经指向所需统计文件。绑定保留同一个原生文件的实时内容。
 
+### 内置开发策略的宿主敏感路径
+
+Linux 与 macOS 的内置只读根以宿主可信账户目录定位敏感路径。默认拒读 SSH、GPG、云服务、
+包管理和开发工具认证、浏览器、密码管理器及部分会话历史。规则按宿主绝对位置限定，例如宿主
+`~/.npmrc` 和工作区中的 `.npmrc` 是不同授权。该清单并不覆盖所有私人数据。 宽读取本身不设置 `noexec`。在此
+视图中可见的现有程序，仍可按宿主权限和当前执行规则启动。
+
+Linux 只在准备阶段对当时存在的目标安装路径遮罩。缺失的默认敏感目标会在预检中列出，此次任务
+不会自动遮蔽之后由宿主新建或移入的目标。已有普通符号链接跟随到被遮蔽路径时仍受其拒读约束。
+未列出的硬链接、bind 别名、副本以及其他授权路径不会随该规则一起遮蔽。macOS 使用 Seatbelt
+按路径阻止访问，规则也覆盖以后出现在相同受保护路径上的文件。自定义 profile 和显式策略文件
+继续使用声明的读取范围，不会自动启用内置只读根或其附加规则。
+
+### 内置只读根的 Unix socket 边界
+
+Linux 内置宽读取模式禁止任务新建 Unix 客户端 socket，避免可见的宿主 Unix socket 成为
+未授权的 IPC 通道。已有对端固定的流式或 seqpacket socketpair 仍可用，TCP/UDP 按原网络策略
+处理。预检可查看 `filesystem_root_access: read-only` 和 `unix_socket_clients: deny`。
+
 ### 显式授权部署环境根目录
 
 可信的 `linux.process` profile 可以在 `filesystem.read_write` 中直接列出 `"/"`。这会共享启动器所在环境的实际文件，包括已有普通数据卷。容器内共享容器根，在宿主机直接运行则共享宿主根。文件修改可在任务结束后保留。只在可承担该范围的环境中使用，授权前核对凭据、控制套接字、共享卷和同一对象的其他路径。只读挂载仍可读取数据，不能代替凭据遮蔽。文件系统只读也不能限制连接已有的 Unix 套接字。
@@ -90,6 +109,11 @@ Linux 在任务私有 mount namespace 中遮蔽被拒绝的文件或整个目录
 
 设备节点与普通路径授权分别安装。限额、终端租约和系统访问控制继续作用于实际设备访问。 [Policy v1 设备配置](policy.md#设备视图)
 
+## macOS 内置只读根与 Unix socket
+
+macOS 内置宽读取模式通过 Seatbelt 拒绝向宿主 Unix socket 发起出站连接。网络类型仍按
+profile 管理。显式 Unix socket 路径规则沿用 Seatbelt 的授权和拒绝检查。
+
 ## macOS scratch 清理
 
 macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记录 dev/ino/uid。进程组停止后，清理通过固定父 FD 遍历和 unlinkat，使用堆栈处理深层目录；仅对同设备、同 owner 的已核验目录恢复必要的 owner 权限，恢复时不跟随符号链接，重新打开后再次校验身份。普通文件及链接只删除目录项，不修改其内容或权限。根或子目录身份变化、跨设备/owner 边界及系统调用失败继续报告清理错误。
@@ -99,6 +123,10 @@ macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记�
 ## Windows MXC 文件系统
 
 ### 授权与拒绝规则
+
+内置开发策略为专用安装树提供只读访问，覆盖不在当前 `PATH` 中的版本。混合安装位置仍按受信
+工具路径授权。宿主主目录和整个盘不在默认读取范围内。工作区和任务临时目录仍可写，已验证的宿主
+缓存单独授予读写。
 
 在 `windows.mxc` 后端，Profile 定义基线授权。Job 可以收窄只读和读写授权，并通过 `filesystem.deny` 追加拒绝规则。HyperShell 合并两者的拒绝规则，为本次任务生成一份 MXC 文件系统策略。
 
@@ -124,14 +152,14 @@ macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记�
 
 ### 授权裁剪与准备报告
 
-HyperShell 检查每条显式只读和读写授权的声明路径及其解析后的路径。只要其中一条路径落在 glob 拒绝范围内，HyperShell 就会从提交给 MXC 的规则中移除该授权。例如，`${WORKSPACE}/**` 中的 `**` 可以匹配零层路径，因此会命中工作区根目录。整个工作区的授权都会被移除，任务可能无法启动。
+HyperShell 检查每条显式只读和读写授权的声明路径及其解析后的路径。两种路径拼写均按 Windows 路径语义比较。只要其中一条落在直接或 glob 拒绝范围内，HyperShell 就会从提交给 MXC 的规则中移除该授权。例如，`${WORKSPACE}/**` 中的 `**` 可以匹配零层路径，因此会命中工作区根目录。整个工作区的授权都会被移除，任务可能无法启动。
 
 配置 glob 后，可在 `policy explain` 的 `preparation.details` 中查看以下字段。
 
 | 字段 | 含义 |
 |---|---|
 | `filesystem_deny_globs` | 各模式的 `pattern` 和匹配数 `matches`，包括零匹配的模式 |
-| `filesystem_deny_glob_removed_grants` | `read_only` 和 `read_write` 分别记录因 glob 移除的显式授权条数，未移除时为零。统计在添加 Python 运行时授权之前完成 |
+| `filesystem_deny_glob_removed_grants` | `read_only` 和 `read_write` 分别记录因拒绝规则移除的显式授权条数，未移除时为零。统计在添加 Python 运行时授权之前完成 |
 | `filesystem_deny_glob_warnings` | 仅在发现可写祖先目录时出现，每个任务最多记录一条此类告警 |
 
 `windows.mxc` 计算 `policy_hash` 时采用最终提交给 MXC 的文件系统规则，已移除的授权不再影响摘要。升级后，旧版生成的 MXC 策略摘要可能与新版不同。

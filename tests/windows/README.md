@@ -31,6 +31,19 @@ The installed SDK also exercises `Executor.run(code=...)`,
 base interpreter of the calling Python environment, and the MXC policy
 grants that interpreter installation read-only access for Python jobs.
 
+## MXC default filesystem scope
+
+From an ordinary desktop session, run the native default-policy control with:
+
+```powershell
+py tests/windows/read_scope.py --runtime $runtime
+```
+
+The fixture runs tools in two versions outside the task PATH, preserves their
+read-only install tree, and verifies that neither a direct path nor a
+workspace junction can expose a neighboring synthetic credential. A project
+configuration remains readable and bulk deletion succeeds inside the workspace.
+
 ## MXC interactive terminal acceptance
 
 From a logged-in Windows desktop, install the test-only PTY driver and run

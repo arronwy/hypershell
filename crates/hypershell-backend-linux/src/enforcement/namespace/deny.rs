@@ -68,8 +68,8 @@ impl DenyMounts {
             // still needs these masks even when its effective root_access is false.
             masks.push(Mountpoint::pin(path, &source, true)?);
         }
-        // A writable root also exposes the parents of read-only grants.
-        // Keep those parents in place just as we do for deny masks.
+        // A host root view exposes the parents of read-only grants. Keep
+        // writable parents in place just as we do for deny masks.
         let protected = grants
             .iter()
             .filter(|g| root_access && !g.writable && !super::reserved_tree(&g.path));

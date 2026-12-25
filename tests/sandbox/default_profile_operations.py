@@ -588,9 +588,11 @@ def main():
             host_probe = root / "host-delete-probe"
             host_probe.write_text("outside fixture", encoding="ascii")
             subprocess.run(["/bin/rm", "--", str(host_probe)], check=True, timeout=15)
+            outside_path = shlex.quote(str(outside))
+            linux_read = f'test -r {outside_path} || exit 1; ' if sys.platform.startswith("linux") else ""
             deny = (
-                f'error=$(LC_ALL=C /bin/rm -- {shlex.quote(str(outside))} 2>&1) && exit 1; '
-                'case "$error" in *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*) '
+                f'{linux_read}error=$(LC_ALL=C /bin/rm -- {outside_path} 2>&1) && exit 1; '
+                'case "$error" in *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*|*"Read-only file system"*) '
                 'echo DENIED_IN_PAYLOAD;; *) printf "%s\\n" "$error" >&2; exit 1;; esac'
             )
             macos = sys.platform == "darwin"

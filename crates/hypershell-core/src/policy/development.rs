@@ -30,20 +30,22 @@ impl DevelopmentEnvironment {
         else {
             return Self::default();
         };
-        Self::for_home(document, host, &home, &system_roots())
+        Self::for_home(document, host, &home)
     }
 
     fn for_home(
         document: &PolicyDocumentV1,
         host: &BTreeMap<OsString, OsString>,
         home: &Path,
-        system_roots: &[PathBuf],
     ) -> Self {
         let Ok(real_home) = home.canonicalize() else {
             return Self::default();
         };
         let mut plan = Self::default();
-        let installs = InstallationPaths::new(home, &real_home, system_roots);
+        #[cfg(windows)]
+        let installs = InstallationPaths::new(home, &real_home, &system_roots());
+        #[cfg(windows)]
+        plan.read_only.extend(installs.dedicated.iter().cloned());
         let fallback = document.identity.environment.get("PATH").map(OsStr::new);
         let host_path = host_value(host, "PATH")
             .into_iter()
@@ -53,12 +55,21 @@ impl DevelopmentEnvironment {
             if paths.contains(&path) {
                 continue;
             }
-            let Some(grant) = installs.grant(&path, home, &real_home) else {
+            let Some(physical) = command_directory(&path) else {
                 continue;
             };
-            plan.read_only.insert(grant.to_owned());
-            if installs.shims.contains(&path) {
-                plan.read_only.extend(installs.shim_targets(&path));
+            #[cfg(windows)]
+            {
+                if !installs.allows(&path) || !installs.allows(&physical) {
+                    continue;
+                }
+                if !installs.dedicated.iter().any(|root| path.starts_with(root)) {
+                    plan.read_only.insert(path.clone());
+                }
+            }
+            #[cfg(not(windows))]
+            if physical == real_home {
+                continue;
             }
             paths.push(path);
         }
@@ -86,6 +97,17 @@ impl DevelopmentEnvironment {
             plan.environment.insert("LOCALAPPDATA".into(), path.into());
         }
         plan
+    }
+
+    pub(super) fn retain_search_paths(&mut self, allowed: impl Fn(&Path) -> bool) {
+        let Some(path) = self.environment.get_mut(OsStr::new("PATH")) else {
+            return;
+        };
+        if let Ok(filtered) =
+            std::env::join_paths(std::env::split_paths(path).filter(|dir| allowed(dir)))
+        {
+            *path = filtered;
+        }
     }
 
     #[cfg(unix)]
@@ -235,16 +257,13 @@ pub(super) fn host_value<'a>(
     value.map(OsString::as_os_str)
 }
 
+#[cfg(windows)]
 fn child_of(path: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
-        let mut path = path.components();
-        root.components().all(|part| {
-            path.next()
-                .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
-        }) && path.next().is_some()
-    } else {
-        path != root && path.starts_with(root)
-    }
+    let mut path = path.components();
+    root.components().all(|part| {
+        path.next()
+            .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+    }) && path.next().is_some()
 }
 
 #[cfg(windows)]
@@ -333,20 +352,32 @@ fn token_local_app_data() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
-#[cfg(not(windows))]
-fn system_roots() -> Vec<PathBuf> {
-    Vec::new()
-}
-
+#[cfg(windows)]
 struct InstallationPaths {
-    shims: Vec<PathBuf>,
-    trees: Vec<PathBuf>,
-    versioned: Vec<PathBuf>,
+    dedicated: Vec<PathBuf>,
+    command_directories: Vec<PathBuf>,
+    search_roots: Vec<PathBuf>,
+    physical_home: PathBuf,
+    home: PathBuf,
 }
 
+#[cfg(windows)]
 impl InstallationPaths {
     fn new(home: &Path, real_home: &Path, system: &[PathBuf]) -> Self {
-        const SHIMS: &[&str] = &[
+        let dedicated = [
+            ".nvm/versions",
+            ".rustup/toolchains",
+            ".local/opt",
+            ".local/lib/node_modules",
+            ".asdf/installs",
+            ".local/share/mise/installs",
+            "scoop/apps",
+        ]
+        .into_iter()
+        .map(|relative| home.join(relative))
+        .filter(|path| cache_directory(home, real_home, path))
+        .collect();
+        let command_directories = [
             ".cargo/bin",
             ".local/bin",
             ".volta/bin",
@@ -354,108 +385,55 @@ impl InstallationPaths {
             ".local/share/mise/shims",
             "AppData/Roaming/npm",
             "scoop/shims",
-        ];
-        const TREES: &[&str] = &[".nvm/versions", "AppData/Local/Programs", "scoop/apps"];
-        const VERSIONED: &[&str] = &[
-            ".rustup/toolchains",
-            ".local/opt",
-            ".local/lib/node_modules",
-            ".asdf/installs",
-            ".local/share/mise/installs",
-        ];
-        let in_home = |names: &[&str]| {
-            names
-                .iter()
-                .flat_map(|name| [home.join(name), real_home.join(name)])
-                .collect::<Vec<_>>()
-        };
-        let mut trees = in_home(TREES);
-        trees.extend(system.iter().cloned());
-        trees.extend(system.iter().filter_map(|root| root.canonicalize().ok()));
+        ]
+        .into_iter()
+        .map(|relative| home.join(relative))
+        .filter(|path| cache_directory(home, real_home, path))
+        .collect();
+        let programs = home.join("AppData/Local/Programs");
+        let search_roots = system
+            .iter()
+            .cloned()
+            .chain(system.iter().filter_map(|root| root.canonicalize().ok()))
+            .chain(cache_directory(home, real_home, &programs).then_some(programs))
+            .collect();
         Self {
-            shims: in_home(SHIMS),
-            trees,
-            versioned: in_home(VERSIONED),
+            dedicated,
+            command_directories,
+            search_roots,
+            physical_home: real_home.to_owned(),
+            home: home.to_owned(),
         }
     }
 
     fn allows(&self, path: &Path) -> bool {
-        self.shims.iter().any(|root| path == root)
-            || self
-                .trees
-                .iter()
-                .chain(&self.versioned)
-                .any(|root| child_of(path, root))
-            || (!cfg!(windows) && unix_installation(path))
-    }
-
-    fn grant<'a>(&self, path: &'a Path, home: &Path, real_home: &Path) -> Option<&'a Path> {
-        if !path.is_absolute()
-            || path.parent().is_none()
-            || !self.allows(path)
-            || path
-                .components()
-                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-        {
-            return None;
-        }
-        let physical = path.canonicalize().ok()?;
-        if !self.allows(&physical) || !physical.is_dir() {
-            return None;
-        }
-        // A redirected bin does not authorize its parent.
-        Some(
-            self.version_root(path)
-                .filter(|_| {
-                    path.strip_prefix(home)
-                        .is_ok_and(|relative| real_home.join(relative) == physical)
-                })
-                .unwrap_or(path),
-        )
-    }
-
-    fn version_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
-        let root = path.parent()?;
-        (path.file_name() == Some(OsStr::new("bin"))
-            && self.versioned.iter().any(|base| child_of(root, base)))
-        .then_some(root)
-    }
-
-    fn shim_targets<'a>(&'a self, shim: &Path) -> impl Iterator<Item = PathBuf> + 'a {
-        fs::read_dir(shim)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                if !entry.file_type().ok()?.is_symlink() {
-                    return None;
-                }
-                let target = entry.path().canonicalize().ok()?;
-                if !target.is_file() {
-                    return None;
-                }
-                self.version_root(target.parent()?).map(Path::to_owned)
-            })
+        let lexical = path
+            .strip_prefix(&self.physical_home)
+            .ok()
+            .map(|relative| self.home.join(relative));
+        let allowed = |path: &Path| {
+            self.command_directories.iter().any(|root| path == root)
+                || self
+                    .dedicated
+                    .iter()
+                    .any(|root| path == root || child_of(path, root))
+                || self.search_roots.iter().any(|root| child_of(path, root))
+        };
+        allowed(path) || lexical.as_deref().is_some_and(allowed)
     }
 }
 
-fn unix_installation(path: &Path) -> bool {
-    [
-        "/bin",
-        "/sbin",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/local/bin",
-        "/usr/local/sbin",
-    ]
-    .iter()
-    .any(|root| path == Path::new(root))
-        || (path
-            .file_name()
-            .is_some_and(|leaf| leaf == "bin" || leaf == "MacOS")
-            && ["/opt", "/Library/Developer", "/Applications"]
-                .iter()
-                .any(|root| child_of(path, Path::new(root))))
+fn command_directory(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    let physical = path.canonicalize().ok()?;
+    (physical.is_dir() && physical.parent().is_some()).then_some(physical)
 }
 
 fn absent_cargo_config(home: &Path) -> bool {
@@ -583,18 +561,18 @@ mod tests {
         let profile =
             PolicyDocumentV1::parse(include_str!("../../../../profiles/default.toml")).unwrap();
         let mut host = BTreeMap::from([("PATH".into(), bin.clone().into_os_string())]);
-        let enabled = DevelopmentEnvironment::for_home(&profile, &host, &home, &[]);
+        let enabled = DevelopmentEnvironment::for_home(&profile, &host, &home);
         assert_eq!(
             enabled.environment.get(OsStr::new("RUSTUP_HOME")),
             Some(&rustup.into_os_string())
         );
         assert_eq!(
             enabled.read_only,
-            BTreeSet::from([bin.clone(), hashes, settings, toolchains])
+            BTreeSet::from([hashes, settings, toolchains])
         );
 
         host.insert("RUSTUP_HOME".into(), home.join("custom").into_os_string());
-        let custom_home = DevelopmentEnvironment::for_home(&profile, &host, &home, &[]);
+        let custom_home = DevelopmentEnvironment::for_home(&profile, &host, &home);
         assert!(!custom_home
             .environment
             .contains_key(OsStr::new("RUSTUP_HOME")));
@@ -602,8 +580,8 @@ mod tests {
         fs::remove_file(bin.join("cargo")).unwrap();
         fs::write(bin.join("cargo"), "not a rustup proxy").unwrap();
         fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o700)).unwrap();
-        let direct = DevelopmentEnvironment::for_home(&profile, &host, &home, &[]);
-        assert_eq!(direct.read_only, BTreeSet::from([bin]));
+        let direct = DevelopmentEnvironment::for_home(&profile, &host, &home);
+        assert!(direct.read_only.is_empty());
         assert!(!direct.environment.contains_key(OsStr::new("RUSTUP_HOME")));
         fs::remove_dir_all(home).unwrap();
     }
@@ -647,11 +625,8 @@ mod tests {
         ]);
         let document =
             PolicyDocumentV1::parse(include_str!("../../../../profiles/default.toml")).unwrap();
-        let plan = DevelopmentEnvironment::for_home(&document, &host, &home, &[]);
-        assert_eq!(
-            plan.read_only,
-            BTreeSet::from([bin.clone(), installation, npm])
-        );
+        let plan = DevelopmentEnvironment::for_home(&document, &host, &home);
+        assert!(plan.read_only.is_empty());
         assert_eq!(plan.read_write, BTreeSet::from([cache.clone()]));
         assert_eq!(
             plan.environment.get(OsStr::new("PIP_CACHE_DIR")),

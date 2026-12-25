@@ -386,17 +386,20 @@ fn launch_argv(job: &JobSpec, cwd: &Path) -> Result<Vec<String>, ExecutionError>
 
 // MXC can let a more specific grant override a deny on its parent.
 struct GrantFilter<'a> {
+    literal_roots: &'a [&'a Path],
     glob_roots: &'a BTreeSet<PathBuf>,
     scratch: &'a Path,
     warning: Option<String>,
-    /// Snapshot grants a glob deny covers, left out of the request.
+    /// Snapshot grants covered by a deny, left out of the request.
     removed: Vec<PathBuf>,
 }
 
 impl GrantFilter<'_> {
     fn covered(&self, path: &Path) -> bool {
-        self.glob_roots
+        self.literal_roots
             .iter()
+            .copied()
+            .chain(self.glob_roots.iter().map(PathBuf::as_path))
             .any(|root| deny_glob::contains(root, path))
     }
 
@@ -451,6 +454,22 @@ mod glob_tests {
     use super::*;
 
     #[test]
+    fn literal_denies_cover_descendants_and_alternate_drive_spellings() {
+        let denied = Path::new(r"C:\Users\Caller\Private");
+        let roots = [denied];
+        let filter = GrantFilter {
+            literal_roots: &roots,
+            glob_roots: &BTreeSet::new(),
+            scratch: Path::new(r"C:\Temp"),
+            warning: None,
+            removed: Vec::new(),
+        };
+        assert!(filter.covered(Path::new(r"\\?\c:\users\CALLER\private\inside")));
+        assert!(!filter.covered(Path::new(r"C:\Users\Caller")));
+        assert!(!filter.covered(Path::new(r"C:\Users\Caller\PrivateCopy")));
+    }
+
+    #[test]
     fn strips_both_grant_kinds_but_keeps_ancestors_and_uncreated_scratch() {
         let child = std::env::current_exe().unwrap();
         let denied = child.parent().unwrap().to_owned();
@@ -458,6 +477,7 @@ mod glob_tests {
         let scratch = parent.join("future-scratch");
         let roots = BTreeSet::from([fs::canonicalize(&denied).unwrap()]);
         let mut filter = GrantFilter {
+            literal_roots: &[],
             glob_roots: &roots,
             scratch: &scratch,
             warning: None,
@@ -573,11 +593,15 @@ impl WindowsBackend {
             entry.insert(text(crate::system_command_interpreter()?.as_os_str())?);
         }
         let fs = job.snapshot.fs();
-        let mut deny = fs
+        let literal_roots = fs
             .deny()
             .iter()
             .flat_map(|rule| [&rule.declared, &rule.resolved])
             .chain(fs.missing_denies())
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        let mut deny = literal_roots
+            .iter()
             .map(|path| local_path("filesystem.deny", path, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut glob_roots = BTreeSet::new();
@@ -615,6 +639,7 @@ impl WindowsBackend {
             validate_optional_writable_file(path)?;
         }
         let mut grants = GrantFilter {
+            literal_roots: &literal_roots,
             glob_roots: &glob_roots,
             scratch: job.snapshot.job_scratch_root(),
             warning: None,
@@ -688,6 +713,11 @@ impl WindowsBackend {
             let directory = ca_path
                 .parent()
                 .ok_or_else(|| ExecutionError::Rejected("missing proxy CA directory".into()))?;
+            if grants.covered(directory) {
+                return Err(ExecutionError::Rejected(
+                    "filesystem.deny covers the managed gateway CA directory".into(),
+                ));
+            }
             if !request
                 .read_write
                 .iter()

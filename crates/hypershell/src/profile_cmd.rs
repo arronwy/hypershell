@@ -97,7 +97,11 @@ pub fn policy_report(
         Ok(source) => source,
         Err(error) => return reject(error),
     };
-    let declaration = match PolicyDeclaration::parse(&source) {
+    let declaration = match if origin == "builtin" {
+        PolicyDeclaration::parse_builtin(&name, &source)
+    } else {
+        PolicyDeclaration::parse(&source)
+    } {
         Ok(declaration) => declaration,
         Err(PolicyError::Schema(errors)) if json_output => {
             let issues: Vec<_> = errors.issues.iter().map(|issue| json!({

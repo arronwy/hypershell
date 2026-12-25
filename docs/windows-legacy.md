@@ -11,6 +11,11 @@ authenticated writes under the caller-selected workspace and account-scoped
 direct traffic denial by default. Reports continue to mark the broader filesystem and
 network controls partial; no global file-read allowlist or DNS block is claimed.
 Existing private data outside the project relies on ordinary account ACLs.
+Legacy does not expand the worker's default host reads or automatically grant
+host installation trees. It also rejects explicit `filesystem.deny` rules.
+Files in the approved workspace are edited in place, so workspace changes
+are visible to the caller and compatible concurrent tasks. Ordinary writable
+files in that workspace can be deleted in bulk.
 Machine-readable reports identify the host ACL exceptions
 (`global_reads` and `world_writable_writes`), inherited DNS and the lack of
 an offline boundary. Traffic delegated to system services is not covered by

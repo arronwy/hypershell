@@ -127,6 +127,8 @@ pub struct FsPolicy {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_readonly_if_exists: Vec<PathBuf>,
     missing_denies: Vec<PathBuf>,
+    explicit_missing_denies: usize,
+    default_read_root: bool,
     /// Grants the Job's `add_read_only`/`add_read_write` really added after
     /// narrowing, the "already covered" skips and denies, sorted. They are
     /// already part of `readonly`/`writable`; this records where they came from.
@@ -180,10 +182,20 @@ impl FsPolicy {
         &self.added
     }
     pub fn missing_deny_warnings(&self) -> impl Iterator<Item = String> + '_ {
-        self.missing_denies
+        // Seatbelt also installs exact rules for paths absent at preparation.
+        let missing = if cfg!(target_os = "macos") && self.default_read_root {
+            0
+        } else {
+            self.explicit_missing_denies
+        };
+        self.missing_denies[..missing]
             .iter()
             .map(|path| format!("filesystem.deny: ignored missing directory {path:?}"))
     }
+    pub fn has_protected_default_read_root(&self) -> bool {
+        self.default_read_root
+    }
+
     pub fn tmp(&self) -> TmpMode {
         self.tmp
     }

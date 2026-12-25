@@ -78,6 +78,9 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 
 在 Windows MXC 上，`run -- powershell.exe ...` 这类裸命令按 Win32 的原生顺序查找入口程序。搜索范围包括启动器继承的 `PATH`，因此同一个裸命令在终端和服务中可能得到不同结果。Profile 的 `identity.environment.PATH` 随任务环境传给目标进程，供任务启动后的命令查找使用。 [Win32 搜索规则](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
 
+Windows MXC 的内置开发策略按专用安装树授予只读，`PATH` 不决定整棵专用树是否可读。外部写入仍需
+已有缓存授权或显式授予。可用 `policy explain` 查看本次任务实际提交的只读、读写和拒绝路径。
+
 Windows Legacy 由客户端解析入口程序。非绝对路径先按工作区查找同名文件，再按启动器的 `PATH` 查找。程序名没有扩展名时，也在每个 `PATH` 目录中尝试 `.exe` 后缀。服务端校验解析出的本地映像，再以受限 Worker 身份启动。子进程使用服务构建的任务 `PATH`。
 
 需要稳定启动同一个可执行文件时，传入它的绝对路径。下例使用系统自带的 Windows PowerShell 5.1 和一个已存在的本地盘工作区 `C:\work`。
