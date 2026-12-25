@@ -15,20 +15,19 @@ use std::{
     slice,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, LocalFree},
+    Foundation::{LocalFree, ERROR_SUCCESS},
     Security::{
-        ACL,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
-        INHERITED_ACE, IsValidAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        GetAce, GetSecurityDescriptorControl, IsValidAcl, ACL, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
         SE_DACL_PROTECTED,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FILE_TYPE_DISK, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
-        GetVolumeInformationByHandleW, READ_CONTROL,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+        GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE,
+        FILE_TYPE_DISK, READ_CONTROL,
     },
 };
 
@@ -164,6 +163,7 @@ enum AclScope {
     Directory,
     Record,
     TrustedInstall { volume_root: bool },
+    ProgramDataScratchParent,
 }
 
 fn inspect_ace(ace: &[u8], scope: AclScope) -> io::Result<bool> {
@@ -177,6 +177,18 @@ fn inspect_ace(ace: &[u8], scope: AclScope) -> io::Result<bool> {
         AclScope::TrustedInstall { volume_root } => {
             check_install_ace(*kind, *flags, mask, sid, volume_root)?;
             return Ok(false);
+        }
+        AclScope::ProgramDataScratchParent => {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
+            };
+            // ProgramData permits ordinary child creation and metadata writes.
+            // Keep deletion and security changes restricted. The trusted
+            // installation is pinned inside this existing nonempty parent.
+            let allowed =
+                FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+            check_install_ace(*kind, *flags, mask & !allowed, sid, false)?;
+            return Ok(sid == SYSTEM_SID && mask == FILE_ALL_ACCESS && *flags & INHERIT == INHERIT);
         }
     };
     if *kind != ACCESS_ALLOWED_ACE_TYPE
@@ -264,6 +276,11 @@ pub(crate) fn verify_record_security(file: &File) -> io::Result<()> {
 
 pub(crate) fn verify_trusted_install_security(file: &File, volume_root: bool) -> io::Result<()> {
     inspect_security(file, AclScope::TrustedInstall { volume_root })
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn verify_program_data_scratch_parent(file: &File) -> io::Result<()> {
+    inspect_security(file, AclScope::ProgramDataScratchParent)
 }
 
 fn inspect_security(file: &File, scope: AclScope) -> io::Result<()> {
@@ -568,13 +585,11 @@ mod tests {
 
     #[test]
     fn installer_descriptor_excludes_untrusted_access_and_inheritance() {
-        assert!(
-            check_sddl(
-                "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-                AclScope::Directory
-            )
-            .is_ok()
-        );
+        assert!(check_sddl(
+            "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            AclScope::Directory
+        )
+        .is_ok());
         assert!(check_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)", AclScope::Directory).is_ok());
         for description in [
             "O:WDD:P(A;OICI;FA;;;SY)",                   // owner replacement
@@ -604,7 +619,7 @@ mod tests {
         for spelling in [
             "O:BAD:(A;;FA;;;SY)(A;;0x40;;;BU)", // FILE_DELETE_CHILD
             "O:BAD:(A;;FA;;;SY)(A;;WD;;;BU)",   // WRITE_DAC
-            "O:WDD:(A;;FA;;;SY)",              // untrusted owner
+            "O:WDD:(A;;FA;;;SY)",               // untrusted owner
         ] {
             assert!(check_sddl(spelling, volume).is_err(), "{spelling}");
             assert!(check_sddl(spelling, install).is_err(), "{spelling}");

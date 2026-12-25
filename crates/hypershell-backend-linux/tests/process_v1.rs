@@ -938,8 +938,10 @@ fn direct_script_under_a_shared_directory_is_refused_before_execution() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
     // A nested file bind cannot stabilize the directory entries in the shared
     // parent mount. Even with an exact allow, this route must fail closed.
+    let source = fixture.source(&[], &[&script])
+        .replace("script_launch = \"interpret\"", "script_launch = \"refuse\"");
     let plan = LaunchPlan::prepare(
-        fixture.snapshot_with_reads(&[], &[&script]).unwrap(),
+        fixture.snapshot_from_source(&source).unwrap(),
         LaunchSpec::new([script.as_os_str()]),
     )
     .and_then(|plan| plan.compile_enforcement(&probe))

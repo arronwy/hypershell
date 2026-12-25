@@ -33,9 +33,9 @@ use windows_sys::Win32::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
             GetExitCodeProcess, InitializeProcThreadAttributeList, QueryFullProcessImageNameW,
             ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-            CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
@@ -75,31 +75,62 @@ pub(crate) fn private_environment(
     Ok(values)
 }
 
-/// Extend a private launch environment using the pinned Git installation and
-/// the caller workspace pinned for this job.
 #[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn add_git_environment(
+pub(crate) fn add_command_environment(
     values: &mut Vec<(OsString, OsString)>,
     system_root: &Path,
-    git_root: &Path,
     program: &Path,
     workspace: &Path,
+    git_root: Option<&Path>,
 ) -> io::Result<()> {
-    let mut paths = vec![environment_path(&git_root.join("cmd"))?];
-    if crate::legacy_file_plan::same_local_path(program, &git_root.join(r"usr\bin\bash.exe"))? {
-        paths.push(environment_path(&git_root.join(r"usr\bin"))?);
+    let mut paths = Vec::<PathBuf>::new();
+    let mut push = |path: &Path| -> io::Result<()> {
+        let path = environment_path(path)?;
+        if !paths
+            .iter()
+            .any(|entry| entry.as_os_str().eq_ignore_ascii_case(&path))
+        {
+            paths.push(path.into());
+        }
+        Ok(())
+    };
+    if let Some(git_root) = git_root {
+        push(&git_root.join("cmd"))?;
+        if crate::legacy_file_plan::same_local_path(program, &git_root.join(r"usr\bin\bash.exe"))? {
+            push(&git_root.join(r"usr\bin"))?;
+        }
     }
-    paths.push(environment_path(&system_root.join("System32"))?);
-    paths.push(environment_path(system_root)?);
+    if let Some((_, value)) = values
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+    {
+        for path in std::env::split_paths(value) {
+            push(&path)?;
+        }
+    }
+    if let Some(parent) = program.parent() {
+        push(parent)?;
+    }
+    push(&system_root.join("System32"))?;
+    push(system_root)?;
     let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+    values.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
+    values.push(("PATH".into(), path));
+    if !values
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+    {
+        values.push(("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()));
+    }
+    let Some(git_root) = git_root else {
+        return Ok(());
+    };
 
     let workspace = git_path(workspace)?;
     // Hook paths are resolved beneath this pinned executable, which has no
     // children. This also works when invoking native Git directly from Windows.
     let hooks = git_path(&git_root.join(r"cmd\git.exe"))?;
     values.extend([
-        ("PATH".into(), path),
-        ("PATHEXT".into(), ".EXE".into()),
         ("GIT_CONFIG_COUNT".into(), "4".into()),
         ("GIT_CONFIG_KEY_0".into(), "safe.directory".into()),
         // The empty entry resets any safe.directory values from lower scopes.
@@ -424,8 +455,9 @@ fn verify_suspended_image(process: BorrowedHandle<'_>, expected: &Path) -> io::R
     let mut buffer = vec![0u16; 32768];
     let mut size = buffer.len() as u32;
     // SAFETY: process is the suspended child handle; buffer is writable.
-    if unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size) }
-        == 0
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -800,7 +832,7 @@ mod tests {
         let workspace = Path::new(r"\\?\C:\Projects\工作区;second=value");
         for program in [&bash, &git_program] {
             let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
-            add_git_environment(&mut pairs, system, git, program, workspace).unwrap();
+            add_command_environment(&mut pairs, system, program, workspace, Some(git)).unwrap();
             let get = |key: &str| {
                 pairs
                     .iter()

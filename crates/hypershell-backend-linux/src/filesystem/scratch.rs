@@ -43,6 +43,7 @@ pub(super) struct ScratchLease {
     root: OwnedFd,
     identity: Identity,
     private_tmp: Option<(OwnedFd, Identity)>,
+    cargo_cache_source: Option<PathBuf>,
     active: AtomicBool,
     cleaned: bool,
 }
@@ -103,6 +104,7 @@ impl ScratchLease {
             root,
             identity,
             private_tmp: None,
+            cargo_cache_source: None,
             active: AtomicBool::new(false),
             cleaned: false,
         })
@@ -149,6 +151,48 @@ impl ScratchLease {
         restore_directory_mode(tmp.as_raw_fd(), &stat)?;
         self.private_tmp = Some((tmp, Identity::of(&stat)));
         Ok(self.path.join("tmp"))
+    }
+
+    pub(super) fn prepare_cargo_cache(&mut self, source: &Path) -> Result<(), LaunchError> {
+        self.verify_name()?;
+        // SAFETY: scratch owns the live root handle and cargo is one fixed component.
+        if unsafe { libc::mkdirat(self.root.as_raw_fd(), c"cargo".as_ptr(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let cargo = open_at(
+            self.root.as_raw_fd(),
+            c"cargo",
+            libc::O_PATH | libc::O_DIRECTORY,
+        )?;
+        let root_stat = stat_fd(self.root.as_raw_fd())?;
+        let stat = stat_fd(cargo.as_raw_fd())?;
+        restore_directory_mode(cargo.as_raw_fd(), &stat)?;
+        if (stat.st_uid, stat.st_gid) != (root_stat.st_uid, root_stat.st_gid) {
+            crate::identity::set_resource_owner(
+                cargo.as_raw_fd(),
+                root_stat.st_uid,
+                root_stat.st_gid,
+            )?;
+        }
+        for name in [c"registry", c".package-cache", c".package-cache-mutate"] {
+            let source = source.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            let target = CString::new(source.as_os_str().as_bytes())
+                .map_err(|_| invalid("Cargo cache target contains NUL"))?;
+            // SAFETY: both strings and the pinned child directory remain live.
+            if unsafe { libc::symlinkat(target.as_ptr(), cargo.as_raw_fd(), name.as_ptr()) } < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        self.cargo_cache_source = Some(source.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn is_cargo_cache_lock(&self, path: &Path) -> bool {
+        self.cargo_cache_source.as_deref().is_some_and(|source| {
+            [".package-cache", ".package-cache-mutate"]
+                .iter()
+                .any(|name| path == source.join(name))
+        })
     }
 
     pub(super) fn pin_grant(&self, path: &Path) -> Result<OwnedFd, LaunchError> {

@@ -921,6 +921,19 @@ def main() -> int:
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
         cli = [str(runtime), "run", "--workspace", str(workspace)]
+        if selector in ("windows-tool-execution", "windows-legacy"):
+            comspec = subprocess.run(
+                [*cli, *explicit, "--", *shell, """
+$expected = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+if ($env:ComSpec -ne $expected) { throw "Unexpected ComSpec: $env:ComSpec" }
+& $env:ComSpec /d /c 'exit 0'
+exit $LASTEXITCODE
+"""],
+                cwd=workspace, capture_output=True, timeout=30,
+            )
+            if comspec.returncode:
+                sys.stderr.buffer.write(comspec.stderr)
+                parser.exit(1, "FAIL: the sandbox did not provide a working system ComSpec\n")
         if args.resource_limits:
             verify_resource_limits([*cli, *explicit], workspace, shell)
             if args.sdk and not profile.is_file():

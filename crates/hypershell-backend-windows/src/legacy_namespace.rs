@@ -6,12 +6,12 @@ use crate::{
     legacy_journal_io::{open_namespace_record, retire_record, JournalOpen},
 };
 use std::{
-    ffi::OsStr,
-    fs::{self, File},
+    ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Read, Write},
-    mem::size_of,
+    mem::{size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle},
     },
     path::{Path, PathBuf},
@@ -21,21 +21,22 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT,
+            FileNamesInformation, NtCreateFile, NtQueryDirectoryFile, FILE_CREATE,
+            FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
         Foundation::{
             LocalFree, RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-            UNICODE_STRING,
+            STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, UNICODE_STRING,
         },
         Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         },
         Storage::FileSystem::{
-            DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            READ_CONTROL, SYNCHRONIZE,
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -50,10 +51,7 @@ fn reserved_leaf(path: &Path) -> io::Result<&str> {
         .file_name()
         .and_then(OsStr::to_str)
         .filter(|name| {
-            !name.is_empty()
-                && *name != "."
-                && *name != ".."
-                && !name.contains(['/', '\\', ':'])
+            !name.is_empty() && *name != "." && *name != ".." && !name.contains(['/', '\\', ':'])
         })
         .ok_or_else(|| io::Error::other("invalid Legacy reserved directory name"))?;
     Ok(name)
@@ -79,7 +77,8 @@ impl Namespace {
         installation_id: &str,
     ) -> io::Result<Self> {
         crate::legacy_identity::pinned_sid(worker)?;
-        let scratch_name = scratch_name(install_path, scratch)?;
+        let scratch_parent = scratch_parent(root, install_path, scratch)?;
+        let scratch_name = scratch_name(scratch)?;
         if reserved.len() > MAX_RESERVED {
             return Err(io::Error::other(
                 "Legacy reserved directory count exceeds the namespace slot limit",
@@ -97,6 +96,7 @@ impl Namespace {
                 .collect::<io::Result<_>>()?,
             scratch: checked_text(scratch)?,
             installation_id: installation_id.into(),
+            readable_reservations: true,
         };
         let mut marker_text = format!(
             "HSLNAMESPACE3\n{}\n",
@@ -131,13 +131,13 @@ impl Namespace {
                 let directory = create_protected(
                     workspace,
                     OsStr::new(leaf),
-                    &header.directory_sddl(slot, None),
+                    &header.directory_sddl(slot, Some(worker)),
                 )?;
                 record_created(&mut marker, &mut marker_text, name, &directory)?;
                 reservations.push(directory);
             }
             let directory = create_protected(
-                root.as_handle(),
+                scratch_parent.handle(),
                 OsStr::new(scratch_name),
                 &header.directory_sddl(MAX_RESERVED, Some(worker)),
             )?;
@@ -183,12 +183,12 @@ impl Namespace {
     /// Caller may only invoke this once the same Job is confirmed empty and
     /// filesystem ACLs restored. A failed cleanup leaves the admission marker.
     pub(crate) fn finish(mut self, root: &TrustedJournalDir) -> io::Result<()> {
-        let (path, scratch) = self
+        let (_, scratch) = self
             .scratch
             .take()
             .ok_or_else(|| io::Error::other("missing Legacy scratch"))?;
         let mut left = MAX_OBJECTS;
-        remove_descendants(&scratch, &path, 0, &mut left)
+        remove_descendants(&scratch, 0, &mut left)
             .map_err(|error| io::Error::other(format!("Legacy scratch contents: {error}")))?;
         retire_record(scratch)
             .map_err(|error| io::Error::other(format!("Legacy scratch directory: {error}")))?;
@@ -215,7 +215,7 @@ impl TaskScratch {
 
     pub(crate) fn finish(self) -> io::Result<()> {
         let mut left = MAX_OBJECTS;
-        remove_descendants(&self.directory, &self.path, 0, &mut left)?;
+        remove_descendants(&self.directory, 0, &mut left)?;
         retire_record(self.directory)
     }
 }
@@ -231,6 +231,8 @@ struct RecoveryHeader {
     reserved: Vec<String>,
     scratch: String,
     installation_id: String,
+    #[serde(default)]
+    readable_reservations: bool,
 }
 
 impl RecoveryHeader {
@@ -243,10 +245,16 @@ impl RecoveryHeader {
         // different slot cannot be mistaken for this directory.
         let stamp = format!("(A;;0x0;;;S-1-9-{a}-{b}-{c}-{d}-{slot})");
         match worker {
-            None => format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA){stamp}"),
-            Some(worker) => format!(
+            Some(worker) if slot == MAX_RESERVED => format!(
                 "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{worker}){stamp}"
             ),
+            // Missing protected directories are reserved as empty SYSTEM
+            // directories. Directory walkers may inspect the empty reservation
+            // while write, delete and replacement stay prohibited.
+            Some(worker) if self.readable_reservations => {
+                format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{worker}){stamp}")
+            }
+            _ => format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA){stamp}"),
         }
     }
 }
@@ -380,9 +388,13 @@ pub(crate) fn recover(
         }
     }
     let scratch = Path::new(&header.scratch);
-    let leaf = scratch_name(install_path, scratch)?;
+    let scratch_parent = scratch_parent(root, install_path, scratch)?;
+    let leaf = scratch_name(scratch)?;
     if targets
-        .insert(leaf, (scratch, root.as_handle(), true, MAX_RESERVED, None))
+        .insert(
+            leaf,
+            (scratch, scratch_parent.handle(), true, MAX_RESERVED, None),
+        )
         .is_some()
     {
         return Err(io::Error::other("invalid Legacy scratch recovery path"));
@@ -435,7 +447,7 @@ pub(crate) fn recover(
                     ));
                 }
                 if !is_scratch || id.is_none() {
-                    let sddl = header.directory_sddl(slot, is_scratch.then_some(worker));
+                    let sddl = header.directory_sddl(slot, Some(worker));
                     with_descriptor(&sddl, |descriptor| {
                         // SAFETY: with_descriptor owns the native descriptor.
                         if unsafe { crate::legacy_acl::has_creation_descriptor(&file, descriptor) }?
@@ -465,9 +477,9 @@ pub(crate) fn recover(
         }
     }
 
-    for (path, file, is_scratch) in pinned {
+    for (_, file, is_scratch) in pinned {
         if is_scratch {
-            remove_descendants(&file, path, 0, &mut { MAX_OBJECTS })?;
+            remove_descendants(&file, 0, &mut { MAX_OBJECTS })?;
         }
         // Protected reservations are deleted only if empty.
         retire_record(file)?;
@@ -475,12 +487,45 @@ pub(crate) fn recover(
     retire_marker(root, marker, &bytes)
 }
 
-// Creation and recovery always use the pinned installation directory.
-fn scratch_name<'a>(install: &Path, scratch: &'a Path) -> io::Result<&'a str> {
-    let parent = scratch.parent().ok_or_else(|| io::Error::other("missing scratch parent"))?;
-    if !crate::legacy_file_plan::same_local_path(parent, install)? {
-        return Err(io::Error::other("invalid Legacy scratch parent"));
+enum ScratchParent<'a> {
+    Installation(&'a TrustedJournalDir),
+    ProgramData(crate::legacy_file_plan::PinnedObject),
+}
+
+impl ScratchParent<'_> {
+    fn handle(&self) -> BorrowedHandle<'_> {
+        match self {
+            Self::Installation(root) => root.as_handle(),
+            Self::ProgramData(parent) => parent.handle(),
+        }
     }
+}
+
+fn scratch_parent<'a>(
+    root: &'a TrustedJournalDir,
+    install: &Path,
+    scratch: &Path,
+) -> io::Result<ScratchParent<'a>> {
+    use crate::legacy_file_plan::same_local_path;
+
+    let parent = scratch
+        .parent()
+        .ok_or_else(|| io::Error::other("missing scratch parent"))?;
+    // Recover markers created by previous installations without broadening
+    // the set of directories recovery may use.
+    if same_local_path(parent, install)? {
+        return Ok(ScratchParent::Installation(root));
+    }
+    let pinned = crate::legacy_file_plan::pin_program_data_scratch_parent()?;
+    if !same_local_path(parent, &pinned.object.path)?
+        || root.volume_serial() != pinned.object.identity.volume_serial
+    {
+        return Err(io::Error::other("invalid Legacy scratch parent or volume"));
+    }
+    Ok(ScratchParent::ProgramData(pinned))
+}
+
+fn scratch_name(scratch: &Path) -> io::Result<&str> {
     scratch
         .file_name()
         .and_then(OsStr::to_str)
@@ -625,36 +670,79 @@ fn relative(
     Ok(unsafe { File::from_raw_handle(raw) })
 }
 
-fn remove_descendants(root: &File, path: &Path, depth: usize, left: &mut usize) -> io::Result<()> {
+fn scratch_entries(root: &File, left: &mut usize) -> io::Result<Vec<OsString>> {
+    let mut entries = Vec::new();
+    loop {
+        let mut data = [0u32; 256];
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the synchronous directory handle and aligned name buffer
+        // stay live. The query enumerates this handle without path lookup.
+        let code = unsafe {
+            NtQueryDirectoryFile(
+                root.as_raw_handle(),
+                null_mut(),
+                None,
+                null(),
+                &mut status,
+                data.as_mut_ptr().cast(),
+                size_of_val(&data) as u32,
+                FileNamesInformation,
+                true,
+                null(),
+                false,
+            )
+        };
+        if matches!(code, STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE) {
+            return Ok(entries);
+        }
+        if code < 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(code) } as i32,
+            ));
+        }
+        let length = data[2] as usize;
+        if data[0] != 0
+            || length == 0
+            || length % 2 != 0
+            || 12 + length > status.Information
+            || status.Information > size_of_val(&data)
+        {
+            return Err(io::Error::other("invalid Legacy scratch directory entry"));
+        }
+        // SAFETY: the returned byte length is bounded by the initialized
+        // allocation, and file names start at the even byte offset 12.
+        let name =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().add(3).cast::<u16>(), length / 2) };
+        if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
+            continue;
+        }
+        *left = left
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("Legacy scratch entry count exceeded"))?;
+        entries.push(OsString::from_wide(name));
+    }
+}
+
+fn remove_descendants(root: &File, depth: usize, left: &mut usize) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(io::Error::other("Legacy scratch depth exceeded"));
     }
-    let entries = fs::read_dir(path).map_err(|error| {
-        io::Error::other(format!(
-            "Legacy directory enumeration at depth {depth}: {error}"
-        ))
-    })?;
-    for entry in entries {
-        if *left == 0 {
-            return Err(io::Error::other("Legacy scratch entry count exceeded"));
+    for name in scratch_entries(root, left)? {
+        let file = relative(root.as_handle(), &name, null_mut(), false)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the non-following child handle and output buffer are live.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        *left -= 1;
-        let entry = entry?;
-        let file =
-            relative(root.as_handle(), &entry.file_name(), null_mut(), false).map_err(|error| {
-                io::Error::other(format!(
-                    "Legacy scratch object open at depth {depth}: {error}"
-                ))
-            })?;
-        // An unexpected alias, link or reparse keeps the run fail-closed.
-        if FileIdentity::inspect(&file)?.directory {
-            remove_descendants(&file, &entry.path(), depth + 1, left)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY
+        {
+            remove_descendants(&file, depth + 1, left)?;
         }
-        retire_record(file).map_err(|error| {
-            io::Error::other(format!(
-                "Legacy scratch object retirement at depth {depth}: {error}"
-            ))
-        })?;
+        // Retire the handle opened for this name only. Reparse points are
+        // never traversed, and no shared file attributes or ACLs are changed,
+        // including when the name is one alias of a hard-linked file.
+        retire_record(file)?;
     }
     Ok(())
 }
@@ -662,13 +750,14 @@ fn remove_descendants(root: &File, path: &Path, depth: usize, left: &mut usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn scratch_must_be_a_direct_child_of_the_installation() {
+    fn scratch_leaf_requires_the_reserved_prefix() {
         let install = Path::new("C:/ProgramData/HyperShell/Legacy");
         let scratch = install.join("hypershell-test");
-        assert_eq!(scratch_name(install, &scratch).unwrap(), "hypershell-test");
-        assert!(scratch_name(install, Path::new("C:/ProgramData/hypershell-test")).is_err());
+        assert_eq!(scratch_name(&scratch).unwrap(), "hypershell-test");
+        assert!(scratch_name(Path::new("C:/ProgramData/unrelated-directory")).is_err());
     }
 
     #[test]
@@ -696,6 +785,7 @@ mod tests {
                 reserved: Vec::new(),
                 scratch: String::new(),
                 installation_id: "ab".repeat(16),
+                readable_reservations: true,
             };
             let check = |file: &File, sddl: &str| {
                 with_descriptor(sddl, |sd| {
@@ -740,6 +830,7 @@ mod tests {
             reserved: vec!["C:/Projects/Test/.git".into()],
             scratch: "C:/ProgramData/HyperShell/Legacy/hypershell-test".into(),
             installation_id: "ab".repeat(16),
+            readable_reservations: false,
         };
         let encode = |record: &RecoveryHeader| {
             format!(

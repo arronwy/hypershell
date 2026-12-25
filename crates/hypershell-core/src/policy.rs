@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::PathBuf};
 
 mod compiler;
+mod development;
 pub(crate) use compiler::random_id;
 mod digest;
 #[cfg(windows)]
@@ -19,6 +20,20 @@ pub const DEFAULT_PROFILE: &str = "python-code";
 pub const DEFAULT_PROFILE: &str = "macos-tool-execution";
 #[cfg(windows)]
 pub const DEFAULT_PROFILE: &str = "windows-tool-execution";
+#[cfg(target_os = "linux")]
+pub const DEFAULT_PROFILE_SOURCE: &str = include_str!("../../../profiles/python-code.toml");
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PROFILE_SOURCE: &str =
+    include_str!("../../../profiles/macos/tool-execution.toml");
+#[cfg(windows)]
+pub const DEFAULT_PROFILE_SOURCE: &str =
+    include_str!("../../../profiles/windows/tool-execution.toml");
+
+#[cfg(target_os = "linux")]
+pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/default.toml");
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_SELECTOR_SOURCE: &str = DEFAULT_PROFILE_SOURCE;
+
 /// Validate a profile registry name using the exact rules the compiler applies
 /// (non-empty, at most 128 bytes, ASCII alphanumeric / '-' / '_'). CLI tooling
 /// such as `profile init` shares this so it cannot create a name that later
@@ -249,6 +264,8 @@ pub struct TaskPolicy {
     /// "/bin/sh SCRIPT". Default false keeps the fail-closed ScriptPath
     /// refusal for scripts under shared directory grants.
     pub interpret_scripts: bool,
+    /// Trusted host cache source for the Linux task-private Cargo home.
+    pub cargo_cache_source: Option<PathBuf>,
 }
 
 /// Per-call changes to the registered policy. Most fields only tighten it;
@@ -312,6 +329,7 @@ impl fmt::Debug for FrozenSource {
 pub struct PolicyDeclaration {
     document: v1::PolicyDocumentV1,
     document_hash: String,
+    builtin: bool,
     #[cfg(windows)]
     source: Option<FrozenSource>,
 }
@@ -335,7 +353,19 @@ impl PolicyDeclaration {
                 .then(|| FrozenSource(source.into())),
             document,
             document_hash,
+            builtin: false,
         })
+    }
+
+    /// Parse a profile selected from the runtime's embedded profile registry.
+    pub fn parse_builtin(name: &str, source: &str) -> Result<Self, PolicyError> {
+        let mut declaration = Self::parse(source)?;
+        declaration.builtin = match name {
+            "default" => source == DEFAULT_SELECTOR_SOURCE,
+            DEFAULT_PROFILE => source == DEFAULT_PROFILE_SOURCE,
+            _ => false,
+        };
+        Ok(declaration)
     }
 
     pub fn document(&self) -> &v1::PolicyDocumentV1 {
@@ -483,8 +513,17 @@ impl PolicyCompiler {
         project_source: Option<&str>,
         cli_source: Option<&str>,
     ) -> Result<PolicySnapshot, PolicyError> {
-        let source = self.load(selector)?;
-        self.compile_source_with_overrides(selector, &source, context, project_source, cli_source)
+        if project_source.is_some() || cli_source.is_some() {
+            return Err(invalid("v1 accepts a single complete trusted policy"));
+        }
+        let declaration = self.load(selector)?;
+        self.prepare(
+            selector,
+            &declaration,
+            context,
+            0,
+            &JobRestrictions::default(),
+        )
     }
 
     pub fn compile_source(

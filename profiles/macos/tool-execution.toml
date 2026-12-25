@@ -23,12 +23,25 @@ working_directory = "${WORKSPACE}"
 
 [identity.environment]
 TMPDIR = "${SANDBOX_TMP}"
+CARGO_HOME = "${SANDBOX_TMP}/cargo"
+npm_config_cache = "${SANDBOX_TMP}/npm-cache"
+npm_config_store_dir = "${SANDBOX_TMP}/pnpm-store"
+PIP_CACHE_DIR = "${SANDBOX_TMP}/pip-cache"
 HOME = "${SANDBOX_TMP}"
 PATH = "/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 [filesystem]
 read_only = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/share", "/System/Library"]
-read_only_if_exists = ["/opt/homebrew", "/usr/local", "/Library/Developer/CommandLineTools"]
+read_only_if_exists = [
+    "/opt/homebrew",
+    "/usr/local",
+    "/Library/Developer/CommandLineTools",
+    # macOS dispatches /bin/sh through the system shell selector.
+    "/private/var/select",
+    # LibreSSL consumers such as Cargo read the system configuration and CA bundle.
+    "/private/etc/ssl/openssl.cnf",
+    "/private/etc/ssl/cert.pem",
+]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 

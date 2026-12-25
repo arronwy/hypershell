@@ -104,6 +104,22 @@ Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端�
 
 Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
 
+
+### 默认开发策略
+
+Linux、macOS 和 Windows MXC 的内置开发策略会把通过验证的宿主工具安装路径加入任务 `PATH`。
+工作区和任务临时目录可写，仍受策略的只读和拒绝规则约束。策略也可**原地复用**宿主上已存在且通过验证的 npm、pnpm 和 pip
+缓存目录。对共享缓存的修改会保留在宿主上，并可能影响其他任务。缓存不存在或未通过校验时使用
+任务临时目录。Linux 可共享 Cargo registry 及其锁，Git、配置和凭据仍留在任务私有 Cargo
+目录。MXC 仅在宿主 Cargo 配置文件不存在且缓存通过验证时复用 registry 和缓存管理文件。
+macOS 使用私有 Cargo 目录。自动授权只覆盖指定目录和文件，宿主主目录、无关数据和凭据文件
+均不在其范围内。用户策略和显式策略文件使用各自声明的授权。
+
+Windows MXC 使用从调用者身份取得的可信 Local AppData 位置来配置容器临时目录。该位置本身
+不会产生文件访问授权。商店版 PowerShell 等 MSIX 应用仍可能在部分 MXC 宿主上启动失败。
+Legacy 使用独立 worker，默认临时目录和缓存均为任务私有。如需持久化 Legacy 缓存，请在受信
+策略中显式授权缓存目录，并配置工具使用该目录。见 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state)。
+
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 
 Windows 默认离线，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。

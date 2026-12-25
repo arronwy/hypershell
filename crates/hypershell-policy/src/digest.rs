@@ -114,7 +114,7 @@ mod tests {
                 "919554d80b700ec3954f66de3eb66349c52b632e71a98d3b42b6e02941c3d537",
             ),
             (
-                include_str!("../../../profiles/macos/tool-execution.toml"),
+                include_str!("../tests/fixtures/macos-archived.toml"),
                 "f9f005d50b25fadedd28821f10e87f5b57e65a5cc9a4b43f0c1797ad74da8816",
             ),
             (
@@ -124,7 +124,34 @@ mod tests {
         ] {
             let mut table: toml::Table = source.parse().unwrap();
             table.remove("exec_rules");
-            if table["runtime"]["backend"].as_str() == Some("windows.mxc") {
+            // Undo changes made to the live templates after the archived digests.
+            let backend = table["runtime"]["backend"].as_str().unwrap().to_owned();
+            let env = table["identity"]["environment"].as_table_mut().unwrap();
+            for key in [
+                "CARGO_HOME",
+                "npm_config_cache",
+                "npm_config_store_dir",
+                "PIP_CACHE_DIR",
+            ] {
+                env.remove(key);
+            }
+            match backend.as_str() {
+                "linux.process" => {
+                    env.remove("HOME");
+                    table["execution"]
+                        .as_table_mut()
+                        .unwrap()
+                        .remove("script_launch");
+                }
+                "windows.mxc" => {
+                    env.remove("HOME");
+                    env.remove("USERPROFILE");
+                    env.remove("TMPDIR");
+                    env.insert("PATHEXT".into(), toml::Value::String(".EXE".into()));
+                }
+                _ => {}
+            }
+            if backend == "windows.mxc" {
                 let current_without_rules =
                     PolicyDocumentV1::parse(&toml::to_string(&table).unwrap()).unwrap();
                 assert_ne!(

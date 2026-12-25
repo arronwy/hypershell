@@ -18,6 +18,7 @@ use hypershell_core::{
         EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
+    policy::ExecRuleSource,
     policy::v1::{
         WINDOWS_LEGACY_BACKEND, WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL,
         WINDOWS_LEGACY_WORKSPACE_CONTROL,
@@ -347,6 +348,42 @@ fn validate_optional_writable_file(path: &Path) -> Result<(), ExecutionError> {
     Ok(())
 }
 
+fn launch_argv(job: &JobSpec, cwd: &Path) -> Result<Vec<String>, ExecutionError> {
+    let mut argv = job
+        .argv
+        .iter()
+        .map(|arg| text(arg))
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(program) = job.argv.first().map(Path::new) else {
+        return Ok(argv);
+    };
+    // CreateProcessW resolves a relative image before applying the child's cwd.
+    // Bare names keep the native PATH lookup.
+    if program.has_root()
+        || matches!(program.components().next(), Some(Component::Prefix(_)))
+        || program.components().count() < 2
+    {
+        return Ok(argv);
+    }
+    let path = std::path::absolute(cwd.join(program))?;
+    let path = local_path("relative executable", &path, false)?;
+    if let Some(rules) = &job.snapshot.declaration().exec_rules {
+        // The core checked the submitted spelling. Also check the absolute
+        // spelling, including DOS form when cwd uses a verbatim drive path.
+        let mut resolved = job.argv.clone();
+        for spelling in std::iter::once(path.as_str()).chain(path.strip_prefix(r"\\?\")) {
+            resolved[0] = spelling.into();
+            if let ExecRuleSource::Deny(index) = rules.evaluate(&resolved).source {
+                return Err(ExecutionError::CommandPermissionDenied {
+                    rule_index: Some(index),
+                });
+            }
+        }
+    }
+    argv[0] = path;
+    Ok(argv)
+}
+
 // MXC can let a more specific grant override a deny on its parent.
 struct GrantFilter<'a> {
     glob_roots: &'a BTreeSet<PathBuf>,
@@ -532,6 +569,9 @@ impl WindowsBackend {
         {
             env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
         }
+        if let std::collections::btree_map::Entry::Vacant(entry) = env.entry("COMSPEC".into()) {
+            entry.insert(text(crate::system_command_interpreter()?.as_os_str())?);
+        }
         let fs = job.snapshot.fs();
         let mut deny = fs
             .deny()
@@ -585,6 +625,8 @@ impl WindowsBackend {
                 "MXC terminal requires argv and live input".into(),
             ));
         }
+        let cwd = job.cwd.as_deref().unwrap_or(&task.cwd);
+        let argv = launch_argv(job, cwd)?;
         let mut request = LaunchRequest {
             terminal: job.interactive_stdio,
             ingress: declaration
@@ -592,12 +634,8 @@ impl WindowsBackend {
                 .as_ref()
                 .is_none_or(|n| n.allows_ingress()),
             network,
-            argv: job
-                .argv
-                .iter()
-                .map(|arg| text(arg))
-                .collect::<Result<_, _>>()?,
-            cwd: local_path("cwd", job.cwd.as_deref().unwrap_or(&task.cwd), true)?,
+            argv,
+            cwd: local_path("cwd", cwd, true)?,
             environment: env.into_iter().collect(),
             read_only: grants.paths(fs.readonly(), false)?,
             read_write: grants.paths(fs.writable(), true)?,

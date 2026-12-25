@@ -8,17 +8,14 @@ use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
     v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicyError, PolicySnapshot, DEFAULT_PROFILE,
+    PolicyError, PolicySnapshot, DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE, DEFAULT_SELECTOR_SOURCE,
 };
 use serde::Serialize;
 
 #[cfg(target_os = "linux")]
 pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", include_str!("../../../profiles/default.toml")),
-    (
-        DEFAULT_PROFILE,
-        include_str!("../../../profiles/python-code.toml"),
-    ),
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
     (
         "agent-base",
         include_str!("../../../profiles/agent-base.toml"),
@@ -37,8 +34,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
 
 #[cfg(windows)]
 pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", WINDOWS_PROFILE),
-    (DEFAULT_PROFILE, WINDOWS_PROFILE),
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
     (
         "windows-network-host",
         include_str!("../../../profiles/windows/network-host.toml"),
@@ -53,19 +50,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-#[cfg(windows)]
-const WINDOWS_PROFILE: &str = include_str!("../../../profiles/windows/tool-execution.toml");
-
 #[cfg(target_os = "macos")]
 pub const BUILTINS: &[(&str, &str)] = &[
-    (
-        "default",
-        include_str!("../../../profiles/macos/tool-execution.toml"),
-    ),
-    (
-        DEFAULT_PROFILE,
-        include_str!("../../../profiles/macos/tool-execution.toml"),
-    ),
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
 ];
 
 #[derive(Default)]
@@ -284,8 +272,12 @@ pub fn prepare(
 ) -> Result<PolicySnapshot, Error> {
     let (mut compiler, context) = setup(options)?;
     let selector = selector.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
-    let (name, source, _) = source(selector)?;
-    let declaration = PolicyDeclaration::parse(&source)?;
+    let (name, source, origin) = source(selector)?;
+    let declaration = if origin == "builtin" {
+        PolicyDeclaration::parse_builtin(&name, &source)?
+    } else {
+        PolicyDeclaration::parse(&source)?
+    };
     let generation = if register {
         compiler.next_registration()?
     } else {

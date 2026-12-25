@@ -105,6 +105,12 @@ create those directories as the caller before launching. Other jobs retain
 the private scratch defaults. These settings do not grant additional file
 access or bypass the broker's workspace and ACL checks.
 
+npm, pnpm, pip and Cargo use per-task scratch caches by default. To share
+a persistent cache, add a separate writable cache directory to the trusted
+profile and set the tool's cache variable in `[identity.environment]`.
+External writable roots remain subject to the broker's caller ownership,
+same-volume and ACL checks.
+
 ### Wall time
 
 The built-in `windows-legacy` profile uses a 120-second wall time. To
@@ -192,10 +198,11 @@ another logon type or an unsandboxed run.
    Each job pins the caller-selected workspace and executable from the
    volume root. The workspace must be owned by the authenticated caller.
    Keep normal caller-only inherited access for private files and directory
-   traversal for the worker where needed by Windows tools. The exact Windows
-   PowerShell executable in System32 may have servicing hard links; the
-   launcher still verifies its file identity and pins its path. Workspace
-   files subject to ACL changes must remain single-linked.
+   traversal for the worker where needed by Windows tools. The launcher pins
+   verified Windows system images, including images with servicing hard links.
+   Workspace files subject to ACL changes must remain single-linked. Worker
+   outputs with verified in-scope links can be reused without changing the
+   linked objects' ACLs.
 2. The controller opens the account's direct-traffic fence and verifies
    required sandbox controls before allowing a child to run. Filesystem
    authorization must cover both normal and restricting SID checks and give

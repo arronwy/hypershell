@@ -171,10 +171,6 @@ fn agent_profile_grants_both_agent_root_and_the_launch_directory() {
     let source = fs::read_to_string(&fixture.policy)
         .unwrap()
         .replace(
-            "process_model = \"fresh\"",
-            "process_model = \"fresh\"\nscript_launch = \"interpret\"",
-        )
-        .replace(
             "read_write = [\"${WORKSPACE}\", \"${SANDBOX_TMP}\"]",
             "read_write = [\"PLACEHOLDER_AGENT\", \"${WORKSPACE}\", \"${SANDBOX_TMP}\"]",
         );
@@ -218,11 +214,6 @@ fn policy_interpret_launches_scripts_through_their_interpreter() {
     // [execution] script_launch = "interpret" opts in: a #! script as argv[0]
     // launches through its fd-verified shebang interpreter with the script as
     // an argument, matching a caller-written "/bin/sh SCRIPT".
-    let source = fs::read_to_string(&fixture.policy).unwrap().replace(
-        "process_model = \"fresh\"",
-        "process_model = \"fresh\"\nscript_launch = \"interpret\"",
-    );
-    fs::write(&fixture.policy, source).unwrap();
     let script = fixture.workspace.join("task.sh");
     fs::write(&script, b"#!/bin/sh\necho \"interpreted $1 $2\"\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -234,7 +225,7 @@ fn policy_interpret_launches_scripts_through_their_interpreter() {
         .unwrap();
     code(&output, 0);
     assert_eq!(output.stdout, b"interpreted alpha beta\n");
-    // The default stays fail-closed: the same script without the opt-in is
+    // A custom policy without the opt-in is fail-closed: the same script is
     // still refused at the ScriptPath stage.
     let source = fs::read_to_string(&fixture.policy)
         .unwrap()

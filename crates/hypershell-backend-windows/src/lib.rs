@@ -129,6 +129,28 @@ fn capabilities() -> io::Result<Capabilities> {
 }
 
 #[cfg(windows)]
+fn system_command_interpreter() -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        Foundation::MAX_PATH, System::SystemInformation::GetSystemDirectoryW,
+    };
+
+    let mut buffer = [0; MAX_PATH as usize];
+    // SAFETY: the pointer is writable for the supplied number of UTF-16 code units.
+    let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), MAX_PATH) } as usize;
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size >= buffer.len() {
+        return Err(io::Error::other(
+            "Windows system directory exceeds MAX_PATH",
+        ));
+    }
+    let directory = std::ffi::OsString::from_wide(&buffer[..size]);
+    Ok(std::path::PathBuf::from(directory).join("cmd.exe"))
+}
+
+#[cfg(windows)]
 fn native_request(request: &LaunchRequest) -> io::Result<v1::ContainerRequest> {
     if request.argv.is_empty() || request.environment.is_empty() {
         return Err(io::Error::new(

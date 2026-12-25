@@ -17,23 +17,22 @@ use std::{
 };
 use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, LocalFree, RtlNtStatusToDosError},
+    Foundation::{LocalFree, RtlNtStatusToDosError, ERROR_SUCCESS},
     Security::{
-        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
-        AddAccessDeniedAceEx, AddAce,
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-        GetSecurityDescriptorControl, InitializeAcl, IsValidAcl, IsValidSid,
+        AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce,
+        Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+        GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, InitializeAcl,
+        IsValidAcl, IsValidSid, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
-        SE_DACL_PROTECTED, SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_RELATIVE,
+        SECURITY_DESCRIPTOR_RELATIVE, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
+        SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-        GetFileInformationByHandle, GetFileType, WRITE_DAC, WRITE_OWNER,
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
+        FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        WRITE_DAC, WRITE_OWNER,
     },
 };
 
@@ -88,6 +87,7 @@ impl FileIdentity {
 pub(crate) enum ExactAccess {
     ReadWrite,
     ReadWriteDelete,
+    WorkspaceReadWriteExecuteDelete,
     ReadOnly,
     Deny,
     DirectoryCreate,
@@ -97,7 +97,12 @@ pub(crate) enum ExactAccess {
 
 impl ExactAccess {
     fn allows_delete(self) -> bool {
-        matches!(self, Self::ReadWriteDelete | Self::DirectoryCreateDelete)
+        matches!(
+            self,
+            Self::ReadWriteDelete
+                | Self::WorkspaceReadWriteExecuteDelete
+                | Self::DirectoryCreateDelete
+        )
     }
 
     fn allows_create(self) -> bool {
@@ -323,8 +328,8 @@ pub(crate) fn inspect_owner(file: &File) -> io::Result<Vec<u8>> {
     Ok(Snapshot::of(file, true)?.owner.clone())
 }
 
-pub(crate) fn inspect_workspace_owner(file: &File) -> io::Result<Vec<u8>> {
-    FileIdentity::inspect(file)?;
+/// The caller must first qualify the object's identity on this same handle.
+pub(crate) fn workspace_owner(file: &File) -> io::Result<Vec<u8>> {
     Ok(Snapshot::of(file, false)?.owner.clone())
 }
 
@@ -409,6 +414,10 @@ impl NewAcl {
             ExactAccess::ReadWriteDelete => (
                 DENY_SECURITY_CHANGE,
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            ),
+            ExactAccess::WorkspaceReadWriteExecuteDelete => (
+                DENY_SECURITY_CHANGE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
             ),
             ExactAccess::ReadOnly => (DENY_MUTATION, FILE_GENERIC_READ),
             ExactAccess::Deny => (FILE_ALL_ACCESS, 0),
@@ -952,6 +961,7 @@ fn preflight(
             target.access,
             ExactAccess::ReadWrite
                 | ExactAccess::ReadWriteDelete
+                | ExactAccess::WorkspaceReadWriteExecuteDelete
                 | ExactAccess::DirectoryCreate
                 | ExactAccess::DirectoryCreateDelete
         );
@@ -1198,8 +1208,8 @@ mod tests {
             [1, 2, 3, 4],
         )
         .unwrap();
-        assert!(
-            plan.apply_after(|entries| {
+        assert!(plan
+            .apply_after(|entries| {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(
                     Snapshot::of(&open(&path), true)?.entries(AclMode::Exact)?,
@@ -1207,8 +1217,7 @@ mod tests {
                 );
                 Err(io::Error::other("fixture failed to persist"))
             })
-            .is_err()
-        );
+            .is_err());
         assert_eq!(
             Snapshot::of(&open(&path), true)
                 .unwrap()

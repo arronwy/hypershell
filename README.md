@@ -103,6 +103,31 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
+
+### Default development profiles
+
+The built-in development profiles on Linux, macOS and Windows MXC admit
+validated tool installation paths from the host into the task's `PATH`.
+The workspace and task scratch are writable, subject to the profile's
+read-only and deny rules. The profiles can also reuse
+existing, validated npm, pnpm and pip cache directories **in place**. Changes
+to a shared cache persist on the host and can affect other jobs. Missing or
+ineligible caches use task scratch. Linux can share the Cargo registry and its
+locks while keeping Git, configuration and credentials in the task's private
+Cargo home. MXC shares the registry and cache bookkeeping only when the
+host Cargo configuration files are absent and the cache passes validation.
+macOS uses a private Cargo home. These grants cover specific directories and
+files. The host home, unrelated data and credential files stay outside the
+automatic grants. User profiles and explicit policy files use their declared
+grants.
+
+Windows MXC uses the caller's trusted Local AppData location to provision its
+per-container temporary directories. That location alone grants no file access.
+MSIX applications such as Store PowerShell can still fail to start on some MXC
+hosts. Legacy uses a separate worker with private scratch and caches by default.
+To persist a Legacy cache, explicitly grant its directory and point the tool
+at it in a trusted profile. See [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state).
+
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 
 Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).

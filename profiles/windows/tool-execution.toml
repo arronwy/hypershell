@@ -20,10 +20,17 @@ inherit_environment = ["SystemRoot"]
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
-PATHEXT = ".EXE"
+PATHEXT = ".COM;.EXE;.BAT;.CMD"
+HOME = "${SANDBOX_TMP}"
+USERPROFILE = "${SANDBOX_TMP}"
 LOCALAPPDATA = "${SANDBOX_TMP}"
 TEMP = "${SANDBOX_TMP}"
 TMP = "${SANDBOX_TMP}"
+TMPDIR = "${SANDBOX_TMP}"
+CARGO_HOME = "${SANDBOX_TMP}/cargo"
+npm_config_cache = "${SANDBOX_TMP}/npm-cache"
+npm_config_store_dir = "${SANDBOX_TMP}/pnpm-store"
+PIP_CACHE_DIR = "${SANDBOX_TMP}/pip-cache"
 
 [filesystem]
 read_only = []

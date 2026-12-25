@@ -5,6 +5,7 @@ use super::{
 use serde_json::json;
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     hash::{BuildHasher, RandomState},
     path::{Component, Path},
@@ -13,10 +14,10 @@ use std::{
 const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
 
 impl PolicyCompiler {
-    pub(crate) fn load(&self, name: &str) -> Result<String, PolicyError> {
+    pub(crate) fn load(&self, name: &str) -> Result<PolicyDeclaration, PolicyError> {
         validate_profile_name(name).map_err(invalid)?;
         if let Some(text) = self.builtins.get(name) {
-            return Ok(text.clone());
+            return PolicyDeclaration::parse_builtin(name, text);
         }
         let directory = self
             .user_dir
@@ -27,7 +28,8 @@ impl PolicyCompiler {
         if !path.starts_with(&root) {
             return Err(invalid("user profile symlink escapes its registry"));
         }
-        fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })
+        let text = fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })?;
+        PolicyDeclaration::parse(&text)
     }
 
     /// A successful registration freezes the declaration and receives an
@@ -101,12 +103,23 @@ impl PolicyCompiler {
             None => TaskDirectory::Expression(&document.identity.working_directory),
         };
         let bindings = Bindings::for_task(document, context, &cwd)?;
-        let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref())?;
+        let development = if declaration.builtin {
+            development::DevelopmentEnvironment::for_default(document, &self.environment)
+        } else {
+            development::DevelopmentEnvironment::default()
+        };
+        let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref(), &development)?;
         let cwd = match cwd {
             TaskDirectory::Literal(path) => path.to_owned(),
             TaskDirectory::Expression(text) => bindings.path(text)?,
         };
-        let task = self.compile_task(document, &bindings, cwd)?;
+        let mut task = self.compile_task(document, &bindings, cwd, development.environment)?;
+        task.cargo_cache_source = development.cargo_cache_source.filter(|root| {
+            ["registry", ".package-cache", ".package-cache-mutate"]
+                .iter()
+                .all(|name| fs.writable().contains(&root.join(name)))
+                && fs.writable().contains(&bindings.scratch)
+        });
         Ok(PolicySnapshot {
             schema: document.version,
             generation,
@@ -143,6 +156,7 @@ impl PolicyCompiler {
         document: &PolicyDocumentV1,
         bindings: &Bindings<'_>,
         cwd: PathBuf,
+        mut environment: BTreeMap<OsString, OsString>,
     ) -> Result<TaskPolicy, PolicyError> {
         let isolation = &document.isolation;
         let identity = &document.identity;
@@ -167,11 +181,11 @@ impl PolicyCompiler {
         } else {
             self.environment.clone()
         };
-        let environment = identity
-            .environment
-            .iter()
-            .map(|(key, text)| Ok((OsString::from(key), bindings.environment(text)?)))
-            .collect::<Result<_, PolicyError>>()?;
+        for (key, text) in &identity.environment {
+            if !environment.contains_key(OsStr::new(key)) {
+                environment.insert(OsString::from(key), bindings.environment(text)?);
+            }
+        }
         Ok(TaskPolicy {
             cwd,
             inherited_environment,
@@ -182,6 +196,7 @@ impl PolicyCompiler {
             uts_private: isolation.hostname_scope == "private",
             hostname: isolation.hostname.clone(),
             interpret_scripts: document.execution.script_launch == "interpret",
+            cargo_cache_source: None,
         })
     }
 }
@@ -270,6 +285,7 @@ fn compile_filesystem(
     document: &PolicyDocumentV1,
     bindings: &Bindings<'_>,
     job: Option<&JobFilesystemRestrictions>,
+    development: &development::DevelopmentEnvironment,
 ) -> Result<FsPolicy, PolicyError> {
     let fields = &document.filesystem;
     let backend = document.runtime.backend.as_str();
@@ -322,7 +338,10 @@ fn compile_filesystem(
         &fields.read_only_if_exists,
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
-    let mut optional_writable = BTreeSet::new();
+    readonly.extend(development.read_only.iter().cloned());
+    writable.extend(development.read_write.iter().cloned());
+    let mut optional_writable = development.writable_files.clone();
+    writable.extend(optional_writable.iter().cloned());
     for path in expand(
         "filesystem.read_write_files_if_exists",
         &fields.read_write_files_if_exists,
@@ -595,7 +614,11 @@ fn compile_filesystem(
     let writable = verify(writable)?;
     // Use the launcher identity, never HOME supplied by the job. Check the
     // final grants so profile paths and per-job additions have the same bound.
-    let home = account_home()?
+    let home = account_home()?;
+    #[cfg(unix)]
+    #[allow(deprecated)]
+    let home = home.or_else(std::env::home_dir);
+    let home = home
         .filter(|path| path.is_absolute())
         .map(|path| physical_location(&path))
         .transpose()?;
@@ -804,7 +827,7 @@ fn resolve_denies(
                 Ok(_) if root_access => {
                     return Err(unsupported(format!(
                         "filesystem.deny expects a regular file or directory: {declared:?}"
-                    )))
+                    )));
                 }
                 Ok(_) => {
                     return Err(unsupported(format!(
@@ -1098,7 +1121,7 @@ fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
 // A launcher can override HOME for config discovery. Protect the actual
 // account directory even when the job uses a separate configuration tree.
 #[cfg(unix)]
-fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+pub(super) fn account_home() -> Result<Option<PathBuf>, PolicyError> {
     use std::{ffi::CStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, ptr};
     let mut entry = MaybeUninit::<libc::passwd>::uninit();
     let mut result = ptr::null_mut();
@@ -1126,7 +1149,7 @@ fn account_home() -> Result<Option<PathBuf>, PolicyError> {
             )));
         }
         if result.is_null() {
-            return Ok(std::env::home_dir());
+            return Ok(None);
         }
         // SAFETY: result is a successful lookup in entry backed by buf.
         let dir = unsafe { (*result).pw_dir };
@@ -1140,16 +1163,20 @@ fn account_home() -> Result<Option<PathBuf>, PolicyError> {
 }
 
 #[cfg(windows)]
-fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+pub(super) fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_known_folder(
+    folder: &windows_sys::core::GUID,
+) -> Result<Option<PathBuf>, PolicyError> {
     use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
-    use windows_sys::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath},
-    };
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
     let mut raw = null_mut();
     // SAFETY: the OS writes an allocated, NUL-terminated profile path for
     // the current account. No job environment is involved.
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Profile, 0, null_mut(), &mut raw) };
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, null_mut(), &mut raw) };
     if hr < 0 || raw.is_null() {
         if !raw.is_null() {
             unsafe { CoTaskMemFree(raw.cast()) };
@@ -1171,7 +1198,7 @@ fn account_home() -> Result<Option<PathBuf>, PolicyError> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+pub(super) fn account_home() -> Result<Option<PathBuf>, PolicyError> {
     Ok(std::env::home_dir())
 }
 
@@ -1196,6 +1223,32 @@ fn unsupported(message: impl Into<String>) -> PolicyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_selected_embedded_defaults_activate_development_grants() {
+        for (name, source) in [
+            ("default", DEFAULT_SELECTOR_SOURCE),
+            (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+        ] {
+            assert!(
+                PolicyDeclaration::parse_builtin(name, source)
+                    .unwrap()
+                    .builtin
+            );
+            assert!(!PolicyDeclaration::parse(source).unwrap().builtin);
+            assert!(
+                !PolicyDeclaration::parse_builtin("custom", source)
+                    .unwrap()
+                    .builtin
+            );
+            let modified = format!("{source}\n# user copy");
+            assert!(
+                !PolicyDeclaration::parse_builtin(name, &modified)
+                    .unwrap()
+                    .builtin
+            );
+        }
+    }
 
     const MXC: &str = include_str!("../../../../profiles/windows/tool-execution.toml");
 

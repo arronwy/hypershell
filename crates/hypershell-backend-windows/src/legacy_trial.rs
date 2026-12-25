@@ -206,8 +206,13 @@ pub(crate) fn request(
     let restrictions =
         serde_json::to_vec(job.snapshot.job_restrictions()).map_err(io::Error::other)?;
     let resources = crate::job::resolve_limits(job.resources).map_err(io::Error::other)?;
+    let resolved_image = crate::legacy_file_plan::resolve_job_image_alias(Path::new(image))?;
     let request = RunV2 {
         program: string(image)?,
+        resolved_image: resolved_image
+            .as_deref()
+            .map(|p| string(p.as_os_str()))
+            .transpose()?,
         submitted_program: (program != image).then(|| string(program)).transpose()?,
         args: args.iter().map(|s| string(s)).collect::<io::Result<_>>()?,
         max_memory_bytes: Some(resources.max_memory_bytes),
@@ -620,6 +625,22 @@ fn plan_exact(
             "Legacy workspace does not match the installed plan",
         ));
     }
+    for (path, target) in &plan.junctions {
+        let root = std::iter::once(workspace)
+            .chain(extra_roots)
+            .find(|root| local_path_within(path, &root.object.path).unwrap_or(false))
+            .ok_or_else(|| refused("Legacy junction is outside the admitted root"))?;
+        for protected in plan.read_only.iter().chain(&plan.absent_optional) {
+            if local_path_within(path, protected)?
+                || local_path_within(protected, path)?
+                || local_path_within(target, protected)?
+                || local_path_within(protected, target)?
+            {
+                return Err(refused("Legacy junction overlaps a protected path"));
+            }
+        }
+        crate::legacy_file_plan::verify_workspace_junction(path, target, root, sid)?;
+    }
     let mut saw_root = false;
     for object in &plan.workspace_objects {
         let admitted = std::iter::once(workspace)
@@ -644,6 +665,9 @@ fn plan_exact(
             (true, false) if is_root || protected_descendant => ExactAccess::DirectoryCreate,
             (true, false) => ExactAccess::DirectoryCreateDelete,
             (false, true) => ExactAccess::ReadOnly,
+            (false, false) if admitted.identity == workspace.object.identity => {
+                ExactAccess::WorkspaceReadWriteExecuteDelete
+            }
             (false, false) => ExactAccess::ReadWriteDelete,
         };
         let expected = legacy_acl::FileIdentity {
@@ -656,12 +680,24 @@ fn plan_exact(
             object.directory,
             &admitted.path,
             admitted.identity,
-            READ_CONTROL | WRITE_DAC,
+            if object.links > 1 && !object.directory {
+                READ_CONTROL
+            } else {
+                READ_CONTROL | WRITE_DAC
+            },
+            object,
         )?;
-        if legacy_acl::FileIdentity::inspect(&file)? != expected {
-            return Err(refused("Legacy trial object changed after policy compile"));
+        let owner = legacy_acl::workspace_owner(&file)?;
+        if !object.directory && object.links > 1 {
+            // The scoped open already matched identity and counted aliases.
+            // Never change the DACL of a shared worker output.
+            if readonly || owner != sid {
+                return Err(refused(
+                    "Legacy hard-linked files must be writable worker-owned outputs",
+                ));
+            }
+            continue;
         }
-        let owner = legacy_acl::inspect_workspace_owner(&file)?;
         if !is_root && !readonly && owner == sid {
             // Existing task-owned artifacts keep their own DACL.
             continue;
@@ -725,6 +761,30 @@ impl LeasePolicy {
             absent: fs.missing_readonly_if_exists().to_vec(),
         }
     }
+
+    fn can_share(&self, candidate: &Self) -> bool {
+        if self == candidate {
+            return true;
+        }
+        // The active lease holds exact handles to its formerly absent
+        // reservations. A new compile may see them as existing optional
+        // read-only directories, but they are the same protection.
+        self.document_hash == candidate.document_hash
+            && self.restrictions == candidate.restrictions
+            && self.writable == candidate.writable
+            && self.readonly.iter().eq(candidate
+                .readonly
+                .iter()
+                .filter(|path| !self.absent.contains(path)))
+            && candidate
+                .absent
+                .iter()
+                .all(|path| self.absent.contains(path))
+            && self
+                .absent
+                .iter()
+                .all(|path| candidate.absent.contains(path) || candidate.readonly.contains(path))
+    }
 }
 
 struct ActiveWorkspace<'a> {
@@ -762,22 +822,76 @@ impl AuthorizedRun {
         if rules.is_some_and(|r| r.evaluate(&argv).action == ExecAction::Deny) {
             return Err(denied());
         }
+        if let (Some(rules), Some(resolved)) = (rules, &request.resolved_image) {
+            let original = std::mem::replace(&mut argv[0], resolved.into());
+            if rules.evaluate(&argv).action == ExecAction::Deny {
+                return Err(denied());
+            }
+            argv[0] = original;
+        }
         Ok(argv)
     }
 
     fn open(
         request: &RunV2,
         caller: &[u8; 28],
+        worker: &[u8; 28],
         declaration: &PolicyDeclaration,
     ) -> io::Result<Self> {
         let argv = Self::checked_argv(request, declaration)?;
         let workspace = pin_job_workspace(Path::new(&request.workspace), caller)?;
-        let program = pin_job_image(Path::new(&request.program))?;
+        let image = request.resolved_image.as_ref().unwrap_or(&request.program);
+        let path = Path::new(image);
+        let program = match pin_job_image(path) {
+            Ok(program) => program,
+            Err(error) => {
+                crate::legacy_file_plan::pin_worker_output_image(path, &workspace, worker)?
+                    .ok_or(error)?
+            }
+        };
         Ok(Self {
             program,
             workspace,
             argv,
         })
+    }
+
+    fn has_linked_workspace_image(&self) -> io::Result<bool> {
+        Ok(self.program.object.links > 1
+            && crate::legacy_file_plan::local_path_within(
+                &self.program.object.path,
+                &self.workspace.object.path,
+            )?)
+    }
+
+    fn verify_linked_image(&self, plan: &LegacyFilePlan) -> io::Result<()> {
+        use crate::legacy_file_plan::{local_path_within, same_local_path};
+
+        if !self.has_linked_workspace_image()? {
+            return Ok(());
+        }
+        let image = &self.program.object;
+        let mut found = false;
+        for alias in plan
+            .workspace_objects
+            .iter()
+            .filter(|object| object.identity == image.identity)
+        {
+            found |= alias.links == image.links && same_local_path(&alias.path, &image.path)?;
+            for protected in &plan.read_only {
+                if local_path_within(&alias.path, protected)? {
+                    return Err(refused(
+                        "Legacy linked executable overlaps a protected path",
+                    ));
+                }
+            }
+        }
+        if !found {
+            return Err(refused(
+                "Legacy linked executable escaped the compiled plan",
+            ));
+        }
+        Ok(())
     }
 
     fn launch<'a>(
@@ -911,8 +1025,24 @@ impl<'a> TrialCoordinator<'a> {
                         &receipt.workspace.object.path,
                     )
                     .unwrap_or(false)
-                    && active.policy == policy
+                    && active.policy.can_share(&policy)
                 {
+                    let verify = (|| -> io::Result<()> {
+                        // An existing ACL lease has no fresh file plan. A
+                        // linked image must still qualify against the current
+                        // workspace and its protected paths.
+                        if receipt.has_linked_workspace_image()? {
+                            let plan = crate::legacy_file_plan::plan(snapshot)
+                                .map_err(io::Error::other)?;
+                            receipt.verify_linked_image(&plan)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = verify {
+                        state.tickets.retain(|waiting| *waiting != ticket);
+                        self.changed.notify_all();
+                        return Err(TrialFailure::Other(error, begin.elapsed()));
+                    }
                     active.jobs += 1;
                     state.tickets.retain(|waiting| *waiting != ticket);
                     self.changed.notify_all();
@@ -948,6 +1078,7 @@ impl<'a> TrialCoordinator<'a> {
         self.installed.recover_before_run(peer)?;
         let install = self.installed.scratch_parent()?;
         let plan = crate::legacy_file_plan::plan(snapshot).map_err(io::Error::other)?;
+        receipt.verify_linked_image(&plan)?;
         let caller = self.installed.bound_caller_sid();
         let root = receipt.workspace.object.path.as_path();
         let workspace_id = receipt.workspace.object.identity;
@@ -1012,10 +1143,13 @@ impl<'a> TrialCoordinator<'a> {
                 return Err(error);
             }
         };
+        let mut policy = LeasePolicy::new(snapshot);
+        policy.readonly = plan.read_only;
+        policy.absent = plan.absent_optional;
         Ok(ActiveWorkspace {
             identity: workspace_id,
             root: root.to_owned(),
-            policy: LeasePolicy::new(snapshot),
+            policy,
             lease,
             namespace,
             _roots: extra_roots,
@@ -1099,8 +1233,12 @@ impl<'a> TrialCoordinator<'a> {
         }
         let job_restrictions = serde_json::from_slice(&restrictions)
             .map_err(|_| refused("Legacy job restrictions are not valid JSON"))?;
-        let receipt =
-            AuthorizedRun::open(request, &self.installed.bound_caller_sid(), &declaration)?;
+        let receipt = AuthorizedRun::open(
+            request,
+            &self.installed.bound_caller_sid(),
+            &crate::legacy_identity::pinned_sid(self.installed.worker_sid())?,
+            &declaration,
+        )?;
         let program = &receipt.program.object.path;
         let workspace = &receipt.workspace.object.path;
         crate::legacy_access::caller_may_launch(
@@ -1114,7 +1252,7 @@ impl<'a> TrialCoordinator<'a> {
                 &declaration,
                 &CompileContext {
                     workspace: workspace.clone(),
-                    job_scratch: self.installed.scratch_parent()?.to_owned(),
+                    job_scratch: crate::legacy_installation::program_data()?,
                     agent_root: PathBuf::from(&request.agent_root),
                     uid: 0,
                 },
@@ -1171,15 +1309,41 @@ impl<'a> TrialCoordinator<'a> {
                     scratch.path(),
                     snapshot.job_scratch_root(),
                 )?;
-                if let Some(git_root) = discover_git_root(program)? {
-                    legacy_launch::add_git_environment(
-                        &mut environment,
-                        Path::new(&system),
-                        &git_root,
-                        program,
-                        workspace,
-                    )?;
+                if !environment
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("ComSpec"))
+                {
+                    environment.push((
+                        "ComSpec".into(),
+                        crate::system_command_interpreter()?.into_os_string(),
+                    ));
                 }
+                for (key, leaf) in [
+                    ("CARGO_HOME", "cargo"),
+                    ("npm_config_cache", "npm-cache"),
+                    ("npm_config_store_dir", "pnpm-store"),
+                    ("PIP_CACHE_DIR", "pip-cache"),
+                ] {
+                    // An explicitly authorized external cache can supply a
+                    // profile value. Never infer one from the service account.
+                    if !environment
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(key))
+                    {
+                        environment.push((
+                            key.into(),
+                            legacy_launch::environment_path(&scratch.path().join(leaf))?,
+                        ));
+                    }
+                }
+                let git_root = discover_git_root(program)?;
+                legacy_launch::add_command_environment(
+                    &mut environment,
+                    Path::new(&system),
+                    program,
+                    workspace,
+                    git_root.as_deref(),
+                )?;
                 crate::legacy_access::worker_may_launch(token.as_handle(), program, workspace)?;
                 let limits = TrialLimits::from_snapshot(
                     &snapshot,
@@ -1277,16 +1441,38 @@ fn merge_profile_environment(
                 if same_private_root(value, scratch, scratch_root) {
                     continue;
                 }
-                if !crate::legacy_file_plan::local_path_within(Path::new(value), snapshot.workspace_root())? {
-                    return Err(refused("Legacy directory override requires a workspace-local path"));
+                if !crate::legacy_file_plan::local_path_within(
+                    Path::new(value),
+                    snapshot.workspace_root(),
+                )? {
+                    return Err(refused(
+                        "Legacy directory override requires a workspace-local path",
+                    ));
                 }
-                if let Some((_, current)) = values.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(key)) {
+                if let Some((_, current)) = values
+                    .iter_mut()
+                    .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+                {
                     *current = legacy_launch::environment_path(Path::new(value))?;
                 }
                 continue;
             }
-            "SYSTEMROOT" | "PATH" | "PATHEXT" => {
-                return Err(refused("Legacy profile environment conflicts with a reserved system key"));
+            "PATH" => {
+                // PATH changes lookup only. The worker token and exact ACL plan
+                // continue to enforce access to every selected image.
+                let paths = std::env::split_paths(value)
+                    .map(|path| legacy_launch::environment_path(&path))
+                    .collect::<io::Result<Vec<_>>>()?;
+                values.push((
+                    key.clone(),
+                    std::env::join_paths(paths).map_err(io::Error::other)?,
+                ));
+                continue;
+            }
+            "SYSTEMROOT" => {
+                return Err(refused(
+                    "Legacy profile environment conflicts with a reserved system key",
+                ));
             }
             _ => {}
         }
@@ -1449,6 +1635,29 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
     }
 
     #[test]
+    fn broker_applies_command_denials_to_both_directory_link_paths() {
+        let source = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let (base, _) = source.split_once("[exec_rules]").unwrap();
+        let policy = format!(
+            r#"{base}[exec_rules]
+default = "allow"
+denylist = [['C:\fixture\payload.exe', "alias"], ['D:\tools\payload.exe', "target"]]
+"#
+        );
+        let declaration = PolicyDeclaration::parse(&policy).unwrap();
+        let mut request = crate::legacy_run_request::test_request();
+        request.submitted_program = Some("payload".into());
+        request.resolved_image = Some(r"D:\tools\payload.exe".into());
+        for argument in ["ok", "alias", "target"] {
+            request.args = vec![argument.into()];
+            assert_eq!(
+                AuthorizedRun::checked_argv(&request, &declaration).is_ok(),
+                argument == "ok"
+            );
+        }
+    }
+
+    #[test]
     fn inspection_allows_unlimited_output_without_relaxing_execution() {
         use crate::backend::WindowsLegacyBackend;
         use hypershell_core::{
@@ -1597,6 +1806,12 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
         let another = compile(source);
         assert_ne!(snapshot.job_scratch_root(), another.job_scratch_root());
         assert_eq!(LeasePolicy::new(&snapshot), LeasePolicy::new(&another));
+        let reservation = workspace.join(".agents");
+        std::fs::create_dir(&reservation).unwrap();
+        let observes_reservation = LeasePolicy::new(&compile(source));
+        assert_ne!(LeasePolicy::new(&snapshot), observes_reservation);
+        assert!(LeasePolicy::new(&snapshot).can_share(&observes_reservation));
+        std::fs::remove_dir(reservation).unwrap();
         let task = root.join("task-fixture");
         std::fs::create_dir_all(&task).unwrap();
         let system = std::env::var_os("SystemRoot").unwrap();
@@ -1617,19 +1832,39 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
         assert_eq!(temp, task);
         let state = workspace.join("state");
         std::fs::create_dir_all(&state).unwrap();
-        let host = source.replace("[identity.environment]", "[identity.environment]\nHOME = \"${WORKSPACE}/state\"");
+        let host = source.replace(
+            "[identity.environment]",
+            "[identity.environment]\nHOME = \"${WORKSPACE}/state\"",
+        );
         let (before, after) = host.split_once("[network]").unwrap();
         let after = after.split_once("[resources]").unwrap().1;
-        let host = format!("{before}[resources]{after}").replace(", \"windows.legacy.direct_network\"", "");
+        let host = format!("{before}[resources]{after}")
+            .replace(", \"windows.legacy.direct_network\"", "");
         let host_snapshot = compile(&host);
         assert!(host_snapshot.declaration().legacy_host_network());
-        let mut environment = legacy_launch::private_environment(Path::new(&system), &task).unwrap();
-        merge_profile_environment(&mut environment, &host_snapshot, &task, host_snapshot.job_scratch_root()).unwrap();
-        let home = environment.iter().find(|(key, _)| key.eq_ignore_ascii_case("HOME")).unwrap();
+        let mut environment =
+            legacy_launch::private_environment(Path::new(&system), &task).unwrap();
+        merge_profile_environment(
+            &mut environment,
+            &host_snapshot,
+            &task,
+            host_snapshot.job_scratch_root(),
+        )
+        .unwrap();
+        let home = environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("HOME"))
+            .unwrap();
         assert!(crate::legacy_file_plan::same_local_path(Path::new(&home.1), &state).unwrap());
         let invalid = host.replace("${WORKSPACE}/state", r"C:/outside");
         let invalid = compile(&invalid);
-        assert!(merge_profile_environment(&mut environment, &invalid, &task, invalid.job_scratch_root()).is_err());
+        assert!(merge_profile_environment(
+            &mut environment,
+            &invalid,
+            &task,
+            invalid.job_scratch_root()
+        )
+        .is_err());
         let custom = source.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
         let custom = format!("# private-source-marker\n{custom}");
         let enabled = compile(&custom);

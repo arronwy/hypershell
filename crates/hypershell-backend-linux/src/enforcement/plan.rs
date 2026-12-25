@@ -448,6 +448,9 @@ impl LaunchPlan {
         if subject.switched {
             filesystem.set_scratch_owner(subject.uid, subject.gid)?;
         }
+        if let Some(source) = task.cargo_cache_source.as_deref() {
+            filesystem.prepare_cargo_cache(source)?;
+        }
         self.filesystem = Some(filesystem);
         if self.cgroup.is_some() {
             return Err(LaunchError::Unsupported(
@@ -957,7 +960,8 @@ pub(super) fn test_policy_source(readonly: &[&str], writable: &[&str], cwd: &str
                 Some(format!("read_write = {writable:?}"))
             } else if line.starts_with("working_directory = ") {
                 Some(format!("working_directory = {cwd:?}"))
-            } else if line.starts_with("TMPDIR = ") || line.starts_with("read_only_if_exists = ") {
+            } else if line.contains("${SANDBOX_TMP}") || line.starts_with("read_only_if_exists = ")
+            {
                 None
             } else {
                 Some(line.to_owned())

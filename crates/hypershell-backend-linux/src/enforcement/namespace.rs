@@ -244,6 +244,13 @@ impl NamespacePlan {
                     filesystem.validate_readonly_link(path, host_path)?;
                 }
                 let stat = stat_fd(source.as_raw_fd())?;
+                if filesystem.is_cargo_cache_lock(path)
+                    && (stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1)
+                {
+                    return Err(invalid(
+                        "shared Cargo cache lock must be a singly linked file",
+                    ));
+                }
                 let proc_root = path == Path::new("/proc");
                 if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
                     if proc_root {
