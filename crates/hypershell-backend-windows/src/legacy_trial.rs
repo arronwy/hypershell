@@ -856,21 +856,24 @@ impl AuthorizedRun {
         })
     }
 
-    fn has_linked_workspace_image(&self) -> io::Result<bool> {
-        Ok(self.program.object.links > 1
-            && crate::legacy_file_plan::local_path_within(
-                &self.program.object.path,
-                &self.workspace.object.path,
-            )?)
-    }
-
-    fn verify_linked_image(&self, plan: &LegacyFilePlan) -> io::Result<()> {
+    fn verify_linked_image(
+        &self,
+        snapshot: &PolicySnapshot,
+        plan: Option<&LegacyFilePlan>,
+    ) -> io::Result<()> {
         use crate::legacy_file_plan::{local_path_within, same_local_path};
 
-        if !self.has_linked_workspace_image()? {
+        let image = &self.program.object;
+        if image.links <= 1 || !local_path_within(&image.path, &self.workspace.object.path)? {
             return Ok(());
         }
-        let image = &self.program.object;
+        let generated;
+        let plan = if let Some(plan) = plan {
+            plan
+        } else {
+            generated = crate::legacy_file_plan::plan(snapshot).map_err(io::Error::other)?;
+            &generated
+        };
         let mut found = false;
         for alias in plan
             .workspace_objects
@@ -1027,18 +1030,9 @@ impl<'a> TrialCoordinator<'a> {
                     .unwrap_or(false)
                     && active.policy.can_share(&policy)
                 {
-                    let verify = (|| -> io::Result<()> {
-                        // An existing ACL lease has no fresh file plan. A
-                        // linked image must still qualify against the current
-                        // workspace and its protected paths.
-                        if receipt.has_linked_workspace_image()? {
-                            let plan = crate::legacy_file_plan::plan(snapshot)
-                                .map_err(io::Error::other)?;
-                            receipt.verify_linked_image(&plan)?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = verify {
+                    // Existing leases do not carry a fresh file plan. Linked
+                    // images must still qualify against the current workspace.
+                    if let Err(error) = receipt.verify_linked_image(snapshot, None) {
                         state.tickets.retain(|waiting| *waiting != ticket);
                         self.changed.notify_all();
                         return Err(TrialFailure::Other(error, begin.elapsed()));
@@ -1078,7 +1072,7 @@ impl<'a> TrialCoordinator<'a> {
         self.installed.recover_before_run(peer)?;
         let install = self.installed.scratch_parent()?;
         let plan = crate::legacy_file_plan::plan(snapshot).map_err(io::Error::other)?;
-        receipt.verify_linked_image(&plan)?;
+        receipt.verify_linked_image(snapshot, Some(&plan))?;
         let caller = self.installed.bound_caller_sid();
         let root = receipt.workspace.object.path.as_path();
         let workspace_id = receipt.workspace.object.identity;

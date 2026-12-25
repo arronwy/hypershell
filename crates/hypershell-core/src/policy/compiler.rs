@@ -5,7 +5,6 @@ use super::{
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    ffi::OsStr,
     fs,
     hash::{BuildHasher, RandomState},
     path::{Component, Path},
@@ -165,25 +164,18 @@ impl PolicyCompiler {
                 .inherit_environment
                 .iter()
                 .filter_map(|key| {
-                    let key = OsString::from(key);
-                    let value = self.environment.get(&key).or_else(|| {
-                        if cfg!(windows) {
-                            self.environment.iter().find_map(|(name, value)| {
-                                name.eq_ignore_ascii_case(&key).then_some(value)
-                            })
-                        } else {
-                            None
-                        }
-                    })?;
-                    Some((key, value.clone()))
+                    let value = development::host_value(&self.environment, key)?;
+                    Some((OsString::from(key), value.to_owned()))
                 })
                 .collect()
         } else {
             self.environment.clone()
         };
         for (key, text) in &identity.environment {
-            if !environment.contains_key(OsStr::new(key)) {
-                environment.insert(OsString::from(key), bindings.environment(text)?);
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                environment.entry(OsString::from(key))
+            {
+                entry.insert(bindings.environment(text)?);
             }
         }
         Ok(TaskPolicy {

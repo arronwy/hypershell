@@ -30,14 +30,7 @@ impl DevelopmentEnvironment {
         else {
             return Self::default();
         };
-        let local_app_data = system_local_app_data(document, &home);
-        let mut plan = Self::for_home(document, host, &home, &system_roots());
-        if let Some(path) = local_app_data {
-            // PSEC uses this base to provision its per-container AppContainer
-            // profile. Supplying the base does not grant filesystem access.
-            plan.environment.insert("LOCALAPPDATA".into(), path.into());
-        }
-        plan
+        Self::for_home(document, host, &home, &system_roots())
     }
 
     fn for_home(
@@ -57,37 +50,17 @@ impl DevelopmentEnvironment {
             .flat_map(std::env::split_paths);
         let mut paths = Vec::new();
         for path in host_path {
-            if !path.is_absolute()
-                || path.parent().is_none()
-                || paths.contains(&path)
-                || !installs.allows(&path)
-                || path
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-            {
+            if paths.contains(&path) {
                 continue;
             }
-            let Ok(physical) = fs::canonicalize(&path) else {
+            let Some(grant) = installs.grant(&path, home, &real_home) else {
                 continue;
             };
-            if !installs.allows(&physical) || !physical.is_dir() {
-                continue;
-            }
-            paths.push(path.clone());
-            // A version's bin dir and the tree containing its DLLs/libraries
-            // may be separate names. Only grant the version root if bin did
-            // not redirect elsewhere.
-            let grant = installs
-                .version_root(&path)
-                .filter(|_| {
-                    path.strip_prefix(home)
-                        .is_ok_and(|relative| real_home.join(relative) == physical)
-                })
-                .unwrap_or(&path);
             plan.read_only.insert(grant.to_owned());
             if installs.shims.contains(&path) {
                 plan.read_only.extend(installs.shim_targets(&path));
             }
+            paths.push(path);
         }
         for path in fallback.into_iter().flat_map(std::env::split_paths) {
             if !paths.contains(&path) {
@@ -107,6 +80,11 @@ impl DevelopmentEnvironment {
         }
 
         plan.host_caches(home, &real_home, host);
+        #[cfg(windows)]
+        if let Some(path) = system_local_app_data(document, home, &real_home) {
+            // PSEC uses this as its profile base. Setting it grants no file access.
+            plan.environment.insert("LOCALAPPDATA".into(), path.into());
+        }
         plan
     }
 
@@ -243,18 +221,18 @@ fn uses_rustup(paths: &[PathBuf], real_home: &Path) -> bool {
     })
 }
 
-fn host_value<'a>(host: &'a BTreeMap<OsString, OsString>, name: &str) -> Option<&'a OsStr> {
-    host.get(OsStr::new(name))
-        .or_else(|| {
-            cfg!(windows)
-                .then(|| {
-                    host.iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                        .map(|(_, value)| value)
-                })
-                .flatten()
-        })
-        .map(OsString::as_os_str)
+pub(super) fn host_value<'a>(
+    host: &'a BTreeMap<OsString, OsString>,
+    name: impl AsRef<OsStr>,
+) -> Option<&'a OsStr> {
+    let name = name.as_ref();
+    let value = host.get(name);
+    #[cfg(windows)]
+    let value = value.or_else(|| {
+        host.iter()
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+    });
+    value.map(OsString::as_os_str)
 }
 
 fn child_of(path: &Path, root: &Path) -> bool {
@@ -286,7 +264,11 @@ fn system_roots() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn system_local_app_data(document: &PolicyDocumentV1, home: &Path) -> Option<PathBuf> {
+fn system_local_app_data(
+    document: &PolicyDocumentV1,
+    home: &Path,
+    real_home: &Path,
+) -> Option<PathBuf> {
     if document.runtime.backend != "windows.mxc"
         || !document
             .identity
@@ -297,8 +279,7 @@ fn system_local_app_data(document: &PolicyDocumentV1, home: &Path) -> Option<Pat
         return None;
     }
     let path = token_local_app_data()?;
-    let real_home = home.canonicalize().ok()?;
-    cache_directory(home, &real_home, &path).then_some(path)
+    cache_directory(home, real_home, &path).then_some(path)
 }
 
 #[cfg(windows)]
@@ -313,56 +294,43 @@ fn token_local_app_data() -> Option<PathBuf> {
     use windows_sys::Win32::{
         Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
         System::{
-            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+            Environment::ExpandEnvironmentStringsForUserW,
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
 
-    // KnownFolder expansion for LocalAppData can use the process's USERPROFILE
-    // even with an explicit token. Ask Userenv for the actual account's
-    // environment without inheriting the current process environment.
+    // KnownFolder can expand a forged process USERPROFILE even with an
+    // explicit token. Expand the variable against the actual account instead.
     let mut token = null_mut();
     // SAFETY: OpenProcessToken writes one owned handle on success.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) }
-        == 0
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        )
+    } == 0
     {
         return None;
     }
     // SAFETY: This process owns the successful OpenProcessToken result.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut block = null_mut();
-    // SAFETY: The token remains live and Userenv writes the resulting pointer here.
-    if unsafe { CreateEnvironmentBlock(&mut block, token.as_raw_handle(), 0) } == 0 {
+    let mut path = vec![0; 32_767];
+    // SAFETY: the token is live, the input is NUL-terminated, and path is
+    // writable for the specified number of UTF-16 units.
+    if unsafe {
+        ExpandEnvironmentStringsForUserW(
+            token.as_raw_handle(),
+            windows_sys::w!("%LOCALAPPDATA%"),
+            path.as_mut_ptr(),
+            path.len() as u32,
+        )
+    } == 0
+    {
         return None;
     }
-    // SAFETY: Userenv guarantees NUL-terminated UTF-16 entries followed by a
-    // terminating NUL. Copy only the desired value before releasing the block.
-    let path = unsafe {
-        let mut entry = block.cast::<u16>();
-        let mut path = None;
-        while *entry != 0 {
-            let mut length = 0;
-            while *entry.add(length) != 0 {
-                length += 1;
-            }
-            let units = std::slice::from_raw_parts(entry, length);
-            if let Some(equals) = units.iter().position(|unit| *unit == u16::from(b'=')) {
-                if OsString::from_wide(&units[..equals]).eq_ignore_ascii_case("LOCALAPPDATA") {
-                    path = Some(PathBuf::from(OsString::from_wide(&units[equals + 1..])));
-                    break;
-                }
-            }
-            entry = entry.add(length + 1);
-        }
-        DestroyEnvironmentBlock(block);
-        path
-    };
-    path
-}
-
-#[cfg(not(windows))]
-fn system_local_app_data(_document: &PolicyDocumentV1, _home: &Path) -> Option<PathBuf> {
-    None
+    let len = path.iter().position(|unit| *unit == 0)?;
+    Some(PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
 #[cfg(not(windows))]
@@ -419,6 +387,31 @@ impl InstallationPaths {
                 .chain(&self.versioned)
                 .any(|root| child_of(path, root))
             || (!cfg!(windows) && unix_installation(path))
+    }
+
+    fn grant<'a>(&self, path: &'a Path, home: &Path, real_home: &Path) -> Option<&'a Path> {
+        if !path.is_absolute()
+            || path.parent().is_none()
+            || !self.allows(path)
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        {
+            return None;
+        }
+        let physical = path.canonicalize().ok()?;
+        if !self.allows(&physical) || !physical.is_dir() {
+            return None;
+        }
+        // A redirected bin does not authorize its parent.
+        Some(
+            self.version_root(path)
+                .filter(|_| {
+                    path.strip_prefix(home)
+                        .is_ok_and(|relative| real_home.join(relative) == physical)
+                })
+                .unwrap_or(path),
+        )
     }
 
     fn version_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {

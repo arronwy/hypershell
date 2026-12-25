@@ -129,7 +129,7 @@ fn capabilities() -> io::Result<Capabilities> {
 }
 
 #[cfg(windows)]
-fn system_command_interpreter() -> io::Result<std::path::PathBuf> {
+fn system_directory() -> io::Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{
         Foundation::MAX_PATH, System::SystemInformation::GetSystemDirectoryW,
@@ -147,7 +147,12 @@ fn system_command_interpreter() -> io::Result<std::path::PathBuf> {
         ));
     }
     let directory = std::ffi::OsString::from_wide(&buffer[..size]);
-    Ok(std::path::PathBuf::from(directory).join("cmd.exe"))
+    Ok(std::path::PathBuf::from(directory))
+}
+
+#[cfg(windows)]
+fn system_command_interpreter() -> io::Result<std::path::PathBuf> {
+    Ok(system_directory()?.join("cmd.exe"))
 }
 
 #[cfg(windows)]

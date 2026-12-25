@@ -26,7 +26,7 @@ use windows_sys::Win32::{
         FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FILE_TYPE_DISK,
     },
-    System::{SystemInformation::GetSystemDirectoryW, WindowsProgramming::DRIVE_FIXED},
+    System::WindowsProgramming::DRIVE_FIXED,
 };
 
 const MAX_OBJECTS: usize = 16_384;
@@ -222,16 +222,9 @@ fn require_ntfs(path: &Path, key: &LocalPath) -> Result<(), ExecutionError> {
     Ok(())
 }
 
-fn system_directory() -> Option<PathBuf> {
-    let mut system = [0u16; 260];
-    // SAFETY: the buffer is writable for the supplied number of UTF-16 units.
-    let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
-    (len > 0 && len < system.len())
-        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&system[..len])))
-}
-
 fn is_system_image(key: &LocalPath) -> bool {
-    system_directory()
+    crate::system_directory()
+        .ok()
         .and_then(|path| local(&path).ok())
         .is_some_and(|system| key.within(&system) && !key.same(&system))
 }
@@ -355,6 +348,18 @@ impl PinnedObject {
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
         self._chain.last().expect("pinned object").as_handle()
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    fn verify_anchor(&self, root: &Path, depth: usize, identity: FileIdentity) -> io::Result<()> {
+        let anchor = inspect_handle(&self._chain[depth], root).map_err(io::Error::other)?;
+        if anchor.directory && anchor.identity == identity {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy admitted workspace identity changed",
+        ))
     }
 
     /// Ownership can change while the directory is pinned in the admission queue.
@@ -625,10 +630,8 @@ pub(crate) fn pin_worker_output_image(
         image.links,
     )
     .map_err(io::Error::other)?;
-    let anchor = inspect_handle(&pin._chain[root_depth], &workspace.object.path)
-        .map_err(io::Error::other)?;
-    if anchor.identity != workspace.object.identity
-        || pin.object != image
+    pin.verify_anchor(&workspace.object.path, root_depth, workspace.object.identity)?;
+    if pin.object != image
         || crate::legacy_acl::workspace_owner(pin._chain.last().expect("pinned worker image"))?
             != worker
     {
@@ -672,14 +675,7 @@ pub(crate) fn open_scoped_acl_target(
             "Legacy ACL target identity or link count changed after inspection",
         ));
     }
-    let anchor =
-        inspect_handle(&pinned._chain[root_key.parts.len()], root).map_err(io::Error::other)?;
-    if anchor.identity != root_id || !anchor.directory {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Legacy admitted workspace identity changed",
-        ));
-    }
+    pinned.verify_anchor(root, root_key.parts.len(), root_id)?;
     let target = pinned._chain.pop().expect("pinned target");
     Ok((target, pinned._chain))
 }
@@ -769,14 +765,14 @@ pub(crate) fn verify_workspace_junction(
     let parent_pin =
         pin_with_final_access(parent, true, None, None, false, 1).map_err(io::Error::other)?;
     let root_key = local(&root.object.path).map_err(io::Error::other)?;
-    if !key.within(&root_key)
-        || inspect_handle(&parent_pin._chain[root_key.parts.len()], &root.object.path)
-            .map_err(io::Error::other)?
-            .identity
-            != root.object.identity
-    {
+    if !key.within(&root_key) {
         return Err(invalid());
     }
+    parent_pin.verify_anchor(
+        &root.object.path,
+        root_key.parts.len(),
+        root.object.identity,
+    )?;
     let link = crate::legacy_journal_io::open_component(
         parent_pin.handle(),
         &leaf,
@@ -1185,7 +1181,7 @@ mod tests {
 
     #[test]
     fn serviced_system_images_can_be_observed_and_pinned() {
-        let system = system_directory().expect("native system directory");
+        let system = crate::system_directory().expect("native system directory");
         for relative in [r"WindowsPowerShell\v1.0\powershell.exe", "whoami.exe"] {
             let path = system.join(relative);
             let observed = inspect_job_object(&path).unwrap();
