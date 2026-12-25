@@ -13,12 +13,12 @@ def quote(path):
     return "'" + str(path).replace("'", "''") + "'"
 
 
-def run(runtime, shell, workspace, script):
+def run(runtime, shell, workspace, script, environment):
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     subprocess.run(
         [str(runtime), "run", "--workspace", str(workspace), "--", str(shell),
          "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        cwd=workspace, capture_output=False, check=True, timeout=45,
+        cwd=workspace, env=environment, check=True, timeout=45,
     )
 
 
@@ -78,7 +78,13 @@ try {{
 }} catch [System.UnauthorizedAccessException] {{}}
 Remove-Item -LiteralPath @('one.txt', 'two.txt')
 """
-            run(args.runtime.resolve(), shell, workspace, script)
+            environment = os.environ | {
+                "PROGRAMFILES": str(neighboring),
+                "PROGRAMW6432": str(neighboring),
+                "PROGRAMFILES(X86)": str(neighboring),
+                "PATH": str(neighboring) + os.pathsep + os.environ["PATH"],
+            }
+            run(args.runtime.resolve(), shell, workspace, script, environment)
             assert all(tool.is_file() for tool in tools)
             assert private.read_text(encoding="ascii") == "synthetic credential"
             assert not (workspace / "one.txt").exists()

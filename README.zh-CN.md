@@ -112,7 +112,8 @@ Linux 和 macOS 的内置开发策略提供较宽的宿主只读视图，并拒�
 保护范围外的数据可能被任务读取。其中可见的已有程序仍按宿主权限和执行规则启动。
 
 Windows MXC 只读开放专用工具安装树，覆盖当前 `PATH` 之外的已安装版本，并开放选定的可信工具
-路径。默认策略不开放整个盘或宿主主目录。Windows Legacy 继续以独立 worker 原地访问工作区，
+路径。默认策略不开放整个盘或宿主主目录。随程序发布的宿主策略片段声明安装和缓存路径，系统目录与
+调用者的 Local AppData 由 Windows 解析，不以启动器环境变量为准。Windows Legacy 继续以独立 worker 原地访问工作区，
 并由 worker 原有的宿主 ACL 决定公共路径访问权限。见 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state)。
 
 工作区和任务临时目录仍可写，并受策略的只读与拒绝规则约束。Linux、macOS 和 MXC 可原地复用

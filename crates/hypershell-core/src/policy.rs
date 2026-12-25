@@ -7,7 +7,8 @@ use serde::Serialize;
 use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::PathBuf};
 
 mod compiler;
-mod development;
+#[cfg(windows)]
+mod windows;
 pub(crate) use compiler::random_id;
 mod digest;
 #[cfg(windows)]

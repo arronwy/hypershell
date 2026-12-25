@@ -41,8 +41,8 @@ py tests/windows/read_scope.py --runtime $runtime
 
 The fixture runs tools in two versions outside the task PATH, preserves their
 read-only install tree, and verifies that neither a direct path nor a
-workspace junction can expose a neighboring synthetic credential. A project
-configuration remains readable and bulk deletion succeeds inside the workspace.
+workspace junction can expose a neighboring synthetic credential, even when
+host Program Files variables and PATH point there. A project configuration remains readable and bulk deletion succeeds inside the workspace.
 
 ## MXC interactive terminal acceptance
 

@@ -115,7 +115,10 @@ executables in that view can run subject to host permissions and command rules.
 
 Windows MXC reads dedicated tool installation trees, including installed
 versions outside the current `PATH`, and selected trusted tool paths. The
-default does not grant an entire drive or the host home. Windows Legacy
+default does not grant an entire drive or the host home. The shipped host
+profile fragment declares installation and cache paths. System directories
+and the caller's Local AppData are resolved from Windows, independently of
+the launcher's environment variables. Windows Legacy
 retains in-place workspace access under a separate worker account. The worker's
 existing host ACLs still govern access to public paths. See
 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state).
