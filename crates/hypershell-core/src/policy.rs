@@ -10,6 +10,7 @@ mod compiler;
 #[cfg(windows)]
 mod windows;
 pub(crate) use compiler::random_id;
+pub use compiler::read_user_profile;
 mod digest;
 #[cfg(windows)]
 pub use hypershell_policy::exec_rules::{Action as ExecAction, RuleSource as ExecRuleSource};

@@ -14,23 +14,38 @@ use std::{
 
 const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
 
+/// Resolve a named entry from the trusted user registry. Only a missing
+/// entry permits callers to use the built-in with the same name.
+pub fn read_user_profile(directory: Option<&Path>, name: &str) -> Result<Option<String>, PolicyError> {
+    validate_profile_name(name).map_err(invalid)?;
+    let Some(directory) = directory else {
+        return Ok(None);
+    };
+    let path = directory.join(format!("{name}.toml"));
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(PolicyError::Io { path, source }),
+    }
+    let root = canonical(directory)?;
+    let path = canonical(&path)?;
+    if !path.starts_with(&root) {
+        return Err(invalid("user profile symlink escapes its registry"));
+    }
+    fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|source| PolicyError::Io { path, source })
+}
+
 impl PolicyCompiler {
     pub(crate) fn load(&self, name: &str) -> Result<PolicyDeclaration, PolicyError> {
-        validate_profile_name(name).map_err(invalid)?;
-        if let Some(text) = self.builtins.get(name) {
-            return PolicyDeclaration::parse_builtin(name, text);
+        if let Some(source) = read_user_profile(self.user_dir.as_deref(), name)? {
+            return PolicyDeclaration::parse(&source);
         }
-        let directory = self
-            .user_dir
-            .as_ref()
-            .ok_or_else(|| invalid(format!("unknown profile {name}")))?;
-        let root = canonical(directory)?;
-        let path = canonical(&root.join(format!("{name}.toml")))?;
-        if !path.starts_with(&root) {
-            return Err(invalid("user profile symlink escapes its registry"));
-        }
-        let text = fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })?;
-        PolicyDeclaration::parse(&text)
+        self.builtins
+            .get(name)
+            .ok_or_else(|| invalid(format!("unknown profile {name}")))
+            .and_then(|source| PolicyDeclaration::parse_builtin(name, source))
     }
 
     /// A successful registration freezes the declaration and receives an
@@ -1609,6 +1624,27 @@ mod host_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_copies_of_default_never_activate_embedded_grants() {
+        let dir = std::env::temp_dir().join(format!("hypershell-policy-copy-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut compiler = PolicyCompiler::new(Some(dir.clone()));
+        compiler
+            .register_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE)
+            .unwrap();
+        let builtin = compiler.load(DEFAULT_PROFILE).unwrap();
+        assert!(builtin.builtin);
+        fs::write(
+            dir.join(format!("{DEFAULT_PROFILE}.toml")),
+            DEFAULT_PROFILE_SOURCE,
+        )
+        .unwrap();
+        let user = compiler.load(DEFAULT_PROFILE).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!user.builtin);
+        assert_eq!(user.document_hash(), builtin.document_hash());
+    }
 
     #[test]
     fn only_the_selected_embedded_defaults_activate_development_grants() {

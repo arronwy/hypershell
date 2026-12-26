@@ -7,8 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
-    v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicyError, PolicySnapshot, DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE, DEFAULT_SELECTOR_SOURCE,
+    read_user_profile, v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler,
+    PolicyDeclaration, PolicyError, PolicySnapshot, DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE,
+    DEFAULT_SELECTOR_SOURCE,
 };
 use serde::Serialize;
 
@@ -152,24 +153,8 @@ pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error>
         return Ok((path.display().to_string(), source, "explicit"));
     }
     let name = safe_name(selector)?;
-    if let Some(directory) = user_directory() {
-        let path = directory.join(format!("{name}.toml"));
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {
-                // Names in the user registry cannot select project files via
-                // symlinks. Only explicit caller-selected paths may do that.
-                let root = std::fs::canonicalize(&directory)?;
-                let resolved = std::fs::canonicalize(&path)?;
-                if !resolved.starts_with(&root) {
-                    return Err(Error::Rejected(
-                        "user profile symlink escapes its registry".into(),
-                    ));
-                }
-                return Ok((name.into(), std::fs::read_to_string(resolved)?, "user"));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(source) = read_user_profile(user_directory().as_deref(), name)? {
+        return Ok((name.into(), source, "user"));
     }
     if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
         return Ok(((*name).into(), (*source).into(), "builtin"));
@@ -221,11 +206,14 @@ pub fn list() -> Result<Vec<Entry>, Error> {
                 }
                 if let Some(name) = path.file_stem().and_then(OsStr::to_str) {
                     if safe_name(OsStr::new(name)).is_ok() {
-                        entries.entry(name.to_owned()).or_insert_with(|| Entry {
-                            name: name.into(),
-                            origin: "user",
-                            warnings: vec![],
-                        });
+                        entries
+                            .entry(name.to_owned())
+                            .and_modify(|entry| entry.origin = "user")
+                            .or_insert_with(|| Entry {
+                                name: name.into(),
+                                origin: "user",
+                                warnings: vec![],
+                            });
                     }
                 }
             }
@@ -315,7 +303,7 @@ pub struct InitReport {
     pub self_contained: bool,
 }
 
-/// True when `name` is a bundled built-in profile that cannot be shadowed.
+/// True when `name` is a bundled built-in profile.
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|(builtin, _)| *builtin == name)
 }
