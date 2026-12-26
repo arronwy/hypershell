@@ -8,7 +8,7 @@ use hypershell_backend_linux::{
 };
 use hypershell_core::policy::{
     CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicySnapshot,
+    PolicySnapshot, BUILTIN_PROFILES, DEVELOPER_PROFILE,
 };
 use std::{
     fs,
@@ -1073,7 +1073,7 @@ else:
 }
 
 #[test]
-fn default_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
+fn developer_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
     let Some(probe) = delegated_probe() else {
         return;
     };
@@ -1094,7 +1094,13 @@ fn default_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
     let addr = format!("/proc/self/fd/{}/host.sock", parent.as_raw_fd());
     let _socket = std::os::unix::net::UnixListener::bind(addr).unwrap();
 
-    let declaration = PolicyDeclaration::parse_builtin("default", DEFAULT_PROFILE).unwrap();
+    let developer_source = BUILTIN_PROFILES
+        .iter()
+        .find(|(name, _)| *name == DEVELOPER_PROFILE)
+        .unwrap()
+        .1;
+    let declaration =
+        PolicyDeclaration::parse_builtin(DEVELOPER_PROFILE, developer_source).unwrap();
     let context = CompileContext {
         workspace: fixture.workspace.clone(),
         job_scratch: fixture.root.clone(),
@@ -1113,9 +1119,57 @@ fn default_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
         ..Default::default()
     };
     let compiler = PolicyCompiler::new(None);
+    let default = PolicyDeclaration::parse_builtin("default", DEFAULT_PROFILE).unwrap();
+    let narrow = Arc::new(
+        compiler
+            .prepare(
+                "default",
+                &default,
+                &context,
+                1,
+                &JobRestrictions::default(),
+            )
+            .unwrap(),
+    );
+    assert!(!narrow
+        .fs()
+        .readonly()
+        .iter()
+        .any(|path| path == Path::new("/")));
+    let narrow_code = r#"
+import socket
+import sys
+from pathlib import Path
+
+try:
+    Path(sys.argv[1]).read_bytes()
+except (FileNotFoundError, PermissionError):
+    pass
+else:
+    raise AssertionError('default must not read the ordinary host file')
+with socket.socket(socket.AF_UNIX):
+    pass
+"#;
+    let narrow_plan = LaunchPlan::prepare(
+        narrow,
+        LaunchSpec::new([
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            narrow_code,
+            outside.to_str().unwrap(),
+        ]),
+    )
+    .unwrap()
+    .compile_enforcement(&probe)
+    .unwrap();
+    let outcome = Launcher::new().unwrap().execute(narrow_plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "narrow default: {outcome:?}");
+
     let snapshot = Arc::new(
         compiler
-            .prepare("default", &declaration, &context, 1, &job)
+            .prepare(DEVELOPER_PROFILE, &declaration, &context, 1, &job)
             .unwrap(),
     );
     assert!(snapshot
@@ -1137,7 +1191,7 @@ fn default_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
     };
     let blocked = Arc::new(
         compiler
-            .prepare("default", &declaration, &context, 1, &blocked_job)
+            .prepare(DEVELOPER_PROFILE, &declaration, &context, 1, &blocked_job)
             .unwrap(),
     );
     let error = LaunchPlan::prepare(blocked, LaunchSpec::new(["/usr/bin/true"]))
