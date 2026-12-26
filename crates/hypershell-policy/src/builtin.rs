@@ -27,24 +27,50 @@ pub struct HostProfile {
     pub cargo_home: Option<PathBuf>,
 }
 
+const DEVELOPER_SOURCE: &str = include_str!("../../../profiles/developer.toml");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeveloperProfiles {
+    environment: BTreeMap<String, String>,
+    unix: UnixHostProfile,
+    linux: HostProfile,
+    macos: HostProfile,
+    windows_mxc: HostProfile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnixHostProfile {
+    read_host_root: bool,
+    rustup_home: PathBuf,
+    job_environment_defaults: BTreeSet<String>,
+    deny_home: Vec<PathBuf>,
+    deny_absolute: Vec<PathBuf>,
+}
+
 impl HostProfile {
     /// Parse the reviewed host extension for a qualified built-in backend.
     /// Custom declarations cannot supply a host extension.
     pub fn for_backend(backend: &str) -> Result<Option<Self>, toml::de::Error> {
-        let source = match backend {
-            "linux.process" => include_str!("../../../profiles/host/linux.toml.inc"),
-            "macos.seatbelt" => include_str!("../../../profiles/host/macos.toml.inc"),
-            "windows.mxc" => include_str!("../../../profiles/host/windows-mxc.toml.inc"),
+        let mut config: DeveloperProfiles = toml::from_str(DEVELOPER_SOURCE)?;
+        let (mut profile, unix) = match backend {
+            "linux.process" => (config.linux, Some(config.unix)),
+            "macos.seatbelt" => (config.macos, Some(config.unix)),
+            "windows.mxc" => (config.windows_mxc, None),
             _ => return Ok(None),
         };
-        let mut profile: Self = toml::from_str(source)?;
-        if profile.read_host_root {
-            let sensitive: Self = toml::from_str(include_str!(
-                "../../../profiles/host/unix-sensitive.toml.inc"
-            ))?;
-            profile.deny_home.extend(sensitive.deny_home);
-            profile.deny_absolute.extend(sensitive.deny_absolute);
+        if let Some(unix) = unix {
+            profile.read_host_root = unix.read_host_root;
+            profile.rustup_home = Some(unix.rustup_home);
+            profile.job_environment_defaults = unix.job_environment_defaults;
+            if profile.read_host_root {
+                profile.deny_home.extend(unix.deny_home);
+                profile.deny_absolute.extend(unix.deny_absolute);
+            }
         }
+        config.environment.append(&mut profile.environment);
+        profile.environment = config.environment;
         Ok(Some(profile))
     }
 }
@@ -53,6 +79,11 @@ impl HostProfile {
 mod tests {
     use super::*;
     use std::path::Component;
+
+    #[test]
+    fn developer_overlay_is_not_a_standalone_policy() {
+        assert!(crate::v1::PolicyDocumentV1::parse(DEVELOPER_SOURCE).is_err());
+    }
 
     #[test]
     fn embedded_paths_have_their_declared_scope() {

@@ -28,10 +28,10 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 ## 内置 Profile 的宿主路径
 
-随程序嵌入的 [`profiles/host/*.toml.inc`](../profiles/host) 定义各平台的默认读取范围、专用工具目录、
-宿主缓存和敏感路径。维护者可更新这些片段，并重新构建和部署 HyperShell 以应用变更。
-它们只随可信内置 Profile 选择器加载。使用 `profile init` 生成的副本、显式 TOML 文件和用户
-registry 策略使用各自声明的路径，不会加载这些片段。
+随程序嵌入的 [`profiles/developer.toml`](../profiles/developer.toml) 定义各平台的开发者宿主读取范围、
+专用工具目录、宿主缓存和敏感路径。维护者可更新此文件并重新构建 HyperShell 以应用变更。
+它是内置 `developer` 的内部扩展数据，不能作为独立的策略文件加载。`profile init` 生成的副本、
+显式 TOML 策略和用户 registry 策略只使用各自声明的路径。
 
 Linux、macOS 内置开发策略使用宿主只读根与敏感路径拒读。Windows MXC 使用较窄的专用工具目录
 及可信工具路径。Windows Legacy 沿用 worker 账户的 ACL 和授权工作区。只读根不增加写入权限。
