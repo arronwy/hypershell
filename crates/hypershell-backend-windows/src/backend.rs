@@ -645,6 +645,25 @@ impl WindowsBackend {
             warning: None,
             removed: Vec::new(),
         };
+        if declaration
+            .identity
+            .inherit_environment
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("PATH"))
+        {
+            let path = task.environment.get(std::ffi::OsStr::new("PATH"));
+            let paths = path
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .filter(|path| {
+                    !grants.covered(path)
+                        && std::fs::canonicalize(path).is_ok_and(|real| !grants.covered(&real))
+                });
+            let path = std::env::join_paths(paths).map_err(|err| {
+                ExecutionError::Rejected(format!("cannot assemble MXC PATH: {err}"))
+            })?;
+            env.insert("PATH".into(), text(&path)?);
+        }
         if job.interactive_stdio && (job.stdin.is_some() || job.python.is_some()) {
             return Err(ExecutionError::Rejected(
                 "MXC terminal requires argv and live input".into(),

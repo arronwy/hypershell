@@ -4,17 +4,9 @@
 //! not implement `Deserialize`: untrusted JSON must never bypass compilation.
 
 use serde::Serialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    error::Error,
-    ffi::{OsStr, OsString},
-    fmt, io,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::PathBuf};
 
 mod compiler;
-#[cfg(windows)]
-mod windows;
 pub(crate) use compiler::random_id;
 pub use compiler::{read_user_profile, resolve_named_profile};
 mod digest;
@@ -39,17 +31,15 @@ pub const DEFAULT_PROFILE_SOURCE: &str =
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/default.toml");
-#[cfg(not(target_os = "linux"))]
-pub const DEFAULT_SELECTOR_SOURCE: &str = DEFAULT_PROFILE_SOURCE;
-
-/// The developer profile uses the native tool template with trusted host extensions.
-pub const DEVELOPER_PROFILE: &str = "developer";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/macos/default.toml");
+#[cfg(windows)]
+pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/windows/default.toml");
 
 #[cfg(target_os = "linux")]
 pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("default", DEFAULT_SELECTOR_SOURCE),
     (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
     (
         "agent-base",
         include_str!("../../../profiles/agent-base.toml"),
@@ -70,7 +60,6 @@ pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
 pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("default", DEFAULT_SELECTOR_SOURCE),
     (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
     (
         "windows-network-host",
         include_str!("../../../profiles/windows/network-host.toml"),
@@ -89,7 +78,6 @@ pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
 pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
     ("default", DEFAULT_SELECTOR_SOURCE),
     (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
 ];
 
 /// Validate a profile registry name using the exact rules the compiler applies
@@ -185,8 +173,6 @@ pub struct FsPolicy {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_readonly_if_exists: Vec<PathBuf>,
     missing_denies: Vec<PathBuf>,
-    explicit_missing_denies: usize,
-    default_read_root: bool,
     /// Grants the Job's `add_read_only`/`add_read_write` really added after
     /// narrowing, the "already covered" skips and denies, sorted. They are
     /// already part of `readonly`/`writable`; this records where they came from.
@@ -240,20 +226,10 @@ impl FsPolicy {
         &self.added
     }
     pub fn missing_deny_warnings(&self) -> impl Iterator<Item = String> + '_ {
-        // Seatbelt also installs exact rules for paths absent at preparation.
-        let missing = if cfg!(target_os = "macos") && self.default_read_root {
-            0
-        } else {
-            self.explicit_missing_denies
-        };
-        self.missing_denies[..missing]
+        self.missing_denies
             .iter()
             .map(|path| format!("filesystem.deny: ignored missing directory {path:?}"))
     }
-    pub fn has_protected_default_read_root(&self) -> bool {
-        self.default_read_root
-    }
-
     pub fn tmp(&self) -> TmpMode {
         self.tmp
     }
@@ -323,7 +299,6 @@ pub struct TaskPolicy {
     pub cwd: PathBuf,
     pub inherited_environment: BTreeMap<OsString, OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    pub(crate) job_environment_defaults: BTreeSet<String>,
     pub umask: u32,
     pub pid_private: bool,
     pub ipc_private: bool,
@@ -335,18 +310,6 @@ pub struct TaskPolicy {
     /// "/bin/sh SCRIPT". Default false keeps the fail-closed ScriptPath
     /// refusal for scripts under shared directory grants.
     pub interpret_scripts: bool,
-    /// Trusted host cache source for the Linux task-private Cargo home.
-    pub cargo_cache_source: Option<PathBuf>,
-}
-
-impl TaskPolicy {
-    /// Policy-supplied value that an individual job may not replace.
-    pub fn fixed_environment_value(&self, key: &OsStr) -> Option<&OsString> {
-        self.environment.get(key).filter(|_| {
-            !key.to_str()
-                .is_some_and(|name| self.job_environment_defaults.contains(name))
-        })
-    }
 }
 
 /// Per-call changes to the registered policy. Most fields only tighten it;
@@ -410,7 +373,6 @@ impl fmt::Debug for FrozenSource {
 pub struct PolicyDeclaration {
     document: v1::PolicyDocumentV1,
     document_hash: String,
-    developer: bool,
     #[cfg(windows)]
     source: Option<FrozenSource>,
 }
@@ -434,15 +396,7 @@ impl PolicyDeclaration {
                 .then(|| FrozenSource(source.into())),
             document,
             document_hash,
-            developer: false,
         })
-    }
-
-    /// Parse a profile selected from the runtime's embedded profile registry.
-    pub fn parse_builtin(name: &str, source: &str) -> Result<Self, PolicyError> {
-        let mut declaration = Self::parse(source)?;
-        declaration.developer = name == DEVELOPER_PROFILE && source == DEFAULT_PROFILE_SOURCE;
-        Ok(declaration)
     }
 
     pub fn document(&self) -> &v1::PolicyDocumentV1 {

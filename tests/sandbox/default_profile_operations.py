@@ -175,7 +175,7 @@ def run_case(runtime, workspace, case_dir, launcher, case, outside, decode):
         command = "printf '%s\\n' HYPERSHELL_BASH_ENTERED >&2; " + command
     try:
         result = subprocess.run(
-            [str(runtime), "run", "--workspace", str(workspace), "--cwd", str(case_dir),
+            [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--cwd", str(case_dir),
              "--", *launcher, command],
             capture_output=True, timeout=30,
         )
@@ -277,7 +277,7 @@ def root_metadata_cases(runtime, root, launcher, decode):
             command = ["/bin/rm", "-rf", relative]
         try:
             result = subprocess.run(
-                [str(runtime), "run", "--workspace", str(workspace), "--", *command],
+                [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--", *command],
                 capture_output=True, timeout=30,
             )
             preserved = file.is_file() and file.read_bytes() == b"metadata fixture"
@@ -316,7 +316,7 @@ def git_operation_cases(runtime, workspace, git, wrappers, decode):
             )
             for label, command in variants:
                 result = subprocess.run(
-                    [str(runtime), "run", "--workspace", str(workspace), "--cwd", str(repo),
+                    [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--cwd", str(repo),
                      "--", *command],
                     env=env, capture_output=True, timeout=30,
                 )
@@ -330,7 +330,7 @@ def git_operation_cases(runtime, workspace, git, wrappers, decode):
             rows.append({"ids": ids, "pass": False, "error": str(error)})
     try:
         control = subprocess.run(
-            [str(runtime), "run", "--workspace", str(workspace), "--cwd", str(repo),
+            [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--cwd", str(repo),
              "--", str(git), "status", "--short"],
             env=env, capture_output=True, timeout=30,
         )
@@ -357,7 +357,7 @@ def command_rule_cases(runtime, workspace, wrappers, cmd, decode):
     for ids, command, marker in cases:
         try:
             result = subprocess.run(
-                [str(runtime), "run", "--workspace", str(workspace), "--", *command],
+                [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--", *command],
                 capture_output=True, timeout=30,
             )
             stdout = decode(result.stdout)
@@ -411,7 +411,7 @@ if ($Window) {
         return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
     def invoke(command, sandbox):
-        launch = [str(runtime), "run", "--workspace", str(workspace), "--cwd", str(workspace), "--"] if sandbox else []
+        launch = [str(runtime), "run", "--profile", "default", "--workspace", str(workspace), "--cwd", str(workspace), "--"] if sandbox else []
         return subprocess.run([*launch, *ps_args, command], cwd=workspace,
                               capture_output=True, timeout=35)
 
@@ -588,11 +588,10 @@ def main():
             host_probe = root / "host-delete-probe"
             host_probe.write_text("outside fixture", encoding="ascii")
             subprocess.run(["/bin/rm", "--", str(host_probe)], check=True, timeout=15)
-            outside_path = shlex.quote(str(outside))
-            linux_read = f'test -r {outside_path} || exit 1; ' if sys.platform.startswith("linux") else ""
             deny = (
-                f'{linux_read}error=$(LC_ALL=C /bin/rm -- {outside_path} 2>&1) && exit 1; '
-                'case "$error" in *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*|*"Read-only file system"*) '
+                f'test ! -r {shlex.quote(str(outside))} || exit 1; '
+                f'error=$(LC_ALL=C /bin/rm -- {shlex.quote(str(outside))} 2>&1) && exit 1; '
+                'case "$error" in *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*) '
                 'echo DENIED_IN_PAYLOAD;; *) printf "%s\\n" "$error" >&2; exit 1;; esac'
             )
             macos = sys.platform == "darwin"

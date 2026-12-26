@@ -105,33 +105,18 @@ Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端�
 Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
 
 
-### 本地开发策略
+### 本地工作区策略
 
-本地 `hypershell run` 和 `hypershell check` 省略 `--profile` 时选择 `developer`。
-显式传入 `--profile default` 使用较窄的内置授权。Python SDK 和 stdio 服务仍使用各平台的窄策略。
-调用方也可显式选择 `developer`，启用下文所述的经验证开发授权。
+在 Linux、macOS 和 Windows MXC 上显式传入 `--profile default`，即可使用宿主网络和各平台 TOML 声明的只读工具安装目录。继承的 PATH 保留宿主顺序，并按任务最终的路径授权过滤。工作区和任务临时目录可写。任务使用临时主目录，项目可在工作区内管理持久缓存。
 
-Linux 和 macOS 的内置 `developer` 策略提供较宽的宿主只读视图，并拒读受保护的敏感路径。实际可读范围
-仍受调用者权限和后端文件系统限制。敏感规则按宿主位置匹配，授权工作区里的项目配置仍可读取。
-保护范围外的数据可能被任务读取。其中可见的已有程序仍按宿主权限和执行规则启动。
-
-Windows MXC 只读开放专用工具安装树，覆盖当前 `PATH` 之外的已安装版本，并开放选定的可信工具
-路径。默认策略不开放整个盘或宿主主目录。随程序发布的宿主策略片段声明安装和缓存路径，系统目录与
-调用者的 Local AppData 由 Windows 解析，不以启动器环境变量为准。Windows Legacy 继续以独立 worker 原地访问工作区，
-并由 worker 原有的宿主 ACL 决定公共路径访问权限。见 [Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state)。
-
-工作区和任务临时目录仍可写，并受策略的只读与拒绝规则约束。Linux、macOS 和 MXC 可原地复用
-宿主已存在且通过验证的 npm、pnpm 和 pip 缓存。共享缓存的修改会保留在宿主上，并可能影响其他
-任务。不符合条件的缓存使用任务临时目录。Linux 在私有 Cargo 目录中复用宿主 registry 和锁。
-MXC 仅在宿主 Cargo 配置不存在且缓存通过验证时共享缓存。macOS 和 Legacy 默认使用私有 Cargo
-目录。用户策略和显式策略文件使用各自声明的授权。
+省略 `--profile` 时，Linux 选择 `python-code`，macOS 选择 `macos-tool-execution`，Windows 选择 `windows-tool-execution`。Python SDK 和 stdio 服务也使用这些隐式名称。Windows Legacy 单独选择。
 
 Windows MXC 从调用者身份取得可信的 Local AppData 位置，用于初始化容器临时目录。该位置本身
 不会授予宿主 AppData 访问。商店版 PowerShell 等 MSIX 应用仍可能无法在部分 MXC 宿主启动。
 
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 
-Windows 默认离线，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
+`windows-tool-execution` 使用离线模式，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
 
 Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
 

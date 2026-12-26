@@ -157,6 +157,10 @@ and fsmonitor by default, and leaves machine and user Git configuration
 files untouched. Repository-selected helpers and filters run under the same
 Legacy token and Job Object as Git.
 
+Legacy recompiles policies in the service. Optional paths containing
+`${HOST_HOME}` are skipped and required paths containing it fail compilation.
+A profile must supply concrete paths for any caller-owned tooling it needs.
+
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
 The script refuses an unrecognized service or pending recovery. After a
 service crash or host power loss, use Windows **Restart**, not a service

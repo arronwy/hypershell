@@ -4,7 +4,7 @@ version = 1
 
 [metadata]
 name = "default"
-description = "Ordinary-user Linux baseline for local command execution"
+description = "Linux workspace development with an isolated task home"
 labels = ["code", "execution"]
 owner = "hypershell"
 
@@ -18,17 +18,40 @@ preferred_backends = []
 [identity]
 mode = "unprivileged"
 clear_environment = true
-inherit_environment = ["LANG", "LC_ALL"]
+inherit_environment = ["LANG", "LC_ALL", "PATH"]
 umask = 0o077
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
+RUSTUP_HOME = "${HOST_HOME}/.rustup"
 PATH = "/usr/local/bin:/usr/bin:/bin"
+HOME = "${SANDBOX_TMP}"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
-read_only_if_exists = ["/lib64"]
+read_only_if_exists = [
+    "/lib64",
+    "${HOST_HOME}/.rustup",
+    "${HOST_HOME}/.cargo/bin",
+    "${HOST_HOME}/.nvm/versions/node",
+    "${HOST_HOME}/.local/bin",
+    "${HOST_HOME}/.local/lib/node_modules",
+    "${HOST_HOME}/.local/opt/node",
+    "/etc/resolv.conf",
+    "/run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/etc/ssl/openssl.cnf",
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/ca-certificates/extracted",
+    "/usr/share/ca-certificates",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 devices_default = "allow"
@@ -65,6 +88,7 @@ stderr_max = "1MiB"
 
 [execution]
 process_model = "fresh"
+script_launch = "interpret"
 
 [workspace]
 mode = "none"

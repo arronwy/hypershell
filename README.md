@@ -104,39 +104,11 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
 
-### Local developer profile
+### Local workspace profile
 
-Local `hypershell run` and `hypershell check` select `developer` when
-`--profile` is omitted. Use `--profile default` for the narrower built-in
-grants. The Python SDK and the stdio service keep their platform-specific
-narrow defaults. An explicit `developer` selection opts into the verified
-development grants below.
+Use `--profile default` for workspace development on Linux, macOS, and Windows MXC. It allows host networking and gives tasks read-only access to the tool installation paths declared in each platform’s TOML. The inherited PATH keeps the host priority order and includes only directories allowed by the task. The workspace and task scratch are writable. Tasks use temporary homes, and projects may manage persistent caches in the workspace.
 
-On Linux and macOS, the built-in `developer` profile provide a broad read-only host
-view with protected sensitive paths. Reads still depend on the caller's host
-permissions and the backend's filesystem enforcement. Sensitive paths are
-position-specific, so project configuration in the authorized workspace can
-still be read. Data outside the protected paths may be visible to task code. Existing
-executables in that view can run subject to host permissions and command rules.
-
-Windows MXC reads dedicated tool installation trees, including installed
-versions outside the current `PATH`, and selected trusted tool paths. The
-default does not grant an entire drive or the host home. The shipped host
-profile fragment declares installation and cache paths. System directories
-and the caller's Local AppData are resolved from Windows, independently of
-the launcher's environment variables. Windows Legacy
-retains in-place workspace access under a separate worker account. The worker's
-existing host ACLs still govern access to public paths. See
-[Windows Legacy](docs/windows-legacy.md#host-networking-and-workspace-state).
-
-The workspace and task scratch remain writable subject to the policy's
-read-only and deny rules. Linux, macOS and MXC may reuse existing verified
-npm, pnpm and pip caches in place. Writes to shared caches remain on the host
-and can affect other jobs. Ineligible caches use task scratch. Linux shares
-the Cargo registry and locks from a private Cargo home. MXC shares those cache
-files only when the host Cargo configuration is absent and validation passes.
-macOS and Legacy use private Cargo homes by default. User profiles and
-explicit policy files use their declared grants.
+Omitting `--profile` selects `python-code` on Linux, `macos-tool-execution` on macOS, and `windows-tool-execution` on Windows. The Python SDK and stdio service use the same implicit platform names. Windows Legacy is selected separately.
 
 Windows MXC uses the caller's trusted Local AppData location to initialize
 per-container temporary directories. The location itself grants no access to
@@ -145,7 +117,7 @@ on some MXC hosts.
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 
-Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
+The `windows-tool-execution` profile runs offline. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
 
 The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
 

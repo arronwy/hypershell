@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use hypershell_core::policy::{
     resolve_named_profile, v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler,
     PolicyDeclaration, PolicyError, PolicySnapshot, BUILTIN_PROFILES as BUILTINS, DEFAULT_PROFILE,
-    DEVELOPER_PROFILE,
 };
 use serde::Serialize;
 
@@ -218,13 +217,9 @@ pub fn prepare(
     cwd: Option<&Path>,
 ) -> Result<PolicySnapshot, Error> {
     let (mut compiler, context) = setup(options)?;
-    let selector = selector.unwrap_or_else(|| OsStr::new(DEVELOPER_PROFILE));
-    let (name, source, origin) = source(selector)?;
-    let declaration = if origin == "builtin" {
-        PolicyDeclaration::parse_builtin(&name, &source)?
-    } else {
-        PolicyDeclaration::parse(&source)?
-    };
+    let selector = selector.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
+    let (name, source, _) = source(selector)?;
+    let declaration = PolicyDeclaration::parse(&source)?;
     let generation = if register {
         compiler.next_registration()?
     } else {

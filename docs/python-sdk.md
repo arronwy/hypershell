@@ -51,9 +51,9 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux、Windows 和 macOS 均不得超过策略设定的时限。策略为 `wall_time = "unlimited"` 时，省略 `timeout` 即无运行时限，传入正数可限制本次任务。 |
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
 
-SDK 的隐式策略只使用各平台窄策略声明的授权。受信调用方可显式选择 `developer`，使用本机经验证的开发授权。Linux 和 macOS 上，`developer` 提供普通宿主路径的只读访问，并遮罩敏感路径。选用此策略后，`Executor.run(path=...)` 可加载工作区外可读的普通脚本。任务只能写入策略授权范围。
+SDK 根据平台选择隐式策略。调用方可显式传入 `profile="default"`，使用宿主网络和模板声明的工具目录。
 
-Linux 的 `developer` 策略支持用 `filesystem.deny` 拒绝普通文件和目录。缺失项在只读区会披露为未遮罩，在可写区则拒绝任务准备。普通窄策略仍只支持拒绝目录，缺失项会警告并跳过。可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)后也可拒绝普通文件，目标缺失时任务准备失败。
+
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
 

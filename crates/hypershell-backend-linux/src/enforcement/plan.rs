@@ -129,10 +129,6 @@ pub struct KernelEnforcementReport {
     pub filesystem_aliases: Vec<FilesystemAliasReport>,
     pub filesystem_read_only_if_exists: OptionalReadOnlyReport,
     pub filesystem_deny: serde_json::Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filesystem_root_access: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unix_socket_clients: Option<&'static str>,
     pub filesystem_devices: serde_json::Value,
     pub landlock_mode: LandlockMode,
     pub landlock_enabled: bool,
@@ -452,9 +448,6 @@ impl LaunchPlan {
         if subject.switched {
             filesystem.set_scratch_owner(subject.uid, subject.gid)?;
         }
-        if let Some(source) = task.cargo_cache_source.as_deref() {
-            filesystem.prepare_cargo_cache(source)?;
-        }
         self.filesystem = Some(filesystem);
         if self.cgroup.is_some() {
             return Err(LaunchError::Unsupported(
@@ -573,27 +566,13 @@ impl LaunchPlan {
             None
         };
         // Namespace read-only mounts enforce truncation in every mode.
-        let readonly_root = self
-            .snapshot
-            .fs()
-            .readonly()
-            .iter()
-            .any(|path| path == Path::new("/"));
-        // A read-only mount does not block connecting to a visible host
-        // Unix socket. Keep fixed-peer socketpair IPC in seccomp.
-        let allow_unix_socket_clients = !readonly_root
-            && match net_mode {
-                NetMode::Host => true,
-                NetMode::Proxy => declaration
-                    .network
-                    .as_ref()
-                    .is_some_and(|network| network.unix_socket_clients == "allow"),
-                _ => false,
-            };
         let mut program = super::seccomp::compile(
             requirements.net_mode,
             requirements.ingress,
-            allow_unix_socket_clients,
+            declaration
+                .network
+                .as_ref()
+                .is_some_and(|network| network.unix_socket_clients == "allow"),
             false,
             self.terminal.is_some(),
             &syscalls,
@@ -646,14 +625,11 @@ impl LaunchPlan {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
-        let mut deny_report = serde_json::json!({
+        let deny_report = serde_json::json!({
             "masked": masked.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
             "ignored_missing": self.snapshot.fs().missing_denies().iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
             "warnings": self.snapshot.fs().missing_deny_warnings().collect::<Vec<_>>(),
         });
-        if readonly_root {
-            deny_report["missing_policy"] = "reject-if-writable-otherwise-unmasked".into();
-        }
         let process_cleanup = inherited_procfs.then(|| {
             if self.separate_groups {
                 return serde_json::json!({
@@ -705,8 +681,6 @@ impl LaunchPlan {
             filesystem_aliases: aliases,
             filesystem_read_only_if_exists: optional_readonly,
             filesystem_deny: deny_report,
-            filesystem_root_access: readonly_root.then_some("read-only"),
-            unix_socket_clients: readonly_root.then_some("deny"),
             landlock_mode: mode,
             landlock_enabled: enable_landlock,
             landlock_reason,
@@ -778,10 +752,6 @@ impl LaunchPlan {
             "resource_budget": self.resource_budget,
             "syscall_rules_digest": syscalls.effective_digest(self.terminal.is_some()),
         });
-        if readonly_root {
-            self.effective["filesystem_root_access"] = "read-only".into();
-            self.effective["unix_socket_clients"] = "deny".into();
-        }
         if let Some(sockets) = &declaration.syscalls.sockets {
             self.effective["socket_policy"] = serde_json::json!(sockets);
         }
@@ -978,7 +948,7 @@ fn cstring(bytes: &[u8], message: &str) -> Result<CString, LaunchError> {
 
 #[cfg(test)]
 pub(super) fn test_policy_source(readonly: &[&str], writable: &[&str], cwd: &str) -> String {
-    include_str!("../../../../profiles/default.toml")
+    include_str!("../../../../profiles/python-code.toml")
         .lines()
         .filter_map(|line| {
             if line.starts_with("read_only = ") {
@@ -987,8 +957,7 @@ pub(super) fn test_policy_source(readonly: &[&str], writable: &[&str], cwd: &str
                 Some(format!("read_write = {writable:?}"))
             } else if line.starts_with("working_directory = ") {
                 Some(format!("working_directory = {cwd:?}"))
-            } else if line.contains("${SANDBOX_TMP}") || line.starts_with("read_only_if_exists = ")
-            {
+            } else if line.starts_with("TMPDIR = ") || line.starts_with("read_only_if_exists = ") {
                 None
             } else {
                 Some(line.to_owned())

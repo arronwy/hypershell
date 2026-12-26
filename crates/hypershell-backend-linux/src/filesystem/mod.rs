@@ -59,10 +59,6 @@ impl PreparedFilesystem {
         &self.denied
     }
 
-    pub(crate) fn missing_denies(&self) -> &[PathBuf] {
-        &self.missing_denies
-    }
-
     pub(crate) fn denies_path(&self, path: &Path) -> bool {
         self.denied
             .iter()
@@ -119,19 +115,6 @@ impl PreparedFilesystem {
             scratch.set_owner(uid, gid)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn prepare_cargo_cache(&mut self, source: &Path) -> Result<(), LaunchError> {
-        if let Some(scratch) = &mut self.scratch {
-            scratch.prepare_cargo_cache(source)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn is_cargo_cache_lock(&self, path: &Path) -> bool {
-        self.scratch
-            .as_ref()
-            .is_some_and(|scratch| scratch.is_cargo_cache_lock(path))
     }
 
     pub(crate) fn mark_active(&self) {

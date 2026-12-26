@@ -22,7 +22,7 @@ with Sandbox(profile="python-code", workspace=workspace) as sandbox:
 
 Use `Sandbox.from_file("trusted.toml", workspace=workspace)` to select a complete v1 policy file. Supply absolute `workspace` and `agent_root` bindings when the selected policy references them. Rust validates declarations and prepares the runtime policy. A job can narrow filesystem grants or add denials with `filesystem`, `capability_drop`, and `additional_deny`. The SDK exposes `generation` and `instance_id` on the result alongside both digests.
 
-The SDK uses the narrow platform profile by default. A trusted caller can select `profile="developer"` explicitly to use verified local development grants. On Linux and macOS this may let `Executor.run(path=...)` load an ordinary script outside the workspace, subject to host permissions and sensitive-path masks. Writes still require an authorized writable path.
+The SDK selects its platform-specific profile by default. Use `profile="default"` to opt into host networking and the workspace development policy declared by the platform’s TOML.
 
 In a trusted profile, set `[isolation]` fields `process_view`, `ipc_scope`, and `hostname_scope` to `private` or `inherit`. Set `hostname = "agent-runner"` with `hostname_scope = "private"` to give the Linux task a custom hostname. With `hostname_scope = "inherit"`, omit `hostname` to use the launcher's UTS namespace. [Policy isolation views](../docs/policy.md#隔离视图)
 

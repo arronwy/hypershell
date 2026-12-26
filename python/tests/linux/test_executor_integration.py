@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from hypershell import Executor, HypershellError, Sandbox
+from hypershell import Executor, HypershellError
 from test_sandbox_integration import assert_reaped, sdk_environment, unprivileged_execution
 
 
@@ -68,27 +68,8 @@ def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_e
         "Path('module-marker').write_text(os.environ['TASK_ID'])\n"
         "def combine(items):\n    print('callee output')\n    return {'items': items}\n"
     )
-    outside_script = root / "host-only.py"
-    outside_marker = root / "outside-write"
-    inside_marker = workspace / "host-only-marker"
-    outside_script.write_text(
-        "import errno\n"
-        "from pathlib import Path\n"
-        f"try: Path({str(outside_marker)!r}).touch()\n"
-        "except OSError as error:\n"
-        "    assert error.errno in (errno.EROFS, errno.EACCES, errno.EPERM), error\n"
-        "else: raise AssertionError('wrote outside the workspace')\n"
-        "Path('host-only-marker').touch()\n"
-    )
-    with Sandbox(workspace=workspace) as sandbox:
-        read_denied = sandbox.run(["/bin/cat", str(outside_script)])
-    assert not read_denied.ok and not read_denied.stdout
-    assert_reaped(read_denied)
-    with Executor(workspace=workspace) as narrow:
-        denied = narrow.run(path=outside_script, timeout=2)
-    assert not denied.execution_ok and b"FileNotFoundError" in denied.stderr
-    assert not inside_marker.exists()
-
+    ungranted_script = root / "host-only.py"
+    ungranted_script.write_text("from pathlib import Path\nPath('host-only-marker').touch()\n")
     with Executor(workspace=workspace) as executor:
         script_result = executor.run(path=script)
         call_result = executor.call(
@@ -96,17 +77,18 @@ def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_e
             {"items": [1, True, None, "文本"]},
             env={"TASK_ID": "loaded inside Worker"},
         )
-    with Executor(profile="developer", workspace=workspace) as developer:
-        outside_result = developer.run(path=outside_script, timeout=2)
+        denied = executor.run(path=ungranted_script, timeout=1)
+    with Executor(profile="default", workspace=workspace) as executor:
+        explicit_denied = executor.run(path=ungranted_script, timeout=2)
+    assert not explicit_denied.execution_ok and b"FileNotFoundError" in explicit_denied.stderr
     assert script_result.ok and script_result.stdout == b"__main__\n"
     assert call_result.ok and json.loads(call_result.stdout) == {"items": [1, True, None, "文本"]}
     assert call_result.stderr == b"callee output\n"
     assert (workspace / "script-marker").is_file()
     assert (workspace / "module-marker").read_text() == "loaded inside Worker"
-    assert outside_result.ok, outside_result.stderr
-    assert inside_marker.is_file()
-    assert not outside_marker.exists()
-    for result in (script_result, call_result, outside_result, denied):
+    assert not (workspace / "host-only-marker").exists()
+    assert not denied.execution_ok and b"FileNotFoundError" in denied.stderr
+    for result in (script_result, call_result, denied):
         assert_reaped(result)
 
 

@@ -201,16 +201,11 @@ impl NamespacePlan {
         };
         let mut grants = Vec::new();
         let mut requested_aliases = Vec::new();
-        let readonly_root = filesystem
-            .readonly()
-            .iter()
-            .any(|path| path == Path::new("/"));
-        let writable_root = filesystem
+        let root_access = filesystem
             .writable()
             .iter()
             .any(|path| path == Path::new("/"));
-        let root_access = readonly_root || writable_root;
-        if writable_root && !runtime_read_only.is_empty() {
+        if root_access && !runtime_read_only.is_empty() {
             return Err(invalid(
                 "writable root conflicts with private runtime mounts",
             ));
@@ -220,7 +215,7 @@ impl NamespacePlan {
             (filesystem.writable(), true),
         ] {
             for path in paths {
-                let root = path == Path::new("/");
+                let root = writable && path == Path::new("/");
                 if !root {
                     validate_path(path, writable, private_pid)?;
                 }
@@ -249,13 +244,6 @@ impl NamespacePlan {
                     filesystem.validate_readonly_link(path, host_path)?;
                 }
                 let stat = stat_fd(source.as_raw_fd())?;
-                if filesystem.is_cargo_cache_lock(path)
-                    && (stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1)
-                {
-                    return Err(invalid(
-                        "shared Cargo cache lock must be a singly linked file",
-                    ));
-                }
                 let proc_root = path == Path::new("/proc");
                 if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
                     if proc_root {
@@ -379,30 +367,6 @@ impl NamespacePlan {
                 )));
             }
             aliases.push(requested.compile(&grants, filesystem.denied())?);
-        }
-        if readonly_root {
-            for path in filesystem.missing_denies() {
-                // A masked ancestor already hides the missing entry. Otherwise
-                // a writable parent must not leave an unprotected path slot.
-                if filesystem
-                    .denied()
-                    .iter()
-                    .any(|deny| path.starts_with(&deny.resolved))
-                {
-                    continue;
-                }
-                if grants
-                    .iter()
-                    .rev()
-                    .find(|grant| grant.directory && path.starts_with(&grant.path))
-                    .is_some_and(|grant| grant.writable)
-                {
-                    return Err(invalid(format!(
-                        "missing deny {} is inside a writable mount",
-                        path.display()
-                    )));
-                }
-            }
         }
         let deny_mounts =
             DenyMounts::prepare(filesystem.denied(), &grants, root_access, readonly_links)?;

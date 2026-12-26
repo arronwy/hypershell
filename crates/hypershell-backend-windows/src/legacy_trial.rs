@@ -1312,24 +1312,6 @@ impl<'a> TrialCoordinator<'a> {
                         crate::system_command_interpreter()?.into_os_string(),
                     ));
                 }
-                for (key, leaf) in [
-                    ("CARGO_HOME", "cargo"),
-                    ("npm_config_cache", "npm-cache"),
-                    ("npm_config_store_dir", "pnpm-store"),
-                    ("PIP_CACHE_DIR", "pip-cache"),
-                ] {
-                    // An explicitly authorized external cache can supply a
-                    // profile value. Never infer one from the service account.
-                    if !environment
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(key))
-                    {
-                        environment.push((
-                            key.into(),
-                            legacy_launch::environment_path(&scratch.path().join(leaf))?,
-                        ));
-                    }
-                }
                 let git_root = discover_git_root(program)?;
                 legacy_launch::add_command_environment(
                     &mut environment,
@@ -1337,6 +1319,12 @@ impl<'a> TrialCoordinator<'a> {
                     program,
                     workspace,
                     git_root.as_deref(),
+                    snapshot
+                        .declaration()
+                        .identity
+                        .inherit_environment
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case("PATH")),
                 )?;
                 crate::legacy_access::worker_may_launch(token.as_handle(), program, workspace)?;
                 let limits = TrialLimits::from_snapshot(
@@ -1430,7 +1418,7 @@ fn merge_profile_environment(
             continue;
         }
         match name.to_ascii_uppercase().as_str() {
-            "APPDATA" | "HOME" | "LOCALAPPDATA" | "TEMP" | "TMP" | "USERPROFILE" => {
+            "APPDATA" | "HOME" | "LOCALAPPDATA" | "TEMP" | "TMP" | "TMPDIR" | "USERPROFILE" => {
                 // The compiler binds SANDBOX_TMP to the root; launch uses a job-private child.
                 if same_private_root(value, scratch, scratch_root) {
                     continue;
@@ -1449,18 +1437,6 @@ fn merge_profile_environment(
                 {
                     *current = legacy_launch::environment_path(Path::new(value))?;
                 }
-                continue;
-            }
-            "PATH" => {
-                // PATH changes lookup only. The worker token and exact ACL plan
-                // continue to enforce access to every selected image.
-                let paths = std::env::split_paths(value)
-                    .map(|path| legacy_launch::environment_path(&path))
-                    .collect::<io::Result<Vec<_>>>()?;
-                values.push((
-                    key.clone(),
-                    std::env::join_paths(paths).map_err(io::Error::other)?,
-                ));
                 continue;
             }
             "SYSTEMROOT" => {

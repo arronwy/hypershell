@@ -104,7 +104,8 @@ impl LaunchSpec {
         env.extend(policy.environment.clone());
         for (key, value) in std::mem::take(&mut self.env) {
             if policy
-                .fixed_environment_value(&key)
+                .environment
+                .get(&key)
                 .is_some_and(|fixed| *fixed != value)
             {
                 return Err(LaunchError::InvalidPlan(format!(

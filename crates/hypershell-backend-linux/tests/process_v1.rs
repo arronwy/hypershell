@@ -8,7 +8,7 @@ use hypershell_backend_linux::{
 };
 use hypershell_core::policy::{
     CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicySnapshot, BUILTIN_PROFILES, DEVELOPER_PROFILE,
+    PolicySnapshot,
 };
 use std::{
     fs,
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const DEFAULT_PROFILE: &str = include_str!("../../../profiles/default.toml");
+const BASE_PROFILE: &str = include_str!("../../../profiles/python-code.toml");
 
 struct Fixture {
     workspace: PathBuf,
@@ -51,7 +51,7 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join(", ");
         let mut in_filesystem = false;
-        DEFAULT_PROFILE
+        BASE_PROFILE
             .lines()
             .map(|line| {
                 if line.starts_with('[') {
@@ -938,12 +938,8 @@ fn direct_script_under_a_shared_directory_is_refused_before_execution() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
     // A nested file bind cannot stabilize the directory entries in the shared
     // parent mount. Even with an exact allow, this route must fail closed.
-    let source = fixture.source(&[], &[&script]).replace(
-        "script_launch = \"interpret\"",
-        "script_launch = \"refuse\"",
-    );
     let plan = LaunchPlan::prepare(
-        fixture.snapshot_from_source(&source).unwrap(),
+        fixture.snapshot_with_reads(&[], &[&script]).unwrap(),
         LaunchSpec::new([script.as_os_str()]),
     )
     .and_then(|plan| plan.compile_enforcement(&probe))
@@ -999,12 +995,7 @@ fn root_test_plan(
     launch: LaunchSpec,
     probe: &ProbeReport,
 ) -> Option<LaunchPlan> {
-    let root = snapshot
-        .fs()
-        .writable()
-        .iter()
-        .chain(snapshot.fs().readonly())
-        .any(|p| p == Path::new("/"));
+    let root = snapshot.fs().writable().iter().any(|p| p == Path::new("/"));
     match LaunchPlan::prepare(snapshot, launch).and_then(|plan| plan.compile_enforcement(probe)) {
         Ok(plan) => Some(plan),
         Err(LaunchError::InvalidPlan(reason))
@@ -1028,7 +1019,7 @@ fn writable_root_access_outside_workspace_is_scoped_to_the_profile() {
     let outside = fixture.root.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("original"), b"fixture").unwrap();
-    let with_root = DEFAULT_PROFILE.replacen("read_write = [", r#"read_write = ["/", "#, 1);
+    let with_root = BASE_PROFILE.replacen("read_write = [", r#"read_write = ["/", "#, 1);
     let code = r#"
 from pathlib import Path
 import errno
@@ -1048,9 +1039,9 @@ else:
         raise AssertionError('default profile wrote outside the workspace')
 "#;
     for (source, expected) in [
-        (DEFAULT_PROFILE, "deny"),
+        (BASE_PROFILE, "deny"),
         (with_root.as_str(), "allow"),
-        (DEFAULT_PROFILE, "deny"),
+        (BASE_PROFILE, "deny"),
     ] {
         let snapshot = fixture.snapshot_from_source(source).unwrap();
         let argv = [
@@ -1070,204 +1061,6 @@ else:
     }
     assert_eq!(fs::read(outside.join("result")).unwrap(), b"shared");
     assert!(!outside.join("original").exists());
-}
-
-#[test]
-fn developer_readonly_root_masks_sensitive_paths_and_preserves_writable_mounts() {
-    let Some(probe) = delegated_probe() else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let outside = fixture.root.join("ordinary");
-    let denied_file = fixture.root.join("sensitive-file");
-    let missing_readonly = fixture.root.join("missing-sensitive");
-    let denied_dir = fixture.root.join("sensitive-dir");
-    fs::write(&outside, b"ordinary").unwrap();
-    fs::write(&denied_file, b"file").unwrap();
-    fs::create_dir(&denied_dir).unwrap();
-    fs::write(denied_dir.join("child"), b"directory").unwrap();
-    std::os::unix::fs::symlink(&denied_file, fixture.work("file-alias")).unwrap();
-    let socket = fixture.root.join("host.sock");
-    // Keep the address below sockaddr_un's bound even with a long TMPDIR.
-    use std::os::fd::AsRawFd;
-    let parent = fs::File::open(&fixture.root).unwrap();
-    let addr = format!("/proc/self/fd/{}/host.sock", parent.as_raw_fd());
-    let _socket = std::os::unix::net::UnixListener::bind(addr).unwrap();
-
-    let developer_source = BUILTIN_PROFILES
-        .iter()
-        .find(|(name, _)| *name == DEVELOPER_PROFILE)
-        .unwrap()
-        .1;
-    let declaration =
-        PolicyDeclaration::parse_builtin(DEVELOPER_PROFILE, developer_source).unwrap();
-    let context = CompileContext {
-        workspace: fixture.workspace.clone(),
-        job_scratch: fixture.root.clone(),
-        agent_root: PathBuf::new(),
-        uid: unsafe { libc::geteuid() },
-    };
-    let job = JobRestrictions {
-        filesystem: Some(JobFilesystemRestrictions {
-            deny: vec![
-                denied_file.to_str().unwrap().to_owned(),
-                denied_dir.to_str().unwrap().to_owned(),
-                missing_readonly.to_str().unwrap().to_owned(),
-            ],
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let compiler = PolicyCompiler::new(None);
-    let default = PolicyDeclaration::parse_builtin("default", DEFAULT_PROFILE).unwrap();
-    let narrow = Arc::new(
-        compiler
-            .prepare(
-                "default",
-                &default,
-                &context,
-                1,
-                &JobRestrictions::default(),
-            )
-            .unwrap(),
-    );
-    assert!(!narrow
-        .fs()
-        .readonly()
-        .iter()
-        .any(|path| path == Path::new("/")));
-    let narrow_code = r#"
-import socket
-import sys
-from pathlib import Path
-
-try:
-    Path(sys.argv[1]).read_bytes()
-except (FileNotFoundError, PermissionError):
-    pass
-else:
-    raise AssertionError('default must not read the ordinary host file')
-with socket.socket(socket.AF_UNIX):
-    pass
-"#;
-    let narrow_plan = LaunchPlan::prepare(
-        narrow,
-        LaunchSpec::new([
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            narrow_code,
-            outside.to_str().unwrap(),
-        ]),
-    )
-    .unwrap()
-    .compile_enforcement(&probe)
-    .unwrap();
-    let outcome = Launcher::new().unwrap().execute(narrow_plan).unwrap();
-    assert_eq!(outcome.exit_code, 0, "narrow default: {outcome:?}");
-
-    let snapshot = Arc::new(
-        compiler
-            .prepare(DEVELOPER_PROFILE, &declaration, &context, 1, &job)
-            .unwrap(),
-    );
-    assert!(snapshot
-        .fs()
-        .readonly()
-        .iter()
-        .any(|path| path == Path::new("/")));
-
-    let blocked_job = JobRestrictions {
-        filesystem: Some(JobFilesystemRestrictions {
-            deny: vec![fixture
-                .work("missing-sensitive")
-                .to_str()
-                .unwrap()
-                .to_owned()],
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let blocked = Arc::new(
-        compiler
-            .prepare(DEVELOPER_PROFILE, &declaration, &context, 1, &blocked_job)
-            .unwrap(),
-    );
-    let error = LaunchPlan::prepare(blocked, LaunchSpec::new(["/usr/bin/true"]))
-        .and_then(|plan| plan.compile_enforcement(&probe))
-        .err()
-        .expect("absent deny below a writable root must fail closed");
-    assert!(
-        error.to_string().contains("is inside a writable mount"),
-        "{error}"
-    );
-
-    let code = r#"
-import errno
-import os
-from pathlib import Path
-import socket
-import sys
-outside, denied_file, denied_dir, host_socket = map(Path, sys.argv[1:])
-assert outside.read_bytes() == b'ordinary'
-for path in (denied_file, denied_dir / 'child', Path('file-alias')):
-    try:
-        path.read_bytes()
-    except OSError as error:
-        assert error.errno in (errno.EACCES, errno.ENOENT), error
-    else:
-        raise AssertionError(path)
-assert os.statvfs(outside).f_flag & os.ST_RDONLY
-assert not os.statvfs('.').f_flag & os.ST_RDONLY
-Path('output').write_text('workspace')
-assert host_socket.is_socket()
-try:
-    socket.socket(socket.AF_UNIX)
-except PermissionError:
-    pass
-else:
-    raise AssertionError('host Unix socket clients must be disabled')
-with socket.socket(socket.AF_INET):
-    pass
-left, right = socket.socketpair()
-left.sendall(b'ipc')
-assert right.recv(3) == b'ipc'
-assert not Path('/sys/kernel').exists()
-"#;
-    let argv = [
-        "/usr/bin/python3",
-        "-I",
-        "-S",
-        "-c",
-        code,
-        outside.to_str().unwrap(),
-        denied_file.to_str().unwrap(),
-        denied_dir.to_str().unwrap(),
-        socket.to_str().unwrap(),
-    ];
-    let Some(plan) = root_test_plan(snapshot, LaunchSpec::new(argv), &probe) else {
-        return;
-    };
-    let report = plan.enforcement_report().unwrap();
-    assert_eq!(report.filesystem_root_access, Some("read-only"));
-    assert_eq!(report.unix_socket_clients, Some("deny"));
-    let masked = report.filesystem_deny["masked"].as_array().unwrap();
-    assert!(masked.contains(&serde_json::json!(denied_file)));
-    assert!(masked.contains(&serde_json::json!(denied_dir)));
-    let absent = report.filesystem_deny["ignored_missing"]
-        .as_array()
-        .unwrap();
-    assert!(absent.contains(&serde_json::json!(missing_readonly)));
-    assert_eq!(
-        report.filesystem_deny["missing_policy"],
-        "reject-if-writable-otherwise-unmasked"
-    );
-    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
-    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
-    assert_eq!(fs::read(fixture.work("output")).unwrap(), b"workspace");
-    assert_eq!(fs::read(denied_file).unwrap(), b"file");
-    assert_eq!(fs::read(denied_dir.join("child")).unwrap(), b"directory");
 }
 
 #[test]

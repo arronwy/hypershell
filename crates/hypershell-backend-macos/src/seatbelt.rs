@@ -192,10 +192,6 @@ impl LaunchPlan {
             .iter()
             .flat_map(|rule| [rule.declared.clone(), rule.resolved.clone()])
             .collect();
-        let read_root = readonly.iter().any(|path| path == Path::new("/"));
-        if filesystem.has_protected_default_read_root() {
-            deny.extend_from_slice(filesystem.missing_denies());
-        }
         deny.sort();
         deny.dedup();
         let resources = &document.resources;
@@ -227,8 +223,6 @@ impl LaunchPlan {
                     "installation": "not_attempted",
                     "network": network_mode,
                     "filesystem": "path_access",
-                    "filesystem_read_scope": if read_root { "host_root" } else { "grants" },
-                    "filesystem_deny_paths": &deny,
                     "host_process_visibility": "restricted",
                     "kill_scope": "process_group",
                     "descendant_cleanup": if descendants_possible {
@@ -266,7 +260,8 @@ impl LaunchPlan {
                 return Err(invalid("invalid task environment name or value"));
             }
             if task
-                .fixed_environment_value(key)
+                .environment
+                .get(key)
                 .is_some_and(|fixed| fixed != value)
             {
                 return Err(invalid(
@@ -285,11 +280,7 @@ impl LaunchPlan {
             &executable,
             document,
             !host_network,
-            filesystem.has_protected_default_read_root(),
         )?;
-        if host_network && filesystem.has_protected_default_read_root() {
-            plan.profile += "(deny network-outbound (remote unix-socket))\n";
-        }
         if let Some(ipc) = &document.operations.ipc {
             for (paths, operation, endpoint) in [
                 (&ipc.unix_connect_paths, "network-outbound", "remote"),
@@ -601,7 +592,6 @@ fn generate_profile(
     entry: &Path,
     document: &PolicyDocumentV1,
     offline: bool,
-    protected_root: bool,
 ) -> Result<String, ExecutionError> {
     let native = native_policy(document);
     let default_files = Default::default();
@@ -739,7 +729,7 @@ fn generate_profile(
             profile += &format!("(allow sysctl-read (sysctl-name {name:?}))\n");
         }
     }
-    profile += "(allow file-read* (literal \"/\"))\n";
+    profile += "(allow file-read* (literal \"/\") (literal \"/dev/fd\"))\n";
     if native.is_none() {
         for service in ["com.apple.cfprefsd.daemon", "com.apple.system.logger"] {
             profile += &format!("(allow mach-lookup (global-name {service:?}))\n");
@@ -768,11 +758,6 @@ fn generate_profile(
             profile += &format!("(deny file-write* (subpath {escaped}))\n");
         }
     }
-    if protected_root {
-        // A host read grant must not add access to raw devices.
-        profile += "(deny file-read* (subpath \"/dev\"))\n";
-    }
-    profile += "(allow file-read* (literal \"/dev/fd\"))\n";
     for p in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
         let path = Path::new(p);
         if !deny.iter().any(|deny| path.starts_with(deny)) {
@@ -847,7 +832,6 @@ mod tests {
             &PolicyDocumentV1::parse(include_str!("../../../tests/macos/private-views.toml"))
                 .unwrap(),
             offline,
-            false,
         )
         .unwrap()
     }
@@ -870,7 +854,6 @@ mod tests {
             Path::new("/usr/bin/true"),
             &document,
             true,
-            false,
         )
         .unwrap();
         for rule in [
@@ -880,36 +863,6 @@ mod tests {
         ] {
             assert!(profile.lines().any(|line| line == rule));
         }
-        compile_profile(&profile);
-    }
-
-    #[test]
-    fn protected_root_keeps_only_existing_device_exceptions() {
-        let document =
-            PolicyDocumentV1::parse(include_str!("../../../profiles/macos/tool-execution.toml"))
-                .unwrap();
-        let profile = generate_profile(
-            &[PathBuf::from("/")],
-            &[],
-            &[PathBuf::from("/dev/null")],
-            &std::env::current_exe().unwrap(),
-            Path::new("/usr/bin/true"),
-            &document,
-            false,
-            true,
-        )
-        .unwrap();
-        let index = |rule: &str| profile.find(rule).unwrap();
-        assert!(
-            index(r#"(allow file-read* (subpath "/"))"#)
-                < index(r#"(deny file-read* (subpath "/dev"))"#)
-        );
-        assert!(
-            index(r#"(deny file-read* (subpath "/dev"))"#)
-                < index(r#"(allow file-read* (literal "/dev/fd"))"#)
-        );
-        assert!(!profile.contains(r#"(allow file-read* (literal "/dev/null"))"#));
-        assert!(profile.contains(r#"(deny file-read* file-write* (subpath "/dev/null"))"#));
         compile_profile(&profile);
     }
 

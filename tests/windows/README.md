@@ -36,13 +36,19 @@ grants that interpreter installation read-only access for Python jobs.
 From an ordinary desktop session, run the native default-policy control with:
 
 ```powershell
-py tests/windows/read_scope.py --runtime $runtime
+py tests/windows/read_scope.py --runtime $runtime --profile-file profiles/windows/default.toml
 ```
 
-The fixture runs tools in two versions outside the task PATH, preserves their
-read-only install tree, and verifies that neither a direct path nor a
-workspace junction can expose a neighboring synthetic credential, even when
-host Program Files variables and PATH point there. A project configuration remains readable and bulk deletion succeeds inside the workspace.
+The fixture selects `default` explicitly and repeats the filesystem checks with
+the same profile TOML loaded from a file. It runs two installed tool versions,
+checks PATH order and job-local deny filtering, and verifies that an unapproved
+host file remains unreadable through both the original path and a workspace junction.
+
+The explicit `default` profile uses Windows MXC with host networking, subject to
+the host firewall. Its optional system-tool paths use the standard Windows install
+locations on C:. For nonstandard installations, copy the profile and set the
+installation paths in `filesystem.read_only_if_exists`. The implicit Windows
+profile and an explicit `windows-tool-execution` both retain offline networking.
 
 ## MXC interactive terminal acceptance
 

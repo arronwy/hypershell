@@ -568,8 +568,9 @@ rules = [{ id = "home", endpoint = "example-https", methods = ["GET"], paths = [
                                     for e in result.execution["network_proxy_audit"]):
                     raise RuntimeError(result.execution)
         else:
+            options = ["--profile", profile] if profile is not None else []
             result = subprocess.run([runtime, "run", "--workspace", workspace,
-                                     "--profile", profile, "--", *argv],
+                                     *options, "--", *argv],
                                     capture_output=True, timeout=150)
         status = result.exit_code if use_sdk else result.returncode
         if status != 0:
@@ -607,9 +608,14 @@ function Check-Blocked($address, $port) {
         v6.listen()
         ports = (v4.getsockname()[1], v6.getsockname()[1])
         for use_sdk in ([False, True] if sdk else [False]):
-            for profile, expected, expect_https in [
-                    ("windows-tool-execution", "blocked", "$false"),
-                    ("windows-network-host", "connected", "$true")]:
+            profiles = [
+                ("windows-tool-execution", "blocked", "$false"),
+                ("windows-network-host", "connected", "$true"),
+                ("default", "connected", "$true"),
+            ]
+            if not use_sdk:
+                profiles.append((None, "blocked", "$false"))
+            for profile, expected, expect_https in profiles:
                 run(profile, "$checks = & { " + loopback_payload(*ports) + "}\n"
                     + f"if ($checks.Count -ne 2 -or ($checks -ne '{expected}')) {{exit 31}}\n"
                     + get + f"if (($LASTEXITCODE -eq 0) -ne {expect_https}) {{exit 32}}\nexit 0", use_sdk)

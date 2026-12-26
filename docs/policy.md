@@ -26,18 +26,11 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 `dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，Linux syscall 规则默认拒绝再次修改身份和补充组。可信 profile 可对受支持的调用显式声明例外，内核仍检查身份和能力。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
 
-## 内置 Profile 的宿主路径
+## 显式 default 的宿主路径
 
-程序分别嵌入 [Linux](../profiles/developer.paths.toml)、[macOS](../profiles/macos/developer.paths.toml)
-和 [Windows MXC](../profiles/windows/developer.paths.toml) 的开发者路径清单。清单只记录敏感路径和
-工具、缓存目录候选。路径格式与平台归属由内置清单测试校验。该清单是程序内部数据，
-公开加载入口接受 v1 策略文件。各平台复用现有的 v1 模板，只有选中真正的内置
-`developer` 才会核验并应用这些路径。`profile show` 显示基础模板，`profile init` 导出普通窄策略。
-用 `check --profile developer --json` 运行预检并查看当前后端提供的准备报告。
+[Linux](../profiles/default.toml)、[macOS](../profiles/macos/default.toml) 和 [Windows MXC](../profiles/windows/default.toml) 的 `default` 模板使用普通 v1 字段。用 `check --profile default --json` 查看当前后端提供的预检报告。
 
-Linux、macOS 内置开发策略使用宿主只读根与敏感路径拒读。Windows MXC 使用较窄的专用工具目录
-及可信工具路径。Windows Legacy 沿用 worker 账户的 ACL 和授权工作区。只读根不增加写入权限。
-各后端对敏感路径、后续创建文件与别名的处理见 [文件系统](filesystem.md)。
+`${HOST_HOME}` 解析为可信宿主账户目录。变量只提供路径。模板在 `read_only_if_exists` 声明可选的工具安装路径，任务临时主目录则通过环境配置指定。显式请求继承 PATH 时，按任务最终文件系统授权过滤绝对目录和解析后的路径，同时保留平台搜索顺序。工作区可以存放由用户或项目管理的持久缓存。
 
 ## 跨平台运行时限
 
@@ -294,8 +287,7 @@ devices_allow = []
 
 任务私有 mount namespace 遮住授权视图中命中的目录。挂载点自身可能仍可见，但只呈现空挂载的元数据。符号链接由内核解析，指向被遮蔽目录的链接会受该遮蔽约束，指向获准副本的链接仍可使用。副本、硬链接、bind 别名与其他 grant 视图各自按路径判断。策略作者需逐一声明需要遮蔽的目录，或将它们排除在授权范围之外。Linux 无需不可变文件系统，也不会扫描目录查找别名。
 
-Linux 自定义策略未配置根写授权时仅支持目录级拒绝，准备时发现已存在的目标为非目录会返回不支持。
-内置 Linux 只读根支持遮蔽已存在的普通敏感文件和目录。若路径不存在，包括符号链接悬空或某个中间组件为非目录，准备报告会发出警告，CLI `run` 也将警告输出到 stderr。本次任务跳过该项，其声明仍参与 `document_hash`，实际未安装的遮蔽不进入 `policy_hash`。准备时有目录但启动安装无法核验时，任务在载荷执行前失败。
+Linux 未配置根写授权时仅支持目录级拒绝，准备时发现已存在的目标为非目录会返回不支持。若路径不存在，包括符号链接悬空或某个中间组件为非目录，准备报告会发出警告，CLI `run` 也将警告输出到 stderr。本次任务跳过该项，其声明仍参与 `document_hash`，实际未安装的遮蔽不进入 `policy_hash`。准备时有目录但启动安装无法核验时，任务在载荷执行前失败。
 
 遮蔽固定到启动时核验的目录项。同路径的私有祖先挂载可限制任务内的目录重命名。宿主在另一个命名空间对共享目录树进行重命名、删除或替换可能改变任务视图，Runtime 不追踪这种变化或重新安装遮蔽。
 

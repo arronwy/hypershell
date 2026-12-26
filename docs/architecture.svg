@@ -34,7 +34,7 @@
   <text x="415" y="182" class="bd">Sandbox · Executor · Result</text>
   <text x="415" y="198" class="bd">client（proto=3 传输）</text>
   <rect x="758" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
-  <text x="772" y="162" class="bt">策略预设与内置扩展 profiles/</text>
+  <text x="772" y="162" class="bt">策略预设 profiles/*.toml</text>
   <text x="772" y="182" class="bd">python-code · agent-base</text>
   <text x="772" y="198" class="bd">jiuwenswarm · macOS 变体</text>
   <rect x="1115" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>

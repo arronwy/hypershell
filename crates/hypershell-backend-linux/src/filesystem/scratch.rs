@@ -43,7 +43,6 @@ pub(super) struct ScratchLease {
     root: OwnedFd,
     identity: Identity,
     private_tmp: Option<(OwnedFd, Identity)>,
-    cargo_cache_source: Option<PathBuf>,
     active: AtomicBool,
     cleaned: bool,
 }
@@ -104,7 +103,6 @@ impl ScratchLease {
             root,
             identity,
             private_tmp: None,
-            cargo_cache_source: None,
             active: AtomicBool::new(false),
             cleaned: false,
         })
@@ -128,69 +126,29 @@ impl ScratchLease {
     }
 
     pub(super) fn create_private_tmp(&mut self) -> Result<PathBuf, LaunchError> {
+        self.verify_name()?;
         if self.private_tmp.is_some() {
             return Err(invalid("private tmp was already prepared"));
         }
-        let (tmp, stat) = self.create_private_child(c"tmp")?;
-        if stat.st_uid != self.identity.owner {
+        // SAFETY: root pins our exclusively created directory. The fixed name
+        // is one component, and mkdirat never adopts an existing tmp object.
+        if unsafe { libc::mkdirat(self.root.as_raw_fd(), c"tmp".as_ptr(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let tmp = open_at(
+            self.root.as_raw_fd(),
+            c"tmp",
+            libc::O_PATH | libc::O_DIRECTORY,
+        )?;
+        let stat = stat_fd(tmp.as_raw_fd())?;
+        if stat.st_uid != self.identity.owner
+            || Identity::of(&stat) != Identity::of(&stat_at(self.root.as_raw_fd(), c"tmp")?)
+        {
             return Err(invalid("private tmp identity changed during preparation"));
         }
         restore_directory_mode(tmp.as_raw_fd(), &stat)?;
         self.private_tmp = Some((tmp, Identity::of(&stat)));
         Ok(self.path.join("tmp"))
-    }
-
-    fn create_private_child(&self, name: &CStr) -> Result<(OwnedFd, libc::stat), LaunchError> {
-        self.verify_name()?;
-        // SAFETY: the scratch handle is live and callers use a fixed, single-component name.
-        if unsafe { libc::mkdirat(self.root.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let child = open_at(
-            self.root.as_raw_fd(),
-            name,
-            libc::O_PATH | libc::O_DIRECTORY,
-        )?;
-        let stat = stat_fd(child.as_raw_fd())?;
-        if Identity::of(&stat) != Identity::of(&stat_at(self.root.as_raw_fd(), name)?) {
-            return Err(invalid(
-                "private scratch child identity changed during preparation",
-            ));
-        }
-        Ok((child, stat))
-    }
-
-    pub(super) fn prepare_cargo_cache(&mut self, source: &Path) -> Result<(), LaunchError> {
-        let (cargo, stat) = self.create_private_child(c"cargo")?;
-        let root_stat = stat_fd(self.root.as_raw_fd())?;
-        restore_directory_mode(cargo.as_raw_fd(), &stat)?;
-        if (stat.st_uid, stat.st_gid) != (root_stat.st_uid, root_stat.st_gid) {
-            crate::identity::set_resource_owner(
-                cargo.as_raw_fd(),
-                root_stat.st_uid,
-                root_stat.st_gid,
-            )?;
-        }
-        for name in [c"registry", c".package-cache", c".package-cache-mutate"] {
-            let source = source.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-            let target = CString::new(source.as_os_str().as_bytes())
-                .map_err(|_| invalid("Cargo cache target contains NUL"))?;
-            // SAFETY: both strings and the pinned child directory remain live.
-            if unsafe { libc::symlinkat(target.as_ptr(), cargo.as_raw_fd(), name.as_ptr()) } < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        self.cargo_cache_source = Some(source.to_owned());
-        Ok(())
-    }
-
-    pub(super) fn is_cargo_cache_lock(&self, path: &Path) -> bool {
-        self.cargo_cache_source.as_deref().is_some_and(|source| {
-            path.parent() == Some(source)
-                && path
-                    .file_name()
-                    .is_some_and(|name| name == ".package-cache" || name == ".package-cache-mutate")
-        })
     }
 
     pub(super) fn pin_grant(&self, path: &Path) -> Result<OwnedFd, LaunchError> {
@@ -549,7 +507,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        os::unix::fs::{symlink, MetadataExt, PermissionsExt},
         sync::atomic::AtomicU64,
     };
 
@@ -644,11 +602,9 @@ mod tests {
         symlink("nested", fixture.job().join("link")).unwrap();
         assert!(lease.pin_grant(&fixture.job().join("link")).is_err());
         assert!(lease.pin_grant(&fixture.job().join("link/file")).is_err());
-        assert!(
-            lease
-                .pin_grant(&fixture.job().join("nested/../nested/file"))
-                .is_err()
-        );
+        assert!(lease
+            .pin_grant(&fixture.job().join("nested/../nested/file"))
+            .is_err());
         assert!(lease.pin_grant(&fixture.0.join("outside")).is_err());
         fs::rename(fixture.job(), fixture.0.join("moved")).unwrap();
         fs::create_dir(fixture.job()).unwrap();

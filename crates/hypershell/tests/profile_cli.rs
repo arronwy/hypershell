@@ -88,7 +88,6 @@ fn bundled_profiles_validate_complete_documents_without_kernel_probes() {
     let entries = json(&listed);
     for name in [
         "default",
-        "developer",
         "python-code",
         "agent-base",
         "hermes",
@@ -446,9 +445,9 @@ fn profile_arguments_are_strict_and_probe_rejects_policy_context() {
 }
 
 #[test]
-fn only_run_and_check_default_to_the_developer_profile() {
+fn implicit_run_and_check_keep_the_legacy_profile() {
     let fixture = Fixture::new();
-    fixture.write("config/hypershell/profiles/developer.toml", "invalid TOML");
+    fixture.write("config/hypershell/profiles/python-code.toml", "invalid TOML");
 
     for args in [vec!["run", "--", "/bin/true"], vec!["check", "--json"]] {
         let result = fixture.run(&args);
@@ -466,6 +465,10 @@ fn only_run_and_check_default_to_the_developer_profile() {
     assert_eq!(probe["scope"], "probe_only");
     assert!(probe.get("document_hash").is_none());
 
+    fixture.write(
+        "config/hypershell/profiles/python-code.toml",
+        include_str!("../../../profiles/python-code.toml"),
+    );
     let scaffold = fixture.run(&["profile", "init", "custom", "--json"]);
     assert!(scaffold.status.success(), "{scaffold:?}");
     assert_eq!(json(&scaffold)["from"], "python-code");

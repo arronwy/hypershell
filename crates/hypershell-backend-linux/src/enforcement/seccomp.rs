@@ -113,10 +113,12 @@ pub(super) fn compile(
                 "kernel does not expose the required seccomp KILL_PROCESS action",
             ));
         }
-        let unix_mode = if allow_unix_socket_clients {
+        let unix_mode = if net_mode == NetMode::Proxy && allow_unix_socket_clients {
             UnixMode::Host
-        } else {
+        } else if matches!(net_mode, NetMode::None | NetMode::Proxy) {
             UnixMode::Deny
+        } else {
+            UnixMode::Host
         };
         Ok(build_with_plan(
             // Both paths have only loopback. Unix clients stay independently gated.
@@ -137,12 +139,7 @@ pub(super) fn compile(
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (
-            allow_unix_socket_clients,
-            needs_truncate_compensation,
-            interactive,
-            syscalls,
-        );
+        let _ = (needs_truncate_compensation, interactive, syscalls);
         Err(LaunchError::Unsupported(
             "seccomp execution supports native x86_64 or AArch64",
         ))

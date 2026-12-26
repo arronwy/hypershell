@@ -68,6 +68,7 @@ pub(crate) fn private_environment(
         "LOCALAPPDATA",
         "TEMP",
         "TMP",
+        "TMPDIR",
         "USERPROFILE",
     ] {
         values.push((key.into(), private.to_owned()));
@@ -82,40 +83,46 @@ pub(crate) fn add_command_environment(
     program: &Path,
     workspace: &Path,
     git_root: Option<&Path>,
+    filtered_path: bool,
 ) -> io::Result<()> {
-    let mut paths = Vec::<PathBuf>::new();
-    let mut push = |path: &Path| -> io::Result<()> {
-        let path = environment_path(path)?;
-        if !paths
+    if !filtered_path {
+        let mut paths = Vec::<PathBuf>::new();
+        let mut push = |path: &Path| -> io::Result<()> {
+            let path = environment_path(path)?;
+            if !paths
+                .iter()
+                .any(|entry| entry.as_os_str().eq_ignore_ascii_case(&path))
+            {
+                paths.push(path.into());
+            }
+            Ok(())
+        };
+        if let Some(git_root) = git_root {
+            push(&git_root.join("cmd"))?;
+            if crate::legacy_file_plan::same_local_path(
+                program,
+                &git_root.join(r"usr\bin\bash.exe"),
+            )? {
+                push(&git_root.join(r"usr\bin"))?;
+            }
+        }
+        if let Some((_, value)) = values
             .iter()
-            .any(|entry| entry.as_os_str().eq_ignore_ascii_case(&path))
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         {
-            paths.push(path.into());
+            for path in std::env::split_paths(value) {
+                push(&path)?;
+            }
         }
-        Ok(())
-    };
-    if let Some(git_root) = git_root {
-        push(&git_root.join("cmd"))?;
-        if crate::legacy_file_plan::same_local_path(program, &git_root.join(r"usr\bin\bash.exe"))? {
-            push(&git_root.join(r"usr\bin"))?;
+        if let Some(parent) = program.parent() {
+            push(parent)?;
         }
+        push(&system_root.join("System32"))?;
+        push(system_root)?;
+        let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+        values.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
+        values.push(("PATH".into(), path));
     }
-    if let Some((_, value)) = values
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-    {
-        for path in std::env::split_paths(value) {
-            push(&path)?;
-        }
-    }
-    if let Some(parent) = program.parent() {
-        push(parent)?;
-    }
-    push(&system_root.join("System32"))?;
-    push(system_root)?;
-    let path = std::env::join_paths(paths).map_err(io::Error::other)?;
-    values.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
-    values.push(("PATH".into(), path));
     if !values
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
@@ -804,6 +811,7 @@ mod tests {
                 "LOCALAPPDATA",
                 "TEMP",
                 "TMP",
+                "TMPDIR",
                 "USERPROFILE"
             ]
         );
@@ -832,7 +840,8 @@ mod tests {
         let workspace = Path::new(r"\\?\C:\Projects\工作区;second=value");
         for program in [&bash, &git_program] {
             let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
-            add_command_environment(&mut pairs, system, program, workspace, Some(git)).unwrap();
+            add_command_environment(&mut pairs, system, program, workspace, Some(git), false)
+                .unwrap();
             let get = |key: &str| {
                 pairs
                     .iter()
@@ -862,6 +871,21 @@ mod tests {
             assert_eq!(get("GIT_CONFIG_KEY_3"), "core.fsmonitor");
             assert_eq!(get("GIT_CONFIG_VALUE_3"), "false");
         }
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    #[test]
+    fn explicit_path_keeps_the_compiler_result() {
+        let system = Path::new(r"C:\Windows");
+        let git = Path::new(r"C:\Program Files\Git");
+        let program = git.join(r"usr\bin\bash.exe");
+        let workspace = Path::new(r"C:\workspace");
+        let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
+        pairs.push(("PATH".into(), OsString::new()));
+        add_command_environment(&mut pairs, system, &program, workspace, Some(git), true)
+            .unwrap();
+        assert!(pairs.contains(&("PATH".into(), OsString::new())));
+        assert!(pairs.contains(&("GIT_CONFIG_COUNT".into(), "4".into())));
     }
 
     #[test]
