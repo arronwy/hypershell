@@ -8,7 +8,7 @@
 
 ## 固定规则、预设和兼容项
 
-表内各 ABI 编号与 syscall 名按相同顺序对应。无对应编号的架构使用其实际原生接口。
+下表列出默认限制。可由可信 profile 单独解除的项目见[系统调用例外](#系统调用例外)。表内各 ABI 编号与 syscall 名按相同顺序对应。无对应编号的架构使用其实际原生接口。
 
 | 规则 | Syscall | x86_64 | AArch64 | 条件及理由 |
 | --- | --- | --- | --- | --- |
@@ -40,7 +40,7 @@
 
 ## 系统调用例外
 
-`syscalls.allow_from_default` 只撤销所列调用的默认拒绝。下表是完整的支持名单。参数检查、架构检查和内核权限继续生效。与 profile 自己的 `additional_deny` 冲突时配置无效，Job 仍可追加拒绝。
+`syscalls.allow_from_default` 接受下列两张表中列出的例外名称。省略或空数组保留所有默认限制。架构检查和内核权限继续生效。与 profile 自己的 `additional_deny` 冲突时配置无效。Job 对底层 syscall 追加拒绝仍然优先。
 
 只添加工作负载实际需要的调用。
 
@@ -55,6 +55,19 @@
 | 组身份 | `setgid`、`setregid`、`setresgid`、`setfsgid`、`setgroups` |
 | 进程比较和内存管理 | `kcmp`、`process_madvise`、`process_mrelease` |
 | 文件系统配额和挂载树 | `quotactl_fd`、`open_tree_attr` |
+
+下列附加例外仅限 [`isolation.user_mount_mode = "external"`](policy.md#用户和挂载命名空间)。启用外部管理本身不放开任何 syscall。`chroot` 和 `unshare` 解除整项默认拒绝，其余名称只调整指定的参数检查。例如，只允许创建用户命名空间时，使用 `allow_from_default = ["clone_newuser"]`，不能填入 `"clone"`。
+
+| 例外名称 | 允许的范围 |
+|---|---|
+| `chroot` | 允许请求改变进程根目录。不会授予相应 capability |
+| `unshare` | 允许整个调用。下列三个 `clone` 标志的限制不适用于 `unshare` |
+| `clone_newuser`、`clone_newpid`、`clone_newnet` | 分别从 `clone` 参数拒绝掩码中去掉 `CLONE_NEWUSER`、`CLONE_NEWPID`、`CLONE_NEWNET`，可组合使用。其余标志限制及 `clone3` 兼容回退不变 |
+| `sched_setscheduler_other` | 额外允许 `sched_setscheduler` 向正数 TID 请求 `SCHED_OTHER`，保留原有目标 0 行为 |
+| `ioctl_fioasync` | 仅解除编号至少为 3 的描述符上的 `FIOASYNC` 拒绝 |
+| `fcntl_setown` | 仅允许编号至少为 3 的描述符上的 `F_SETOWN`，目标为正数 PID。进程组、`F_SETSIG` 和 `F_SETOWN_EX` 仍受限 |
+
+调度和属主例外仍拦截运行时及已启用的任务监督进程的 PID。经典 BPF 只能检查数值，不能证明线程属于当前任务或描述符来源可信。部署方应为授予例外的一组服务提供独立的外层进程视图和合适的权限。准备报告的参数规则通过 `except` 列出已生效的参数例外，冲突检查按实际 syscall 名执行，例如 `fcntl_setown` 与 `additional_deny = ["fcntl"]` 冲突。
 
 未登记的原生 ABI 编号由过滤器返回 `ENOSYS`。下面的片段只为 `kcmp` 声明默认拒绝例外，合入已有的 `[syscalls]` 表。
 

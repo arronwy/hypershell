@@ -318,7 +318,7 @@ fn run_plan_inner(
         Some((
             socket,
             child,
-            super::seccomp::supervisor_guard(plan.snapshot.declaration().syscalls.action)?,
+            super::seccomp::supervisor_guard(&plan.snapshot.declaration().syscalls)?,
         ))
     } else {
         None
@@ -366,7 +366,7 @@ fn run_plan_inner(
     let fds = ChildFds {
         supervisor: supervision
             .as_mut()
-            .map(|(_, fd, guard)| (fd.as_raw_fd(), guard.as_mut_slice())),
+            .map(|(_, fd, guard)| (fd.as_raw_fd(), guard)),
         error_write: error_write.as_raw_fd(),
         ready_write: ready_write.as_raw_fd(),
         go_read: go_child.as_raw_fd(),

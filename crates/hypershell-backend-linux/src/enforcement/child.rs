@@ -14,7 +14,7 @@ const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 
 pub(super) struct ChildFds<'a> {
-    pub supervisor: Option<(RawFd, &'a mut [libc::sock_filter])>,
+    pub supervisor: Option<(RawFd, &'a mut super::seccomp::SupervisorGuard)>,
     pub error_write: RawFd,
     pub ready_write: RawFd,
     pub go_read: RawFd,

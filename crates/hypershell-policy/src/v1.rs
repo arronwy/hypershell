@@ -945,6 +945,12 @@ impl PolicyDocumentV1 {
         }
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
+        if let Err(message) = syscalls
+            .linux
+            .validate_user_mount(isolation.user_mount_mode)
+        {
+            v.error("syscalls.allow_from_default".into(), message);
+        }
         let network = read_network(&scope, &mut v, &runtime.backend);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);

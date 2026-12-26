@@ -1,6 +1,6 @@
 # Namespace / Landlock / seccomp
 
-父进程构建 namespace 计划、可选 Landlock ruleset 与 classic BPF。Exec 子进程按凭证 → namespace（含配置的主机名）→ capabilities → cwd → NNP → 可选 Landlock → 资源限额 → seccomp → ready/go → FD 清理 → exec 的顺序安装。安装失败报告 `{stage, errno}`、退出 125 并回收。没有 NEW_LISTENER、USER_NOTIF action 或 supervisor dispatcher，未实现的 supervisor/approval 标记 trait 已移除。
+父进程按策略构建 namespace 计划、Landlock ruleset 与 classic BPF。Exec 子进程按凭证 → namespace（含配置的主机名）→ capabilities → cwd → NNP → 选中的 Landlock 规则 → 资源限额 → seccomp → ready/go → FD 清理 → exec 的顺序安装。安装失败报告 `{stage, errno}`、退出 125 并回收。没有 NEW_LISTENER、USER_NOTIF action 或 supervisor dispatcher，未实现的 supervisor/approval 标记 trait 已移除。
 
 namespace 改造的运行时与安全边界回归由工作区集成测试覆盖（`cargo test --workspace`）；下文描述实现契约。
 
@@ -21,7 +21,11 @@ let result = Launcher::new()?.execute(plan)?;
 
 在 `required` 模式下，编译从实际委托创建独占 cgroup 叶子，缺少有效委托或安装失败会拒绝启动。显式选择 `external` 时，部署方在启动器所在的 cgroup 管理限额。调用方应保留准备报告和 CLI JSONL 审计。 [资源管理模式](resources.md#资源管理模式) · [审计](audit.md)
 
-## 必需的 namespace 基础层
+## 用户与挂载命名空间
+
+默认采用下述私有视图。显式选择 [`isolation.user_mount_mode = "external"`](policy.md#用户和挂载命名空间) 时，后端不写映射、不切换根、不执行挂载，沿用外层的用户和挂载视图。外层状态未经核验时仅告警。载荷在 NNP 和任务监督进程分离后清除继承及 ambient 能力并收敛有效和许可集合，保留内核切换 UID 时的正常降权。该模式要求 Landlock ABI 3 或更高版本。seccomp 仍按默认规则执行，例外须单独授权。
+
+### 默认私有视图
 
 Linux 使用原生 user/mount namespace，不依赖外部 `bwrap` 二进制。可用条件包括创建 user namespace、建立 UID/GID 映射、私有化 mount propagation、建立隔离根以及使用必要的挂载接口。外层 seccomp、LSM 和 namespace 配额也必须允许这些操作。任一步骤无法完成时停止执行。`namespace_ok` 反映独立子进程的探测结果，实际执行仍必须完成安装。
 
@@ -37,9 +41,9 @@ Linux 从 `[identity]` 和 `[filesystem]` 生成凭证和挂载计划。省略 `
 
 Linux v1 显式授权可写根时，文件与目录的拒绝规则必须安装成功，见 [Linux 根目录授权](policy.md#linux-根目录授权)。其他 Linux v1 策略的 `filesystem.deny` 在私有 mount namespace 内遮蔽已存在的目标目录及其子树。准备阶段规范化绝对路径并解析符号链接。安装覆盖挂载时核验实际目录项，失败时终止任务。准备时不存在的目标警告后跳过。目录遮蔽无需 Landlock，其他已授权的硬链接、副本或 bind 视图继续受各自路径的策略约束。后续宿主目录变动由共享挂载的内核语义决定，安装器不会持续监控或重新遮蔽路径。详见 [Policy v1](policy.md#目录拒绝规则)。
 
-## 可选 Landlock 路径规则
+## Landlock 路径规则
 
-Linux 后端在实际探测可用时构建附加规则，否则记录 `LandlockUnavailable`。选中 Landlock 后，规则构造、FD 处理或安装出错会拒绝启动。较新内核 ABI 仍限制到本实现支持的 ABI3。报告包含 `filesystem_isolation`、`landlock_mode`、`landlock_enabled`、`landlock_reason`、`observed_abi` 与 `enforced_abi`，未启用时 `enforced_abi=0`。
+默认私有视图下，Linux 后端在实际探测可用时构建附加规则，否则记录 `LandlockUnavailable`。选中 Landlock 后，规则构造、FD 处理或安装出错会拒绝启动。较新内核 ABI 仍限制到本实现支持的 ABI3。报告包含 `filesystem_isolation`、`landlock_mode`、`landlock_enabled`、`landlock_reason`、`observed_abi` 与 `enforced_abi`，未启用时 `enforced_abi=0`。
 
 父进程创建只含 `handled_access_fs` 的 ruleset，最高使用 ABI3 的 REFER/TRUNCATE，不发送 ABI4+ 网络、scope、ioctl 或 audit 字段。readonly 允许读取/执行，writable 允许普通文件写入与目录操作；字符/块设备创建位纳入 handled、但不授予，防止在可写目录造设备节点。
 
@@ -54,6 +58,8 @@ Linux 的设备对象由 `devices_default` 和 `devices_allow` 选定。内置 L
 ## BPF 规则
 
 只支持原生 AArch64 与 x86_64（小端 LP64），二者各用自己的 syscall 表：i386、其他 compat arch、x32 标记及历史 x32 syscall 编码返回 KILL_PROCESS；不能借用 native syscall 编号绕过策略。常规禁止项返回 EPERM：
+
+以下为默认规则。可信 profile 可按[系统调用例外](linux-seccomp.md#系统调用例外)授权。只有用户与挂载命名空间由外层管理时，才能另外申请 `chroot`、`unshare`、指定 `clone` 标志、调度和异步通知例外。
 
 - 设计附录 C 全列表，含 io_uring、ptrace、跨进程内存、handle 打开、keyring、模块、挂载、chroot 等；补齐现代 mount API、kexec_file_load。
 - `clone` 的所有 namespace flags，包括低位 CLONE_NEWTIME。`clone3` 指针不能由 BPF 安全解析，返回 ENOSYS，允许 libc 回到受检查的 clone。

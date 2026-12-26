@@ -131,3 +131,86 @@ fn external_rejects_read_only_carveouts_beneath_a_writable_root() {
     }
     PolicyDocumentV1::parse(&toml::to_string(&table).unwrap()).unwrap();
 }
+
+#[test]
+fn parameter_grants_keep_the_wire_names_and_exclude_whole_syscalls() {
+    use hypershell_policy::v1::{LinuxSyscallPolicy, ParameterException};
+
+    let expected = [
+        ("clone_newnet", ParameterException::CloneNewNet),
+        ("clone_newpid", ParameterException::CloneNewPid),
+        ("clone_newuser", ParameterException::CloneNewUser),
+        ("fcntl_setown", ParameterException::FcntlSetOwn),
+        ("ioctl_fioasync", ParameterException::IoctlFioAsync),
+        (
+            "sched_setscheduler_other",
+            ParameterException::SchedSetSchedulerOther,
+        ),
+    ];
+    let mut policy = LinuxSyscallPolicy {
+        allow_from_default: expected
+            .iter()
+            .rev()
+            .map(|&(name, _)| name)
+            .chain(["chroot", "unshare", "setsid", "fcntl_setown"])
+            .map(String::from)
+            .collect(),
+    };
+    policy.validate().unwrap();
+    assert_eq!(policy.parameter_grants().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        serde_json::to_value(&policy).unwrap()["allow_from_default"],
+        serde_json::json!([
+            "chroot",
+            "clone_newnet",
+            "clone_newpid",
+            "clone_newuser",
+            "fcntl_setown",
+            "ioctl_fioasync",
+            "sched_setscheduler_other",
+            "setsid",
+            "unshare"
+        ])
+    );
+}
+
+#[test]
+fn external_syscall_exceptions_are_scoped_and_match_their_real_deny_name() {
+    let field = "syscalls.allow_from_default";
+    for (grant, syscall) in [
+        ("chroot", "chroot"),
+        ("unshare", "unshare"),
+        ("clone_newuser", "clone"),
+        ("clone_newpid", "clone"),
+        ("clone_newnet", "clone"),
+        ("sched_setscheduler_other", "sched_setscheduler"),
+        ("fcntl_setown", "fcntl"),
+        ("ioctl_fioasync", "ioctl"),
+    ] {
+        let mut table: toml::Table = external().parse().unwrap();
+        table["syscalls"]
+            .as_table_mut()
+            .unwrap()
+            .insert("allow_from_default".into(), vec![grant, grant].into());
+        let text = toml::to_string(&table).unwrap();
+        let policy = PolicyDocumentV1::parse(&text).unwrap();
+        assert_eq!(policy.syscalls.linux.allow_from_default, [grant]);
+
+        for mode in [None, Some("required")] {
+            let mut private = table.clone();
+            let isolation = private["isolation"].as_table_mut().unwrap();
+            isolation.remove("user_mount_mode");
+            if let Some(mode) = mode {
+                isolation.insert("user_mount_mode".into(), mode.into());
+            }
+            assert_invalid(&toml::to_string(&private).unwrap(), field);
+        }
+        let mut conflict = table.clone();
+        conflict["syscalls"]["additional_deny"] = vec![syscall].into();
+        assert_invalid(&toml::to_string(&conflict).unwrap(), field);
+        if grant != syscall {
+            table["syscalls"]["allow_from_default"] = vec![syscall].into();
+            assert_invalid(&toml::to_string(&table).unwrap(), field);
+        }
+    }
+}

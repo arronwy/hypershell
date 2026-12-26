@@ -45,7 +45,7 @@ Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数�
 | [`isolation.user_mount_mode`](#用户和挂载命名空间) | `"required"`、`"external"` | `"required"` |
 | [`resources.mode`](resources.md#资源管理模式) | `"required"`、`"external"` | `"required"` |
 | [`resources.wall_time`](resources.md#运行时长与常驻-agent) | 两种模式均遵循跨平台运行时限规则 | 必填 |
-| [`syscalls.allow_from_default`](linux-seccomp.md#系统调用例外) | 支持的 syscall 名称数组 | `[]` |
+| [`syscalls.allow_from_default`](linux-seccomp.md#系统调用例外) | 支持的整项或参数级例外名称数组 | `[]` |
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
 | `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
