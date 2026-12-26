@@ -130,3 +130,71 @@ fn rustup_requires_readable_installed_state_and_preserves_host_override() {
     assert_eq!(rustup_home(&profile, &root, &explicit, |_, _| true), None);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn untrusted_account_home_keeps_builtin_policy_narrow() {
+    use std::os::unix::fs::symlink;
+
+    let root =
+        std::env::temp_dir().join(format!("hypershell-no-account-home-{}", std::process::id()));
+    let workspace = root.join("workspace");
+    let scratch = root.join("scratch");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    let root_alias = root.join("root-alias");
+    symlink("/", &root_alias).unwrap();
+    let missing = root.join("missing");
+    let not_directory = root.join("file");
+    fs::write(&not_directory, "").unwrap();
+
+    let environment = BTreeMap::from([
+        ("HOME".into(), workspace.clone().into_os_string()),
+        ("PATH".into(), workspace.clone().into_os_string()),
+    ]);
+    let context = CompileContext {
+        workspace: workspace.clone(),
+        job_scratch: scratch,
+        agent_root: PathBuf::new(),
+        uid: 0,
+    };
+    let compiler = PolicyCompiler::new(None);
+    for source in [DEFAULT_SELECTOR_SOURCE, DEFAULT_PROFILE_SOURCE] {
+        let document = PolicyDocumentV1::parse(source).unwrap();
+        let profile = HostProfile::for_backend(&document.runtime.backend)
+            .unwrap()
+            .unwrap();
+        assert!(profile.read_host_root);
+        let cwd = TaskDirectory::Expression(&document.identity.working_directory);
+        let bindings = Bindings::for_task(&document, &context, &cwd).unwrap();
+        let base = compile_filesystem(&document, &bindings, None, &HostGrants::default()).unwrap();
+        for home in [
+            None,
+            Some(root_alias.as_path()),
+            Some(&missing),
+            Some(&not_directory),
+        ] {
+            let grants = compile_host_grants(Some(&profile), home, &environment).unwrap();
+            let fs = compile_filesystem(&document, &bindings, None, &grants).unwrap();
+            assert!(!fs.has_protected_default_read_root());
+            assert_eq!(fs.readonly(), base.readonly());
+            assert_eq!(fs.writable(), base.writable());
+            assert!(grants.caches.is_empty() && grants.cargo.is_none());
+            let mut task = compiler
+                .compile_task(&document, &bindings, workspace.clone())
+                .unwrap();
+            let defaults = task.environment.clone();
+            apply_host_environment(
+                &profile,
+                grants,
+                &environment,
+                &mut task,
+                &fs,
+                &bindings.scratch,
+            )
+            .unwrap();
+            assert_eq!(task.environment, defaults);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

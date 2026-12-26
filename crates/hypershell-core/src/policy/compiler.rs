@@ -841,6 +841,7 @@ fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
 #[derive(Default)]
 struct HostGrants {
     home: Option<PathBuf>,
+    trusted_home: Option<PathBuf>,
     read_root: bool,
     readonly: BTreeSet<PathBuf>,
     sensitive: BTreeSet<PathBuf>,
@@ -863,15 +864,12 @@ fn compile_host_grants(
     let trusted = home
         .filter(|home| home.is_absolute() && home.parent().is_some())
         .and_then(|home| Some((home, home.canonicalize().ok()?)))
-        .filter(|(_, real)| real.parent().is_some());
+        .filter(|(_, real)| real.parent().is_some() && real.is_dir());
     let Some((home, real)) = trusted else {
-        if profile.read_host_root {
-            return Err(invalid(
-                "default read protection requires a trusted account directory",
-            ));
-        }
+        // Keep the built-in filesystem grants without enabling host extensions.
         return Ok(policy);
     };
+    policy.trusted_home = Some(real.clone());
     policy.read_root = profile.read_host_root;
     policy.sensitive = profile
         .deny_home
@@ -1015,10 +1013,8 @@ fn apply_host_environment(
     fs: &FsPolicy,
     scratch: &Path,
 ) -> Result<(), PolicyError> {
-    let Some(home) = grants
-        .home
-        .as_deref()
-        .filter(|home| home.is_absolute() && home.parent().is_some())
+    let (Some(home), Some(physical_home)) =
+        (grants.home.as_deref(), grants.trusted_home.as_deref())
     else {
         return Ok(());
     };
@@ -1037,7 +1033,6 @@ fn apply_host_environment(
                 path_within(path, &rule.declared) || path_within(physical, &rule.resolved)
             })
     };
-    let physical_home = home.canonicalize().ok();
     for path in host_value(environment, "PATH")
         .into_iter()
         .chain(
@@ -1054,9 +1049,7 @@ fn apply_host_environment(
             continue;
         };
         if paths_equivalent(&path, home)
-            || physical_home
-                .as_deref()
-                .is_some_and(|root| paths_equivalent(&physical, root))
+            || paths_equivalent(&physical, physical_home)
             || !allows_read(&path, &physical)
         {
             continue;
