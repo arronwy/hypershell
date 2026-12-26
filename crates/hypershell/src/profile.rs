@@ -7,55 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
-    read_user_profile, v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler,
-    PolicyDeclaration, PolicyError, PolicySnapshot, DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE,
-    DEFAULT_SELECTOR_SOURCE,
+    resolve_named_profile, v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler,
+    PolicyDeclaration, PolicyError, PolicySnapshot, BUILTIN_PROFILES as BUILTINS, DEFAULT_PROFILE,
+    DEVELOPER_PROFILE,
 };
 use serde::Serialize;
-
-#[cfg(target_os = "linux")]
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-    (
-        "agent-base",
-        include_str!("../../../profiles/agent-base.toml"),
-    ),
-    ("hermes", include_str!("../../../profiles/hermes.toml")),
-    ("openclaw", include_str!("../../../profiles/openclaw.toml")),
-    (
-        "linux-network-proxy",
-        include_str!("../../../profiles/linux-network-proxy.toml"),
-    ),
-    (
-        "jiuwenswarm",
-        include_str!("../../../profiles/jiuwenswarm.toml"),
-    ),
-];
-
-#[cfg(windows)]
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-    (
-        "windows-network-host",
-        include_str!("../../../profiles/windows/network-host.toml"),
-    ),
-    (
-        "windows-network-proxy",
-        include_str!("../../../profiles/windows/network-proxy.toml"),
-    ),
-    (
-        "windows-legacy",
-        include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
-    ),
-];
-
-#[cfg(target_os = "macos")]
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-];
 
 #[derive(Default)]
 pub struct Options {
@@ -153,11 +109,14 @@ pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error>
         return Ok((path.display().to_string(), source, "explicit"));
     }
     let name = safe_name(selector)?;
-    if let Some(source) = read_user_profile(user_directory().as_deref(), name)? {
-        return Ok((name.into(), source, "user"));
-    }
-    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
-        return Ok(((*name).into(), (*source).into(), "builtin"));
+    let builtin = BUILTINS
+        .iter()
+        .find_map(|(builtin, source)| (*builtin == name).then_some(*source));
+    if let Some((source, embedded)) =
+        resolve_named_profile(user_directory().as_deref(), name, builtin)?
+    {
+        let origin = if embedded { "builtin" } else { "user" };
+        return Ok((name.into(), source, origin));
     }
     Err(Error::Rejected(format!(
         "unknown profile {name:?}; choose a registered profile or an explicit path"
@@ -259,7 +218,7 @@ pub fn prepare(
     cwd: Option<&Path>,
 ) -> Result<PolicySnapshot, Error> {
     let (mut compiler, context) = setup(options)?;
-    let selector = selector.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
+    let selector = selector.unwrap_or_else(|| OsStr::new(DEVELOPER_PROFILE));
     let (name, source, origin) = source(selector)?;
     let declaration = if origin == "builtin" {
         PolicyDeclaration::parse_builtin(&name, &source)?

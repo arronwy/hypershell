@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from hypershell import Executor, HypershellError
-from test_sandbox_integration import REPO, assert_reaped, sdk_environment, unprivileged_execution
+from hypershell import Executor, HypershellError, Sandbox
+from test_sandbox_integration import assert_reaped, sdk_environment, unprivileged_execution
 
 
 def test_worker_applies_environment_stdin_identity_and_filesystem(unprivileged_execution, monkeypatch):
@@ -80,7 +80,11 @@ def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_e
         "else: raise AssertionError('wrote outside the workspace')\n"
         "Path('host-only-marker').touch()\n"
     )
-    with Executor.from_file(REPO / "profiles/python-code.toml", workspace=workspace) as narrow:
+    with Sandbox(workspace=workspace) as sandbox:
+        read_denied = sandbox.run(["/bin/cat", str(outside_script)])
+    assert not read_denied.ok and not read_denied.stdout
+    assert_reaped(read_denied)
+    with Executor(workspace=workspace) as narrow:
         denied = narrow.run(path=outside_script, timeout=2)
     assert not denied.execution_ok and b"FileNotFoundError" in denied.stderr
     assert not inside_marker.exists()
@@ -92,7 +96,8 @@ def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_e
             {"items": [1, True, None, "文本"]},
             env={"TASK_ID": "loaded inside Worker"},
         )
-        outside_result = executor.run(path=outside_script, timeout=2)
+    with Executor(profile="developer", workspace=workspace) as developer:
+        outside_result = developer.run(path=outside_script, timeout=2)
     assert script_result.ok and script_result.stdout == b"__main__\n"
     assert call_result.ok and json.loads(call_result.stdout) == {"items": [1, True, None, "文本"]}
     assert call_result.stderr == b"callee output\n"

@@ -88,6 +88,7 @@ fn bundled_profiles_validate_complete_documents_without_kernel_probes() {
     let entries = json(&listed);
     for name in [
         "default",
+        "developer",
         "python-code",
         "agent-base",
         "hermes",
@@ -442,6 +443,33 @@ fn profile_arguments_are_strict_and_probe_rejects_policy_context() {
         assert_eq!(result.status.code(), Some(2), "args: {args:?}");
         assert!(result.stdout.is_empty());
     }
+}
+
+#[test]
+fn only_run_and_check_default_to_the_developer_profile() {
+    let fixture = Fixture::new();
+    fixture.write("config/hypershell/profiles/developer.toml", "invalid TOML");
+
+    for args in [vec!["run", "--", "/bin/true"], vec!["check", "--json"]] {
+        let result = fixture.run(&args);
+        assert_eq!(result.status.code(), Some(126), "{args:?}");
+        assert!(result.stdout.is_empty());
+    }
+    let explicit = json(&fixture.run(&["check", "--profile", "default", "--json"]));
+    assert_eq!(explicit["scope"], "policy_check");
+    assert_eq!(
+        explicit["document_hash"],
+        json(&fixture.validate("default"))["document_hash"]
+    );
+
+    let probe = json(&fixture.run(&["check", "--probe-only", "--json"]));
+    assert_eq!(probe["scope"], "probe_only");
+    assert!(probe.get("document_hash").is_none());
+
+    let scaffold = fixture.run(&["profile", "init", "custom", "--json"]);
+    assert!(scaffold.status.success(), "{scaffold:?}");
+    assert_eq!(json(&scaffold)["from"], "python-code");
+    assert_eq!(fixture.run(&["profile", "show"]).status.code(), Some(2));
 }
 
 #[test]

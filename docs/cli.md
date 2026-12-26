@@ -12,6 +12,11 @@ hypershell policy explain python-code --workspace "$work" --json
 hypershell backend capabilities --profile python-code --workspace "$work" --json
 ```
 
+本地 `run` 和 `check` 省略 `--profile` 时使用本机的 `developer` 策略。需要窄授权时传入
+`--profile default`，也可以继续按原有名称选择 `python-code`、`macos-tool-execution` 或
+`windows-tool-execution`。Windows 上的 `developer` 使用 MXC，Legacy 仍需显式选择。
+`check --probe-only` 只探测本机后端能力。SDK 和 stdio 服务的隐式选择仍使用各平台的窄策略。
+
 以下检查均不执行载荷。
 
 | 目的 | 命令 | 检查内容 |
@@ -48,7 +53,7 @@ Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺�
 
 使用 `windows.mxc` 时，可将 `{"filesystem":{"deny":["C:/work/**/*.pem"]}}` 作为 `--restrictions` 的 JSON 参数，拒绝本次任务准备时匹配的文件和目录。任务级规则须填写本地盘符绝对路径。`read_only` 和 `read_write` 不支持 glob。详见 [Windows glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
 
-Linux 内置 `default` 和 `python-code` 策略启用 `execution.script_launch = "interpret"`，可直接按 shebang 启动工作区脚本。使用未启用该选项的自定义策略时，直接启动需要精确文件授权和私有路径骨架。若父目录同时通过目录授权暴露，启动会返回 `ScriptPath` 阶段错误和退出码 126。也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。见 [策略文档](policy.md)。
+Linux 内置 `default`、`python-code` 和 `developer` 策略启用 `execution.script_launch = "interpret"`，可直接按 shebang 启动工作区脚本。使用未启用该选项的自定义策略时，直接启动需要精确文件授权和私有路径骨架。若父目录同时通过目录授权暴露，启动会返回 `ScriptPath` 阶段错误和退出码 126。也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。见 [策略文档](policy.md)。
 
 Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 

@@ -105,9 +105,13 @@ Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端�
 Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
 
 
-### 默认开发策略
+### 本地开发策略
 
-Linux 和 macOS 的内置开发策略提供较宽的宿主只读视图，并拒读受保护的敏感路径。实际可读范围
+本地 `hypershell run` 和 `hypershell check` 省略 `--profile` 时选择 `developer`。
+显式传入 `--profile default` 使用较窄的内置授权。Python SDK 和 stdio 服务仍使用各平台的窄策略。
+调用方也可显式选择 `developer`，启用下文所述的经验证开发授权。
+
+Linux 和 macOS 的内置 `developer` 策略提供较宽的宿主只读视图，并拒读受保护的敏感路径。实际可读范围
 仍受调用者权限和后端文件系统限制。敏感规则按宿主位置匹配，授权工作区里的项目配置仍可读取。
 保护范围外的数据可能被任务读取。其中可见的已有程序仍按宿主权限和执行规则启动。
 

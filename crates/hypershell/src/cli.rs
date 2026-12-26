@@ -6,19 +6,19 @@ mod audit;
 mod check;
 mod profile;
 mod profile_cmd;
+#[cfg(target_os = "linux")]
+mod reexec;
 #[cfg_attr(windows, path = "windows/run_cmd.rs")]
 mod run_cmd;
 mod run_diagnostics;
 #[cfg_attr(windows, path = "windows/serve.rs")]
 mod serve;
-#[cfg(target_os = "linux")]
-mod reexec;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use hypershell_core::policy::DEFAULT_PROFILE;
+use hypershell_core::policy::DEVELOPER_PROFILE;
 
 const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--max-memory-bytes N] [--max-cpu-percent N] [--max-processes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
@@ -684,6 +684,18 @@ mod cli_tests {
         }));
     }
 
+    #[test]
+    fn run_and_check_help_advertise_the_developer_default() {
+        for topic in [HelpTopic::Run, HelpTopic::Check] {
+            let help = topic.help();
+            assert!(help.contains("(default: developer)"));
+            assert!(help.contains("explicitly for a narrower sandbox"));
+        }
+        assert!(HelpTopic::Check
+            .help()
+            .contains("host enforcement capabilities only"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn notify_opt_out_is_run_only_and_stops_at_the_payload() {
@@ -905,7 +917,7 @@ impl HelpTopic {
             HelpTopic::Backend => BACKEND_HELP,
             HelpTopic::Serve => SERVE_HELP,
         }
-        .replace("{default_profile}", DEFAULT_PROFILE)
+        .replace("{developer_profile}", DEVELOPER_PROFILE)
     }
 }
 
@@ -920,7 +932,8 @@ const RUN_HELP: &str = concat!(
     "Options:\n",
     "      --profile NAME_OR_PATH   Builtin profile name, user registry name, or a\n",
     "                               complete policy document path\n",
-    "                               (default: {default_profile})\n",
+    "                               (default: {developer_profile}); select default\n",
+    "                               explicitly for a narrower sandbox\n",
     "      --workspace PATH         Trusted payload workspace directory\n",
     "                               (default: current directory)\n",
     "      --stdin                  Read the CLI's stdin to EOF (max 1 MiB) and\n",
@@ -968,7 +981,8 @@ const CHECK_HELP: &str = concat!(
     "capabilities only.\n",
     "\n",
     "Options:\n",
-    "      --profile NAME_OR_PATH   Profile to verify (default: {default_profile})\n",
+    "      --profile NAME_OR_PATH   Profile to verify (default: {developer_profile})\n",
+    "                               Select default explicitly for a narrower sandbox\n",
     "      --workspace PATH         Trusted workspace binding\n",
     "                               (default: current directory)\n",
     "      --json                   Machine-readable report\n",

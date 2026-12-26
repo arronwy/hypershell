@@ -104,9 +104,15 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
 
-### Default development profiles
+### Local developer profile
 
-Linux and macOS built-in development profiles provide a broad read-only host
+Local `hypershell run` and `hypershell check` select `developer` when
+`--profile` is omitted. Use `--profile default` for the narrower built-in
+grants. The Python SDK and the stdio service keep their platform-specific
+narrow defaults. An explicit `developer` selection opts into the verified
+development grants below.
+
+On Linux and macOS, the built-in `developer` profile provide a broad read-only host
 view with protected sensitive paths. Reads still depend on the caller's host
 permissions and the backend's filesystem enforcement. Sensitive paths are
 position-specific, so project configuration in the authorized workspace can
