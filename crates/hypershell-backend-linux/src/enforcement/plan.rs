@@ -7,14 +7,15 @@ use super::{
 };
 use crate::{
     capabilities::{
-        assess, CapabilityAssessment, CapabilityRequirements, LandlockMode, NamespaceObservations,
-        NetMode, ProbeReport, Readiness,
+        assess_task, CapabilityAssessment, CapabilityRequirements, LandlockMode,
+        NamespaceObservations, NetMode, ProbeReport, Readiness,
     },
     filesystem,
     policy::PolicySnapshot,
 };
+use hypershell_core::{backend::EXPANSION_CONTROL, execution::JobResourceLimits};
 use hypershell_gateway::managed_proxy::ManagedProxyJob;
-use hypershell_policy::v1::ResourceMode;
+use hypershell_policy::v1::{Network, ResourceMode, UserMountMode};
 use serde::Serialize;
 use std::{
     ffi::{CStr, CString, OsString},
@@ -112,6 +113,8 @@ pub struct KernelEnforcementReport {
     pub network_ingress: String,
     pub network_proxy: Option<serde_json::Value>,
     pub namespace_views: NamespaceObservations,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_mount_setup: Option<serde_json::Value>,
     pub requested_hostname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub procfs_mode: Option<&'static str>,
@@ -197,12 +200,39 @@ impl LaunchPlan {
     }
 
     pub fn prepare(snapshot: Arc<PolicySnapshot>, spec: LaunchSpec) -> Result<Self, LaunchError> {
-        let cgroup_limits = CgroupResourceLimits::for_job(
-            &snapshot.declaration().resources,
-            spec.resources,
-            snapshot.task_policy().is_some_and(|task| task.pid_private),
-        )?;
+        let cgroup_limits = Self::validate_request(&snapshot, spec.resources)?;
         Self::prepare_with_limits(snapshot, spec, cgroup_limits)
+    }
+
+    // Direct plans bypass Runtime's required-control check. Share admission
+    // with the adapter so unsupported requests fail before proxy allocation.
+    pub(crate) fn validate_request(
+        snapshot: &PolicySnapshot,
+        resources: JobResourceLimits,
+    ) -> Result<Option<CgroupResourceLimits>, LaunchError> {
+        let declaration = snapshot.declaration();
+        if declaration.isolation.user_mount_mode == UserMountMode::External {
+            if snapshot.expansion().is_some() {
+                return Err(LaunchError::Unsupported(EXPANSION_CONTROL));
+            }
+            if let Some(network) = &declaration.network {
+                Self::validate_external_network(network)?;
+            }
+        }
+        CgroupResourceLimits::for_job(
+            &declaration.resources,
+            resources,
+            snapshot.task_policy().is_some_and(|task| task.pid_private),
+        )
+    }
+
+    pub(crate) fn validate_external_network(network: &Network) -> Result<(), LaunchError> {
+        if !network.is_offline() && !network.tls_passthrough_allowlist() {
+            return Err(LaunchError::Unsupported(
+                "external user/mount mode cannot mount the managed proxy runtime CA",
+            ));
+        }
+        Ok(())
     }
 
     // The adapter resolves limits before allocating the managed proxy.
@@ -356,18 +386,21 @@ impl LaunchPlan {
         let declaration = self.snapshot.declaration();
         let resource_mode = declaration.resources.mode;
         let external_resources = resource_mode == ResourceMode::External;
+        let user_mount_mode = declaration.isolation.user_mount_mode;
+        let external_views = user_mount_mode == UserMountMode::External;
         crate::kernel_compat::initialize();
         let inherited_procfs = external_resources
             && !task.pid_private
-            && self
-                .snapshot
-                .fs()
-                .readonly()
-                .iter()
-                .any(|path| path == std::path::Path::new("/proc"));
+            && (external_views
+                || self
+                    .snapshot
+                    .fs()
+                    .readonly()
+                    .iter()
+                    .any(|path| path == std::path::Path::new("/proc")));
         if inherited_procfs && (interactive || self.terminal.is_some()) {
             return Err(LaunchError::Unsupported(
-                "external resources with inherited PID and read-only /proc require noninteractive execution",
+                "external resources with inherited PID require noninteractive execution",
             ));
         }
         if external_resources && !(task.pid_private || inherited_procfs) {
@@ -375,11 +408,7 @@ impl LaunchPlan {
                 "external resources require a private PID namespace or an explicit read-only /proc grant with inherited PID",
             ));
         }
-        let net_mode = match &declaration.network {
-            None => NetMode::Host,
-            Some(network) if network.is_offline() => NetMode::None,
-            Some(_) => NetMode::Proxy,
-        };
+        let net_mode = NetMode::for_policy(declaration.network.as_ref());
         if net_mode == NetMode::Proxy && self.managed_network.is_none() {
             return Err(LaunchError::InvalidPlan(
                 "managed proxy mode has no prepared policy".into(),
@@ -402,15 +431,16 @@ impl LaunchPlan {
             matches!(net_mode, NetMode::None | NetMode::Proxy),
         );
         let namespace_views = NamespaceObservations {
-            user: true,
-            mount: true,
+            user: !external_views,
+            mount: !external_views,
             pid: namespace_flags & libc::CLONE_NEWPID != 0,
             network: namespace_flags & libc::CLONE_NEWNET != 0,
             ipc: namespace_flags & libc::CLONE_NEWIPC != 0,
             uts: namespace_flags & libc::CLONE_NEWUTS != 0,
         };
-        let subject = crate::identity::Subject::prepare(&self.snapshot, namespace_flags)?;
         let syscalls = crate::syscalls::for_task(&self.snapshot)?;
+        let subject =
+            crate::identity::Subject::prepare(&self.snapshot, namespace_flags, &syscalls)?;
         self.separate_groups = !task.pid_private
             && ["setsid", "setpgid"]
                 .iter()
@@ -421,9 +451,15 @@ impl LaunchPlan {
             .then(|| file_descriptor_limit(resources.open_files_max))
             .transpose()?;
         self.resource_budget = Some(ResourceBudget::new(resources)?);
+        let network_available = if external_views && namespace_views.network {
+            super::namespace::NamespacePlan::probe_external_network(&subject, net_mode)?;
+            true
+        } else {
+            probe.namespaces.network
+        };
         for (name, requested, available) in [
             ("pid", namespace_views.pid, probe.namespaces.pid),
-            ("network", namespace_views.network, probe.namespaces.network),
+            ("network", namespace_views.network, network_available),
             ("ipc", namespace_views.ipc, probe.namespaces.ipc),
             ("uts", namespace_views.uts, probe.namespaces.uts),
         ] {
@@ -454,26 +490,45 @@ impl LaunchPlan {
                 "execution requires a fresh private cgroup; external targets cannot supply resource enforcement",
             ));
         }
-        validate_cgroup_grants(self.snapshot.fs().writable())?;
+        validate_cgroup_grants(
+            self.snapshot.fs().writable(),
+            !external_views || external_resources,
+        )?;
         let filesystem = self.filesystem.as_ref().unwrap();
-        let mut namespace = super::namespace::NamespacePlan::prepare_task(
-            filesystem,
-            namespace_flags,
-            task.hostname.clone(),
-            inherited_procfs,
-            &runtime_read_only,
-        )?;
+        let mut namespace = if external_views {
+            if !runtime_read_only.is_empty() {
+                return Err(invalid(
+                    "external user/mount mode cannot mount runtime read-only paths",
+                ));
+            }
+            super::namespace::NamespacePlan::prepare_external(filesystem, namespace_flags)?
+        } else {
+            super::namespace::NamespacePlan::prepare_task(
+                filesystem,
+                namespace_flags,
+                task.hostname.clone(),
+                inherited_procfs,
+                &runtime_read_only,
+            )?
+        };
         namespace.configure_identity(&subject)?;
-        namespace.configure_devices(
-            filesystem,
-            self.terminal
-                .as_ref()
-                .and_then(|terminal| terminal.slave.as_ref())
-                .map(std::os::fd::AsRawFd::as_raw_fd),
-            cgroup_limits.map(|limits| limits.memory_max),
-        )?;
+        if !external_views {
+            namespace.configure_devices(
+                filesystem,
+                self.terminal
+                    .as_ref()
+                    .and_then(|terminal| terminal.slave.as_ref())
+                    .map(std::os::fd::AsRawFd::as_raw_fd),
+                cgroup_limits.map(|limits| limits.memory_max),
+            )?;
+        }
         self.namespace = Some(namespace);
         let mut requirements = CapabilityRequirements::for_network_mode(net_mode);
+        if external_views {
+            // No read-only bind mounts backstop these grants. ABI 3 includes TRUNCATE.
+            requirements.landlock = LandlockMode::Required;
+            requirements.abi_required = 3;
+        }
         requirements.ingress = declaration
             .network
             .as_ref()
@@ -529,7 +584,7 @@ impl LaunchPlan {
         effective_probe.abi = (candidate_abi > 0).then_some(candidate_abi);
         // Check unrelated requirements before creating any cgroup resources.
         effective_probe.cgroup_writable = true;
-        let prerequisites = assess(&effective_probe, &requirements);
+        let prerequisites = assess_task(&effective_probe, &requirements, user_mount_mode);
         if prerequisites.status == Readiness::FailClosed {
             return Err(invalid(&format!(
                 "kernel enforcement refused: {:?}",
@@ -548,7 +603,7 @@ impl LaunchPlan {
         }
         // Neither probe booleans nor its path confer delegation authority.
         effective_probe.cgroup_writable = self.managed_cgroup.is_some();
-        let assessment = assess(&effective_probe, &requirements);
+        let assessment = assess_task(&effective_probe, &requirements, user_mount_mode);
         if assessment.status == Readiness::FailClosed {
             return Err(invalid(&format!(
                 "kernel enforcement refused: {:?}",
@@ -663,20 +718,40 @@ impl LaunchPlan {
                 "fallback_stage": null,
             })
         });
+        let procfs_mode = if external_views {
+            Some("external")
+        } else {
+            inherited_procfs.then_some("inherit-readonly")
+        };
+        let user_mount_setup = external_views.then(|| serde_json::json!({
+            "requested_mode": "external",
+            "effective_owner": "external",
+            "outer_namespaces_verified": false,
+            "warning": "isolation.user_mount_mode=external inherits the caller's user and mount namespaces. HyperShell has not verified outer isolation."
+        }));
         self.enforcement_report = Some(KernelEnforcementReport {
-            filesystem_isolation: "namespace",
+            filesystem_isolation: if external_views {
+                "landlock"
+            } else {
+                "namespace"
+            },
+            user_mount_setup,
             network_mode: net_mode,
             network_ingress: network_ingress.into(),
             network_proxy: self.managed_network.as_ref().map(ManagedProxyJob::report),
             namespace_views: namespace_views.clone(),
             requested_hostname: task.hostname.clone(),
-            procfs_mode: inherited_procfs.then_some("inherit-readonly"),
+            procfs_mode,
             process_cleanup: process_cleanup.clone(),
             no_new_privileges_required: true,
             capability_target: subject.capabilities.requested.clone(),
             identity: serde_json::json!(&subject),
-            directory_grants_recursive: true,
-            direct_script_paths: "exact_file_on_private_scaffold",
+            directory_grants_recursive: !external_views,
+            direct_script_paths: if external_views {
+                "external"
+            } else {
+                "exact_file_on_private_scaffold"
+            },
             directory_grants,
             filesystem_aliases: aliases,
             filesystem_read_only_if_exists: optional_readonly,
@@ -718,8 +793,8 @@ impl LaunchPlan {
                 "groups": &subject.groups,
             },
             "no_new_privileges": true,
-            "user_namespace": true,
-            "mount_namespace": true,
+            "user_namespace": namespace_views.user,
+            "mount_namespace": namespace_views.mount,
             "pid_namespace": namespace_views.pid,
             "network_namespace": namespace_views.network,
             "ipc_namespace": namespace_views.ipc,
@@ -758,8 +833,8 @@ impl LaunchPlan {
         if let Some(report) = resource_setup {
             self.effective["resource_setup"] = report;
         }
-        if inherited_procfs {
-            self.effective["procfs_mode"] = "inherit-readonly".into();
+        if let Some(mode) = procfs_mode {
+            self.effective["procfs_mode"] = mode.into();
             self.effective["process_cleanup"] = serde_json::json!(process_cleanup);
         }
         if declaration.syscalls.linux != Default::default() {
@@ -891,7 +966,7 @@ fn file_descriptor_limit(limit: u64) -> Result<u64, LaunchError> {
     Ok(limit)
 }
 
-fn validate_cgroup_grants(writable: &[PathBuf]) -> Result<(), LaunchError> {
+fn validate_cgroup_grants(writable: &[PathBuf], allow_root_sysfs: bool) -> Result<(), LaunchError> {
     use std::os::unix::ffi::OsStringExt;
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
     for line in mounts.lines() {
@@ -931,8 +1006,9 @@ fn validate_cgroup_grants(writable: &[PathBuf]) -> Result<(), LaunchError> {
         }
         let mount = PathBuf::from(OsString::from_vec(decoded));
         if writable.iter().any(|root| {
-            // A root grant gets a separate, filtered sysfs view.
-            !(root == Path::new("/") && mount.starts_with("/sys"))
+            // Only a private mount tree filters sysfs. External resources delegate
+            // protection of the visible hierarchy to the outer runtime.
+            !(allow_root_sysfs && root == Path::new("/") && mount.starts_with("/sys"))
                 && (root.starts_with(&mount) || mount.starts_with(root))
         }) {
             return Err(invalid(

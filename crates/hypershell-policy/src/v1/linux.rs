@@ -1,6 +1,21 @@
 //! Optional Linux mechanisms. Policy intent is independent of kernel release.
 use serde::{Deserialize, Serialize};
 
+/// Ownership of the task's user and mount namespaces, independent of cgroups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserMountMode {
+    #[default]
+    Required,
+    External,
+}
+
+impl UserMountMode {
+    pub(super) fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinuxSyscallPolicy {

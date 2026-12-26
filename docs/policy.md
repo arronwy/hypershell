@@ -10,11 +10,11 @@
 | `exec_rules` | 可省略。对提交的命令参数做沙箱准备前的准入检查，三平台共用 |
 | `runtime` | 校验后端名称、候选顺序、最低隔离边界和必需控制。后端不足时拒绝执行 |
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
-| `filesystem` | 默认拒绝访问未被授权覆盖的宿主路径。通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径。设备通过独立的设备视图授权 |
-| `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
+| `filesystem` | 默认通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。未授权路径默认拒绝访问。显式 `deny` 优先，覆盖目标目录及其子树。设备通过独立的设备视图授权。沿用外层挂载时的限制见[用户和挂载命名空间](#用户和挂载命名空间) |
+| `isolation` | `user_mount_mode` 决定谁管理用户和挂载命名空间。进程、IPC 和主机名视图分别选择 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
 | `network.ingress_default` | 可省略，默认 `deny`。`allow` 在 Linux 上发布宿主回环 TCP 端口，需要私有 PID 命名空间。Windows MXC 允许私有网络入站，代理模式必须显式允许。Windows Legacy 仅允许本机 `127.0.0.1` 通过 TCP 连接入口程序的 `127.0.0.1` 任意端口，出站策略独立。其他后端及 `auto` 拒绝 `allow`。详见[网络策略](network.md)。 |
 | `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。Windows MXC 默认 profile 离线，省略网络声明时开放宿主网络，非空白名单使用 PSEC 与共享网关的任务专用端口。透传要求全部为 `l4` 且 HTTP 规则为空。只有 linux.process 可选 mitmdump 或允许 Unix socket 客户端，其他后端要求 `proxy_backend = "rust"`、`unix_socket_clients = "deny"`。macOS 公共出站白名单仍未实现 |
-| `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
+| `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。默认在任务 user namespace 中将 P/E/I/A/B 五组收敛至本次目标。沿用外层 user namespace 时只能保留或减少已有能力 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。非交互任务默认拒绝 `setsid` 和 `setpgid`。使用 `allow_from_default` 分别授权，其他限制继续生效。 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
 | `execution`、`workspace`、`secrets`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
@@ -38,10 +38,11 @@ Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数�
 
 ## Linux 配置速查
 
-显式设置 `resources.mode`、`syscalls.allow_from_default` 或 `syscalls.sockets` 时，`runtime.backend` 须为 `"linux.process"`。
+显式设置 `isolation.user_mount_mode`、`resources.mode`、`syscalls.allow_from_default` 或 `syscalls.sockets` 时，`runtime.backend` 须为 `"linux.process"`。
 
 | 配置项 | 支持的值 | 省略时 |
 |---|---|---|
+| [`isolation.user_mount_mode`](#用户和挂载命名空间) | `"required"`、`"external"` | `"required"` |
 | [`resources.mode`](resources.md#资源管理模式) | `"required"`、`"external"` | `"required"` |
 | [`resources.wall_time`](resources.md#运行时长与常驻-agent) | 两种模式均遵循跨平台运行时限规则 | 必填 |
 | [`syscalls.allow_from_default`](linux-seccomp.md#系统调用例外) | 支持的 syscall 名称数组 | `[]` |
@@ -169,7 +170,7 @@ denylist = [
 
 ## 隔离视图
 
-`[isolation]` 的三个视图都需显式填写。`private` 要求任务拥有相应的私有视图，`inherit` 沿用启动器所在的对应 namespace。Linux 后端从 `[identity]`、`[filesystem]`、`[network]` 和 `[isolation]` 推导所需 namespace，并按内核支持情况自动附加 Landlock 文件规则。
+`[isolation]` 的三个视图都需显式填写。`private` 要求任务拥有相应的私有视图，`inherit` 沿用启动器所在的对应 namespace。默认情况下，Linux 后端从 `[identity]`、`[filesystem]`、`[network]` 和 `[isolation]` 推导所需 namespace，并按内核支持情况自动附加 Landlock 文件规则。
 
 | 字段 | `private` | `inherit` |
 |---|---|---|
@@ -189,9 +190,29 @@ hostname = "agent-runner"
 
 在完整的可信 profile 中选择 `hostname_scope = "inherit"` 并省略 `hostname`，即可沿用启动器的主机名视图。文件及身份规则继续按所选 profile 应用。网络继承与显式离线配置见 [网络与 Unix socket](network.md)。
 
+### 用户和挂载命名空间
+
+`isolation.user_mount_mode` 默认为 `"required"`。HyperShell 为任务创建独立的用户和挂载命名空间，创建失败则拒绝启动。`"external"` 沿用启动器的用户映射和挂载视图，包括现有的 `/proc`、`/dev` 和 `/dev/shm`。部署方负责外层隔离。HyperShell 不核验外层是否已配置隔离，只发出警告并在报告中记录 `outer_namespaces_verified=false`，不会因此阻止启动。
+
+选择 `"external"` 时，在现有 profile 中同时满足以下条件。
+
+- `process_view`、`ipc_scope`、`hostname_scope` 均为 `"inherit"`，省略 `hostname`。`runtime.required_controls` 不能包含 `"isolation"`。
+- `filesystem.devices_default = "all"`，`devices_allow = []`，`deny = []`。不能要求私有挂载或路径遮蔽。
+- HyperShell 必须成功安装 Landlock 文件规则（ABI 3 或更高）。Landlock 限制访问，保留外层路径视图。可在只读目录下授权可写子目录。反向组合无法撤销父目录授予的写权限，准备时拒绝。授权路径使用实际目录或普通文件，不通过符号链接。
+- 身份检查、`no_new_privs` 和 seccomp 仍然生效。只有 UID 0 的任务可保留启动器已有的有效且获准的 Linux 能力，不能新增能力。
+- 路径授权须由可信 profile 声明。Job 可以通过 `read_only` 和 `read_write` 收窄授权。若 `add_read_only`、`add_read_write` 实际新增授权，或 `deny` 需要挂载遮蔽，准备阶段会拒绝任务。
+- 托管代理仅支持 Rust 后端的 L4 透传。TLS 终止和 mitmdump 需要挂载运行时 CA，使用外层挂载视图时会在代理初始化前拒绝这些配置。
+- 省略 `[network]` 时沿用现有网络。离线网络和托管代理需要创建网络命名空间。准备时，HyperShell 在独立子进程中切换到任务身份，直接在外层用户命名空间中尝试 `CLONE_NEWNET`。托管代理还会在新建的网络命名空间中启用回环接口，绑定并监听代理端口，随后关闭测试套接字。离线模式无需代理监听权限。预检或实际安装失败时拒绝启动，不回退到继承网络。
+
+这里的只读授权限制文件内容写入和截断。文件名、元数据及 `chmod`、`chown` 等操作仍受外层挂载和系统权限约束，见 [Landlock 文件系统权限](https://man7.org/linux/man-pages/man7/landlock.7.html)。设备树按 `all` 授权，使用受限路径列表仍然会暴露外层的 `/dev`。
+
+该选项与 [`resources.mode`](resources.md#资源管理模式) 独立。两者均为 `"external"` 时，任务必须非交互启动，控制器须能访问当前 PID 命名空间的真实 `/proc` 以回收任务。无需为回收单独授权 `/proc`，任务自身的访问仍受文件规则限制。
+
+两者均为 `"external"` 时，固定进程组和独立监督进程都依靠信号回收后代。若 `dedicated_user` 切换到不同 UID，或任务保留 `CAP_SETUID` 且最终允许 `setuid`、`setreuid`、`setresuid` 中任一调用，控制器必须具备有效的 [`CAP_KILL`](https://man7.org/linux/man-pages/man2/kill.2.html)，否则在执行前拒绝。该检查计入 Job 追加的能力移除和系统调用拒绝。无需向任务授予 `CAP_KILL`。仅更改 GID 或文件系统 UID 不触发这项检查。
+
 ### 只读继承 `/proc`
 
-`process_view = "inherit"` 让任务沿用外层 PID namespace 中的进程编号和视图。HyperShell 仍创建独立的用户和挂载 namespace。任务需要通过 `ps` 查询外层进程时，可在 `filesystem.read_only` 中授权 `/proc`。
+本节适用于 `user_mount_mode = "required"`（含省略）。`process_view = "inherit"` 让任务沿用外层 PID namespace 中的进程编号和视图。任务需要通过 `ps` 查询外层进程时，可在 `filesystem.read_only` 中授权 `/proc`。
 
 使用 `resources.mode = "external"` 且继承 PID 视图时，任务清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)。将下例的隔离和只读授权字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
 
@@ -224,19 +245,21 @@ Linux 对原生可执行文件使用已核验的文件描述符。带 shebang �
 
 ### 任务扩展
 
-Job 的 `restrictions.filesystem` 除了用于收窄的 `read_only`、`read_write` 和 `deny`，还可以携带 `add_read_only` 与 `add_read_write`，为本次调用追加 profile 之外的授权。批准由使用 SDK 的 Agent 负责：询问用户，或交给 Auto-Mode 判断请求是否合理。HyperShell 不设上限，也不会询问，而是按收到的路径修改本次任务的策略。
+在支持 `filesystem.expansion` 的后端，Job 的 `restrictions.filesystem` 除了用于收窄的 `read_only`、`read_write` 和 `deny`，还可以携带 `add_read_only` 与 `add_read_write`，为本次调用追加 profile 之外的授权。批准由使用 SDK 的 Agent 负责：询问用户，或交给 Auto-Mode 判断请求是否合理。HyperShell 不设上限，也不会询问，而是按收到的路径修改本次任务的策略。
 
 - 编译顺序：profile 授权 → Job 收窄（`read_only`/`read_write` 替换为子集）→ 追加 `add_*`（权限判定保留 profile 原始只读边界与收窄后的可写授权）→ 记录待恢复的 profile 只读 carve-out 候选 → 解析并过滤 profile 与 Job 的 deny → 对过滤后的最终可写树补回 profile 只读 carve-out（仅检查实际落入可写树的路径，符号链接别名按解析后的目标判断，被 deny 覆盖的路径不检查）→ verify。收窄不会丢掉可写树内的 profile 只读保护，也不能把 profile 只读路径提升为可写；只有显式 `add_read_write` 可以升级。追加在收窄之后进行，收窄列表无需重复列出追加的路径。
 - `add_read_write` 可把 profile 只读路径（包括嵌套在追加读写授权内的路径）及其子路径升级为读写，即使同一请求也追加了其父目录。只有在追加前已可写（覆盖它的最深授权为可写）的路径才不重复追加。`add_read_only` 跳过已经可读的路径（包括已存在的 `read_only_if_exists` 授权所覆盖的路径），不会把可写路径降为只读。
 - 路径必须存在（即使已被现有授权覆盖或位于 deny 内），使用规范的绝对路径，不接受策略变量，不能是 `/`，Linux 上不能位于 `/dev`。deny 始终优先，完全落在 deny 内的追加授权会被移除。
-- Windows 后端（`windows.mxc` 和 `windows.legacy`）拒绝把可写授权（含追加的读写路径）嵌套在最终有效只读路径之下。后端须报告 `filesystem.expansion` 控制项才会接收带追加授权的任务。Linux、macOS Seatbelt 和 Windows MXC 已支持；未报告该控制项的后端（例如 `windows.legacy`）在选择后端时即被拒绝。
+- Windows 后端（`windows.mxc` 和 `windows.legacy`）拒绝把可写授权（含追加的读写路径）嵌套在最终有效只读路径之下。后端须报告 `filesystem.expansion` 控制项才会接收带追加授权的任务。Linux 私有挂载视图、macOS Seatbelt 和 Windows MXC 支持该控制项。Linux 的 `user_mount_mode = "external"` 和 `windows.legacy` 不支持追加授权。
 - 实际追加的授权记录在 `job.started`、`job.done` 和 `job.info` 的 `expansion` 字段，以及审计事件 `ExpansionApplied` 中。追加的授权会改变 `policy_hash`。
 
 ### 路径授权与符号链接
 
-`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`，并可用 `add_read_only`、`add_read_write` 追加授权（见 [任务扩展](#任务扩展)）。Linux 的普通 `read_write`、`deny` 以及 Job 的 `add_read_only`、`add_read_write` 拒绝 `/dev` 及其子路径。可信 profile 可声明符合条件的只读文件和目录，包括 sysfs 和 cgroup 上的对象。设备节点仍通过专用视图授权。展开变量和解析链接时继续核验路径边界。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
+`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`。追加授权的支持范围见[任务扩展](#任务扩展)。Linux 的普通 `read_write`、`deny` 以及 Job 的 `add_read_only`、`add_read_write` 拒绝 `/dev` 及其子路径。可信 profile 可声明符合条件的只读文件和目录，包括 sysfs 和 cgroup 上的对象。设备节点仍通过专用视图授权。展开变量和解析链接时继续核验路径边界。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 
-Linux 允许在授权列表中声明末组件为符号链接的路径。链接的最终目标必须已被 Job 收紧及 `deny` 处理后的独立授权覆盖，匹配以路径组件为单位。`read_write` 链接要求目标具有有效可写授权。默认白名单下，若 `read_only` 链接的目标有可写授权覆盖，或目标目录下存在可写挂载，Linux 在链接路径提供递归只读的挂载视图。目标侧各路径按原有授权访问。已授权目录中的普通链接由内核按任务视图解析。
+以下符号链接授权和只读挂载规则仅适用于 Linux 的 `user_mount_mode = "required"`（含省略）。[外层挂载视图](#用户和挂载命名空间)要求授权路径不经过符号链接。
+
+私有挂载视图允许在授权列表中声明末组件为符号链接的路径。链接的最终目标必须已被 Job 收紧及 `deny` 处理后的独立授权覆盖，匹配以路径组件为单位。`read_write` 链接要求目标具有有效可写授权。默认白名单下，若 `read_only` 链接的目标有可写授权覆盖，或目标目录下存在可写挂载，Linux 在链接路径提供递归只读的挂载视图。目标侧各路径按原有授权访问。已授权目录中的普通链接由内核按任务视图解析。
 
 显式只读的普通单文件还可经过父目录的普通符号链接。Linux 固定解析后的文件并按声明路径提供只读访问。Job 显式收紧只读路径时，解析后的文件仍须有精确的只读授权。详见[只读挂载](filesystem.md#嵌套授权和路径校验)。
 
@@ -250,7 +273,7 @@ Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没
 |---|---|
 | `deny` | 空列表时不创建 `/dev`。列表非空时，在私有路径骨架中只提供列出的设备 |
 | `allow` | 在私有 `/dev` 中提供标准设备，并加入列出的设备 |
-| `all` | 提供启动器的设备视图，按 IPC 设置和固定规则安装私有挂载及遮盖。`devices_allow` 必须为空 |
+| `all` | 提供启动器的设备视图，`devices_allow` 必须为空。仅在 `user_mount_mode = "required"` 时按 IPC 设置和固定规则安装私有挂载及遮盖 |
 
 在 `deny` 模式下，可以按需列出 `/dev/shm`、`/dev/fd`、`/dev/stdin`、`/dev/stdout` 和 `/dev/stderr`。Runtime 在任务内创建这些入口。下面的配置提供私有共享内存和 Bash 进程替换，假设任务已具备可用的 `/proc`。
 
@@ -266,7 +289,11 @@ devices_allow = ["/dev/null", "/dev/shm", "/dev/fd"]
 
 ### Linux 根目录授权
 
-仅在可信 `linux.process` profile 的 `read_write` 中直接写入 `"/"` 才启用。工作区变量不能展开为可写根，Job 也不能追加根授权。下例仅说明字段组合，要求目标已存在。请先阅读[根目录授权范围](filesystem.md#显式授权部署环境根目录)。
+仅在可信 `linux.process` profile 的 `read_write` 中直接写入 `"/"` 才启用。工作区变量不能展开为可写根，Job 也不能追加根授权。
+
+**沿用外层挂载时，`read_write = ["/"]` 覆盖所有可见挂载**，包括 `/proc`、`/sys`、`/dev` 及绑定挂载的宿主目录。外层只读挂载和内核权限检查仍然有效。此时 `read_only`、`read_only_if_exists` 和 `deny` 均须为空。若 `resources.mode = "required"`，可写授权覆盖 cgroup v2 挂载点会导致准备失败。
+
+下例适用于 `user_mount_mode = "required"`，要求目标已存在。请先阅读[根目录授权范围](filesystem.md#显式授权部署环境根目录)。
 
 ```toml
 [filesystem]
@@ -283,7 +310,7 @@ devices_allow = []
 
 ### 目录拒绝规则
 
-在策略中使用绝对路径或受信任的路径变量，Job 追加规则使用绝对路径。Linux 在准备任务时规范化展开后的绝对路径，并解析符号链接至最终目标。若任务视图通过 grant 直接暴露了同一条显式声明的原路径，该路径也被遮蔽。匹配以路径组件为单位。拒绝 `/workspace/.ssh` 会拒绝该目录及 `/workspace/.ssh/config`，同时保留其他获准路径，例如 `/workspace/.ssh-backup`。
+本节的路径遮蔽要求 Linux 私有挂载视图（`user_mount_mode = "required"`）。在策略中使用绝对路径或受信任的路径变量，Job 追加规则使用绝对路径。Linux 在准备任务时规范化展开后的绝对路径，并解析符号链接至最终目标。若任务视图通过 grant 直接暴露了同一条显式声明的原路径，该路径也被遮蔽。匹配以路径组件为单位。拒绝 `/workspace/.ssh` 会拒绝该目录及 `/workspace/.ssh/config`，同时保留其他获准路径，例如 `/workspace/.ssh-backup`。
 
 任务私有 mount namespace 遮住授权视图中命中的目录。挂载点自身可能仍可见，但只呈现空挂载的元数据。符号链接由内核解析，指向被遮蔽目录的链接会受该遮蔽约束，指向获准副本的链接仍可使用。副本、硬链接、bind 别名与其他 grant 视图各自按路径判断。策略作者需逐一声明需要遮蔽的目录，或将它们排除在授权范围之外。Linux 无需不可变文件系统，也不会扫描目录查找别名。
 

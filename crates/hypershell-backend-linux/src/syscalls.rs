@@ -294,6 +294,16 @@ impl SyscallPlan {
         self.job_additional_deny.extend(names.iter().cloned());
     }
 
+    /// Only real and saved UIDs determine the target's signal permissions.
+    /// setfsuid and group changes cannot move it out of the controller's reach.
+    pub(crate) fn allows_uid_change(&self) -> bool {
+        ["setuid", "setreuid", "setresuid"].into_iter().any(|name| {
+            self.lifted(name)
+                && !self.additional_deny.contains(name)
+                && !self.job_additional_deny.contains(name)
+        })
+    }
+
     pub fn validate_for_linux(&self) -> Result<(), &'static str> {
         if let Some(options) = &self.linux_policy {
             options.clone().validate()?;

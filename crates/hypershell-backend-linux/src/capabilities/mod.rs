@@ -5,6 +5,7 @@ use std::{fs, io};
 mod assessment;
 mod cgroup;
 pub(crate) mod kernel;
+pub(crate) use assessment::assess_task;
 pub use assessment::{
     assess, AuditEvent, CapabilityAssessment, Compensation, Readiness, ResidualRisk,
 };
@@ -18,6 +19,16 @@ pub enum NetMode {
     Host,
     Proxy,
     Restricted,
+}
+
+impl NetMode {
+    pub(crate) fn for_policy(network: Option<&hypershell_policy::v1::Network>) -> Self {
+        match network {
+            None => Self::Host,
+            Some(network) if network.is_offline() => Self::None,
+            Some(_) => Self::Proxy,
+        }
+    }
 }
 
 /// Only expressly supported relaxations may be selected. Unknown strings fail

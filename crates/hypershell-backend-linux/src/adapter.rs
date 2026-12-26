@@ -15,6 +15,7 @@ use hypershell_core::{
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
 };
 use hypershell_gateway::managed_proxy::{ManagedProxyJob, ProxyProcessLease};
+use hypershell_policy::v1::{NetworkProxyBackend, UserMountMode};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -64,42 +65,78 @@ impl LinuxBackend {
                 "reusable Python pools and warm templates are deferred".into(),
             ));
         }
-        CgroupResourceLimits::for_job(
-            &job.snapshot.declaration().resources,
-            job.resources,
-            job.snapshot
-                .task_policy()
-                .is_some_and(|task| task.pid_private),
-        )
-        .map_err(backend_error)
+        LaunchPlan::validate_request(&job.snapshot, job.resources).map_err(backend_error)
     }
 
-    fn probe_options(&self, external_resources: bool) -> Result<BackendProbe, ExecutionError> {
+    fn controls(
+        &self,
+        external_views: bool,
+        external_network: bool,
+    ) -> BTreeMap<String, ControlSupport> {
         let probe = &self.probe;
-        let managed_network = probe.namespaces.network && probe.seccomp_ok;
-        let controls = [
-            ("identity", supported(probe.namespaces.user && probe.nnp_ok)),
-            ("filesystem", supported(probe.namespaces.mount)),
+        let network = if external_views {
+            external_network
+        } else {
+            probe.namespaces.network
+        };
+        [
+            (
+                "identity",
+                supported((external_views || probe.namespaces.user) && probe.nnp_ok),
+            ),
+            (
+                "filesystem",
+                supported(if external_views {
+                    probe.landlock_ok && probe.abi.is_some_and(|abi| abi >= 3)
+                } else {
+                    probe.namespaces.mount
+                }),
+            ),
             // Carve-outs nested in added writable grants are read-only bind
             // mounts over the parent, so Job additions need the mount view.
-            (EXPANSION_CONTROL, supported(probe.namespaces.mount)),
+            (
+                EXPANSION_CONTROL,
+                supported(!external_views && probe.namespaces.mount),
+            ),
             (
                 "isolation",
-                supported(probe.namespaces.user && probe.namespaces.mount),
+                supported(!external_views && probe.namespaces.user && probe.namespaces.mount),
             ),
-            ("capabilities.linux", supported(probe.namespace_ok)),
+            (
+                "capabilities.linux",
+                supported(external_views || probe.namespace_ok),
+            ),
             ("syscalls", supported(probe.seccomp_ok)),
-            ("network", supported(managed_network)),
+            ("network", supported(network && probe.seccomp_ok)),
             ("resources", ControlSupport::Partial),
             ("execution", ControlSupport::Unsupported),
             ("workspace", ControlSupport::Unsupported),
             ("secrets", ControlSupport::Unsupported),
             ("audit", ControlSupport::Unsupported),
             ("updates", ControlSupport::Unsupported),
-        ];
+        ]
+        .into_iter()
+        .map(|(name, state)| (name.into(), state))
+        .collect()
+    }
+
+    fn probe_options(
+        &self,
+        external_resources: bool,
+        external_views: bool,
+        external_network: Option<Result<NetMode, LaunchError>>,
+    ) -> Result<BackendProbe, ExecutionError> {
+        let probe = &self.probe;
+        let controls = self.controls(external_views, matches!(external_network, Some(Ok(_))));
+        let managed_network = controls["network"] == ControlSupport::Native;
+        let proxy_available = managed_network
+            && (!external_views || matches!(external_network, Some(Ok(NetMode::Proxy))));
         let mut blockers = Vec::new();
         for (available, requirement) in [
-            (probe.namespace_ok, "user and mount namespace"),
+            (
+                external_views || probe.namespace_ok,
+                "user and mount namespace",
+            ),
             (probe.nnp_ok, "no_new_privs"),
             (probe.seccomp_ok, "seccomp"),
             (
@@ -121,28 +158,43 @@ impl LinuxBackend {
                 });
             }
         }
+        if external_views && !(probe.landlock_ok && probe.abi.is_some_and(|abi| abi >= 3)) {
+            blockers.push("external user/mount mode requires Landlock ABI 3 or later".into());
+        }
         let mut details = json!(probe);
         details["resource_mode"] = json!(if external_resources {
             "external"
         } else {
             "required"
         });
+        if external_views {
+            details["user_mount_mode"] = json!("external");
+            details["outer_namespaces_verified"] = json!(false);
+            // Keep the raw NEWUSER+NEWNET observation separate.
+            if let Some(result) = external_network {
+                details["external_network_namespace"] = json!(result.is_ok());
+                if let Err(error) = result {
+                    blockers.push(error.to_string());
+                }
+            }
+        }
         details["default_network_mode"] = json!(NetMode::Host);
-        details["network_modes"] = if managed_network {
+        details["network_modes"] = if proxy_available {
             json!(["offline", "proxy"])
+        } else if managed_network {
+            json!(["offline"])
         } else {
             json!([])
         };
-        details["proxy_backends"] = if managed_network {
-            json!(hypershell_gateway::managed_proxy::available_backends())
-        } else {
+        details["proxy_backends"] = if !proxy_available {
             json!([])
+        } else if external_views {
+            json!([NetworkProxyBackend::Rust.as_str()])
+        } else {
+            json!(hypershell_gateway::managed_proxy::available_backends())
         };
         Ok(BackendProbe {
-            controls: controls
-                .into_iter()
-                .map(|(name, state)| (name.into(), state))
-                .collect(),
+            controls,
             blockers,
             details,
         })
@@ -171,14 +223,33 @@ impl Backend for LinuxBackend {
     }
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
-        self.probe_options(false)
+        self.probe_options(false, false, None)
     }
     fn probe_for_policy(
         &self,
         policy: &hypershell_core::policy::PolicySnapshot,
     ) -> Result<BackendProbe, ExecutionError> {
+        let declaration = policy.declaration();
+        let external_views = declaration.isolation.user_mount_mode == UserMountMode::External;
+        let network = declaration
+            .network
+            .as_ref()
+            .filter(|_| external_views)
+            .map(|network| {
+                LaunchPlan::validate_external_network(network)?;
+                let mode = NetMode::for_policy(Some(network));
+                let syscalls = crate::syscalls::for_task(policy)?;
+                let subject =
+                    crate::identity::Subject::prepare(policy, libc::CLONE_NEWNET, &syscalls)?;
+                crate::enforcement::namespace::NamespacePlan::probe_external_network(
+                    &subject, mode,
+                )?;
+                Ok(mode)
+            });
         self.probe_options(
-            policy.declaration().resources.mode == hypershell_policy::v1::ResourceMode::External,
+            declaration.resources.mode == hypershell_policy::v1::ResourceMode::External,
+            external_views,
+            network,
         )
     }
 
@@ -207,9 +278,9 @@ impl Backend for LinuxBackend {
         spec.cwd = job.cwd.clone();
         spec.env = job.env.clone();
         spec.stdin = job.stdin.clone();
-        if let Some(network) = job
-            .snapshot
-            .declaration()
+        let declaration = job.snapshot.declaration();
+        let external_views = declaration.isolation.user_mount_mode == UserMountMode::External;
+        if let Some(network) = declaration
             .network
             .as_ref()
             .filter(|network| !network.is_offline())
@@ -219,12 +290,9 @@ impl Backend for LinuxBackend {
                 job.snapshot.generation(),
                 NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
             );
-            let managed = ManagedProxyJob::prepare(
-                network,
-                container_id,
-                job.snapshot.declaration().audit.record_allowed,
-            )
-            .map_err(network_error)?;
+            let managed =
+                ManagedProxyJob::prepare(network, container_id, declaration.audit.record_allowed)
+                    .map_err(network_error)?;
             for (key, value) in managed.env() {
                 spec.env.insert(key.clone(), value.clone());
             }
@@ -239,7 +307,12 @@ impl Backend for LinuxBackend {
         let mut plan = plan
             .compile_for_stdio(&self.probe, job.interactive_stdio)
             .map_err(backend_error)?;
-        let controls: BTreeMap<_, _> = self.probe_for_policy(&job.snapshot)?.controls;
+        // Use the network view checked by compilation, without another fork.
+        let controls = self.controls(
+            external_views,
+            plan.enforcement_report()
+                .is_some_and(|r| r.namespace_views.network),
+        );
         let mut details = json!(plan.enforcement_report());
         if job.python.is_some() {
             details["python_worker"] = crate::worker::definition();
@@ -317,8 +390,8 @@ impl PreparedTask for LinuxTask {
             .unwrap_or_default();
         let outcome = execution?;
         let reason = portable_reason(outcome.reason);
-        // Ready plus exec confirmation establishes that the child verified
-        // all five capability sets before launching the executable.
+        // The payload verifies its capability target before exec. External
+        // plans clear inheritable/ambient and may inherit a wider bounding set.
         let exec_confirmed = control.started_pid().is_some();
         let verified_capabilities =
             exec_confirmed.then(|| &self.report.details["capability_target"]);
@@ -480,14 +553,14 @@ mod tests {
                     ptrace_scope: None,
                     issues: Vec::new(),
                 };
-                let backend = LinuxBackend {
+                let mut backend = LinuxBackend {
                     probe: probe.clone(),
                     launcher: Arc::clone(&launcher),
                     denials: Default::default(),
                     _proxy_process_lease: ProxyProcessLease::acquire(),
                 };
                 let required = backend.probe().unwrap();
-                let external = backend.probe_options(true).unwrap();
+                let external = backend.probe_options(true, false, None).unwrap();
                 assert_eq!(required.details["resource_mode"], "required");
                 assert_eq!(external.details["resource_mode"], "external");
                 for report in [&required, &external] {
@@ -503,6 +576,26 @@ mod tests {
                     );
                 }
                 assert_eq!(required.controls, external.controls);
+                backend.probe.namespace_ok = false;
+                assert!(backend
+                    .probe_options(true, false, None)
+                    .unwrap()
+                    .blockers
+                    .iter()
+                    .any(|msg| msg.contains("user and mount")));
+                assert!(backend
+                    .probe_options(true, true, None)
+                    .unwrap()
+                    .blockers
+                    .iter()
+                    .any(|msg| msg.contains("Landlock")));
+                backend.probe.abi = Some(3);
+                backend.probe.landlock_ok = true;
+                let inherited = backend.probe_options(true, true, None).unwrap();
+                assert_eq!(inherited.details["namespace_ok"], false);
+                assert_eq!(inherited.details["outer_namespaces_verified"], false);
+                assert_eq!(inherited.blockers.is_empty(), seccomp_ok);
+                assert_eq!(inherited.controls["isolation"], ControlSupport::Unsupported);
                 assert_eq!(
                     required
                         .blockers

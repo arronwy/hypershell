@@ -327,6 +327,13 @@ pub(super) unsafe fn run(
                             fail(fds.error_write, Stage::Seccomp, error);
                         }
                     }
+                    // Drop outer capabilities in the payload, after the trusted
+                    // subreaper split and before executing any workload code.
+                    if let Some(namespace) = view.namespace {
+                        if let Err(error) = namespace.restrict_external_payload() {
+                            fail(fds.error_write, Stage::Capabilities, error);
+                        }
+                    }
                 }
                 Stage::Landlock => {
                     if !test_only_skip(view) {
