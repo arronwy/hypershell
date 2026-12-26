@@ -14,23 +14,12 @@ fn host_cache_grants_and_search_path_follow_the_final_job_scope() {
         fs::create_dir_all(path).unwrap();
     }
     symlink(&workspace, home.join(".npm")).unwrap();
-    let profile = HostProfile {
-        read_host_root: true,
-        cargo_home: None,
-        deny_home: Vec::new(),
-        deny_absolute: Vec::new(),
-        optional_readonly_absolute: Vec::new(),
+    let profile = DeveloperPaths {
         cache: BTreeMap::from([
             ("PIP_CACHE_DIR".into(), PathBuf::from(".cache/pip")),
             ("npm_config_cache".into(), PathBuf::from(".npm")),
         ]),
-        ..HostProfile::for_backend(if cfg!(target_os = "linux") {
-            "linux.process"
-        } else {
-            "macos.seatbelt"
-        })
-        .unwrap()
-        .unwrap()
+        ..DeveloperPaths::default()
     };
     let environment = BTreeMap::from([(
         "PATH".into(),
@@ -47,21 +36,18 @@ fn host_cache_grants_and_search_path_follow_the_final_job_scope() {
     let bindings = Bindings::for_task(&document, &context, &cwd).unwrap();
     let compiler = PolicyCompiler::new(None);
     let scope = |job: Option<&JobFilesystemRestrictions>| {
-        let grants = compile_host_grants(Some(&profile), Some(&home), &environment).unwrap();
+        let grants = compile_host_grants(
+            Some(&profile),
+            &document.runtime.backend,
+            Some(&home),
+            &environment,
+        );
         assert_eq!(grants.caches.len(), 1);
         let fs = compile_filesystem(&document, &bindings, job, &grants).unwrap();
         let mut task = compiler
-            .compile_task(&document, &bindings, workspace.clone(), Some(&profile))
+            .compile_task(&document, &bindings, workspace.clone(), true)
             .unwrap();
-        apply_host_environment(
-            &profile,
-            grants,
-            &environment,
-            &mut task,
-            &fs,
-            &bindings.scratch,
-        )
-        .unwrap();
+        apply_host_environment(grants, &environment, &mut task, &fs, &bindings.scratch).unwrap();
         task
     };
     let full = scope(None);
@@ -122,22 +108,19 @@ fn rustup_requires_readable_installed_state_and_preserves_host_override() {
     fs::create_dir_all(rustup.join("toolchains")).unwrap();
     fs::create_dir(rustup.join("update-hashes")).unwrap();
     fs::write(rustup.join("settings.toml"), "synthetic settings").unwrap();
-    let profile = HostProfile {
-        rustup_home: Some(PathBuf::from(".rustup")),
-        ..HostProfile::default()
-    };
+    let relative = Path::new(".rustup");
     let empty = BTreeMap::new();
     assert_eq!(
-        rustup_home(&profile, &root, &empty, |_, _| true),
+        rustup_home(relative, &root, &empty, |_, _| true),
         Some(rustup.clone())
     );
     assert_eq!(
-        rustup_home(&profile, &root, &empty, |path, _| path
+        rustup_home(relative, &root, &empty, |path, _| path
             != rustup.join("settings.toml")),
         None
     );
     let explicit = BTreeMap::from([("RUSTUP_HOME".into(), root.join("other").into_os_string())]);
-    assert_eq!(rustup_home(&profile, &root, &explicit, |_, _| true), None);
+    assert_eq!(rustup_home(relative, &root, &explicit, |_, _| true), None);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -171,10 +154,9 @@ fn untrusted_account_home_keeps_builtin_policy_narrow() {
     let compiler = PolicyCompiler::new(None);
     for source in [DEFAULT_SELECTOR_SOURCE, DEFAULT_PROFILE_SOURCE] {
         let document = PolicyDocumentV1::parse(source).unwrap();
-        let profile = HostProfile::for_backend(&document.runtime.backend)
+        let profile = DeveloperPaths::load(&document.runtime.backend)
             .unwrap()
             .unwrap();
-        assert!(profile.read_host_root);
         let cwd = TaskDirectory::Expression(&document.identity.working_directory);
         let bindings = Bindings::for_task(&document, &context, &cwd).unwrap();
         let base = compile_filesystem(&document, &bindings, None, &HostGrants::default()).unwrap();
@@ -184,27 +166,96 @@ fn untrusted_account_home_keeps_builtin_policy_narrow() {
             Some(&missing),
             Some(&not_directory),
         ] {
-            let grants = compile_host_grants(Some(&profile), home, &environment).unwrap();
+            let grants = compile_host_grants(
+                Some(&profile),
+                &document.runtime.backend,
+                home,
+                &environment,
+            );
             let fs = compile_filesystem(&document, &bindings, None, &grants).unwrap();
             assert!(!fs.has_protected_default_read_root());
             assert_eq!(fs.readonly(), base.readonly());
             assert_eq!(fs.writable(), base.writable());
             assert!(grants.caches.is_empty() && grants.cargo.is_none());
             let mut task = compiler
-                .compile_task(&document, &bindings, workspace.clone(), Some(&profile))
+                .compile_task(&document, &bindings, workspace.clone(), true)
                 .unwrap();
             let defaults = task.environment.clone();
-            apply_host_environment(
-                &profile,
-                grants,
-                &environment,
-                &mut task,
-                &fs,
-                &bindings.scratch,
-            )
-            .unwrap();
+            apply_host_environment(grants, &environment, &mut task, &fs, &bindings.scratch)
+                .unwrap();
             assert_eq!(task.environment, defaults);
         }
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn embedded_developer_candidates_use_only_their_platform_paths() {
+    for backend in ["linux.process", "macos.seatbelt", "windows.mxc"] {
+        let paths = DeveloperPaths::load(backend).unwrap().unwrap();
+        let unix = backend != "windows.mxc";
+        assert_eq!(paths.deny_home.len(), if unix { 61 } else { 0 });
+        assert_eq!(paths.deny_absolute.len(), if unix { 9 } else { 0 });
+        assert_eq!(paths.cache.len(), 3);
+        assert_eq!(paths.cargo_home.is_some(), backend != "macos.seatbelt");
+        assert_eq!(paths.rustup_home.is_some(), unix);
+        assert_eq!(
+            paths.optional_readonly_absolute.len(),
+            if backend == "macos.seatbelt" { 3 } else { 0 }
+        );
+        if unix {
+            assert!(paths.system_roots.is_empty());
+        } else {
+            assert_eq!(
+                paths.system_roots,
+                [
+                    "HOST_WINDOWS",
+                    "HOST_PROGRAM_FILES",
+                    "HOST_PROGRAM_FILES_X64",
+                    "HOST_PROGRAM_FILES_X86"
+                ],
+            );
+        }
+        for path in paths
+            .cache
+            .values()
+            .chain(&paths.deny_home)
+            .chain(&paths.install_roots)
+            .chain(&paths.command_dirs)
+            .chain(&paths.search_roots)
+            .chain(&paths.cargo_home)
+            .chain(&paths.rustup_home)
+        {
+            let path = path.to_str().unwrap();
+            assert!(
+                !path.is_empty()
+                    && !path.contains(['\\', ':', '$'])
+                    && v1::valid_path_expression(&format!("/{path}")),
+                "{backend}: {path}"
+            );
+        }
+        assert!(paths
+            .deny_absolute
+            .iter()
+            .chain(&paths.optional_readonly_absolute)
+            .all(|path| {
+                path.to_str().is_some_and(|path| {
+                    path.starts_with('/') && path != "/" && v1::valid_path_expression(path)
+                })
+            }));
+        assert!(paths.cache.keys().all(|name| PRIVATE_CACHE_DEFAULTS[1..]
+            .iter()
+            .any(|(key, _)| key == name)));
+    }
+    assert!(DeveloperPaths::load("windows.legacy").unwrap().is_none());
+    for invalid in [r#"runtime = "windows.mxc""#, r#"read_host_root = true"#] {
+        assert!(DeveloperPaths::parse(invalid).is_err(), "{invalid}");
+    }
+    for source in [
+        include_str!("../../../../../profiles/developer.paths.toml"),
+        include_str!("../../../../../profiles/macos/developer.paths.toml"),
+        include_str!("../../../../../profiles/windows/developer.paths.toml"),
+    ] {
+        assert!(PolicyDocumentV1::parse(source).is_err());
+    }
 }

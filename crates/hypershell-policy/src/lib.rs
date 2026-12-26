@@ -1,6 +1,5 @@
 //! Platform-neutral parsing, validation, and hashing of policy declarations.
 
-pub mod builtin;
 mod digest;
 pub mod syscalls;
 pub mod v1;

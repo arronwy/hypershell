@@ -28,10 +28,11 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 ## 内置 Profile 的宿主路径
 
-随程序嵌入的 [`profiles/developer.toml`](../profiles/developer.toml) 定义各平台的开发者宿主读取范围、
-专用工具目录、宿主缓存和敏感路径。维护者可更新此文件并重新构建 HyperShell 以应用变更。
-它是内置 `developer` 的内部扩展数据，不能作为独立的策略文件加载。`profile init` 生成的副本、
-显式 TOML 策略和用户 registry 策略只使用各自声明的路径。
+程序分别嵌入 [Linux](../profiles/developer.paths.toml)、[macOS](../profiles/macos/developer.paths.toml)
+和 [Windows MXC](../profiles/windows/developer.paths.toml) 的开发者路径清单。清单只记录敏感路径和
+工具、缓存目录候选，不能作为独立的策略文件加载。各平台复用现有的 v1 模板，只有选中真正的内置
+`developer` 才会核验并应用这些路径。`profile show` 显示基础模板，`profile init` 导出普通窄策略。
+用 `check --profile developer --json` 查看实际生效的授权。
 
 Linux、macOS 内置开发策略使用宿主只读根与敏感路径拒读。Windows MXC 使用较窄的专用工具目录
 及可信工具路径。Windows Legacy 沿用 worker 账户的 ACL 和授权工作区。只读根不增加写入权限。

@@ -2,7 +2,7 @@ use super::{
     v1::{DevicesDefault, PolicyDocumentV1},
     *,
 };
-use hypershell_policy::builtin::HostProfile;
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -132,30 +132,24 @@ impl PolicyCompiler {
             None => TaskDirectory::Expression(&document.identity.working_directory),
         };
         let bindings = Bindings::for_task(document, context, &cwd)?;
-        let host = if declaration.developer && name == DEVELOPER_PROFILE {
-            HostProfile::for_backend(&document.runtime.backend)
-                .map_err(|error| invalid(format!("invalid embedded host profile: {error}")))?
+        let backend = document.runtime.backend.as_str();
+        let paths = if declaration.developer && name == DEVELOPER_PROFILE {
+            DeveloperPaths::load(backend)?
         } else {
             None
         };
-        let host = host.as_ref();
+        let developer = paths.is_some();
         let home = account_home()?;
-        let grants = compile_host_grants(host, home.as_deref(), &self.environment)?;
+        let grants =
+            compile_host_grants(paths.as_ref(), backend, home.as_deref(), &self.environment);
         let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref(), &grants)?;
         let cwd = match cwd {
             TaskDirectory::Literal(path) => path.to_owned(),
             TaskDirectory::Expression(text) => bindings.path(text)?,
         };
-        let mut task = self.compile_task(document, &bindings, cwd, host)?;
-        if let Some(host) = host {
-            apply_host_environment(
-                host,
-                grants,
-                &self.environment,
-                &mut task,
-                &fs,
-                &bindings.scratch,
-            )?;
+        let mut task = self.compile_task(document, &bindings, cwd, developer)?;
+        if developer {
+            apply_host_environment(grants, &self.environment, &mut task, &fs, &bindings.scratch)?;
         }
         Ok(PolicySnapshot {
             schema: document.version,
@@ -193,7 +187,7 @@ impl PolicyCompiler {
         document: &PolicyDocumentV1,
         bindings: &Bindings<'_>,
         cwd: PathBuf,
-        host: Option<&HostProfile>,
+        developer: bool,
     ) -> Result<TaskPolicy, PolicyError> {
         let isolation = &document.isolation;
         let identity = &document.identity;
@@ -209,26 +203,46 @@ impl PolicyCompiler {
         } else {
             self.environment.clone()
         };
-        let environment = identity
+        let mut environment = identity
             .environment
             .iter()
-            .chain(host.into_iter().flat_map(|profile| &profile.environment))
             .map(|(key, value)| Ok((OsString::from(key), bindings.environment(value)?)))
-            .collect::<Result<_, PolicyError>>()?;
+            .collect::<Result<BTreeMap<_, _>, PolicyError>>()?;
+        let backend = document.runtime.backend.as_str();
+        let mut job_environment_defaults = BTreeSet::new();
+        if developer {
+            for (name, value) in PRIVATE_CACHE_DEFAULTS {
+                environment.insert(name.into(), bindings.environment(value)?);
+            }
+            if backend != "macos.seatbelt" {
+                environment.insert("HOME".into(), bindings.scratch.clone().into_os_string());
+            }
+            if backend == "windows.mxc" {
+                environment.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+                for name in ["TMPDIR", "USERPROFILE"] {
+                    environment.insert(name.into(), bindings.scratch.clone().into_os_string());
+                }
+            } else {
+                job_environment_defaults.extend(
+                    ["HOME", "TMPDIR"]
+                        .into_iter()
+                        .chain(PRIVATE_CACHE_DEFAULTS.map(|(name, _)| name))
+                        .map(str::to_owned),
+                );
+            }
+        }
         Ok(TaskPolicy {
             cwd,
             inherited_environment,
             environment,
-            job_environment_defaults: host
-                .map(|profile| profile.job_environment_defaults.clone())
-                .unwrap_or_default(),
+            job_environment_defaults,
             umask: identity.umask,
             pid_private: isolation.process_view == "private",
             ipc_private: isolation.ipc_scope == "private",
             uts_private: isolation.hostname_scope == "private",
             hostname: isolation.hostname.clone(),
             interpret_scripts: document.execution.script_launch == "interpret"
-                || host.is_some_and(|profile| profile.interpret_scripts),
+                || (developer && backend == "linux.process"),
             cargo_cache_source: None,
         })
     }
@@ -862,6 +876,53 @@ fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
     Ok(false)
 }
 
+const PRIVATE_CACHE_DEFAULTS: [(&str, &str); 4] = [
+    ("CARGO_HOME", "${SANDBOX_TMP}/cargo"),
+    ("npm_config_cache", "${SANDBOX_TMP}/npm-cache"),
+    ("npm_config_store_dir", "${SANDBOX_TMP}/pnpm-store"),
+    ("PIP_CACHE_DIR", "${SANDBOX_TMP}/pip-cache"),
+];
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeveloperPaths {
+    deny_home: Vec<PathBuf>,
+    deny_absolute: Vec<PathBuf>,
+    optional_readonly_absolute: Vec<PathBuf>,
+    cache: BTreeMap<String, PathBuf>,
+    cargo_home: Option<PathBuf>,
+    #[cfg(any(unix, test))]
+    rustup_home: Option<PathBuf>,
+    #[cfg(any(windows, test))]
+    install_roots: Vec<PathBuf>,
+    #[cfg(any(windows, test))]
+    command_dirs: Vec<PathBuf>,
+    #[cfg(any(windows, test))]
+    search_roots: Vec<PathBuf>,
+    #[cfg(any(windows, test))]
+    system_roots: Vec<String>,
+}
+
+impl DeveloperPaths {
+    fn load(backend: &str) -> Result<Option<Self>, PolicyError> {
+        let source = match backend {
+            #[cfg(any(target_os = "linux", test))]
+            "linux.process" => include_str!("../../../../profiles/developer.paths.toml"),
+            #[cfg(any(target_os = "macos", test))]
+            "macos.seatbelt" => include_str!("../../../../profiles/macos/developer.paths.toml"),
+            #[cfg(any(windows, test))]
+            "windows.mxc" => include_str!("../../../../profiles/windows/developer.paths.toml"),
+            _ => return Ok(None),
+        };
+        Self::parse(source).map(Some)
+    }
+
+    fn parse(source: &str) -> Result<Self, PolicyError> {
+        toml::from_str(source)
+            .map_err(|error| invalid(format!("invalid embedded developer paths: {error}")))
+    }
+}
+
 #[derive(Default)]
 struct HostGrants {
     home: Option<PathBuf>,
@@ -872,19 +933,22 @@ struct HostGrants {
     sensitive: BTreeSet<PathBuf>,
     caches: BTreeMap<OsString, PathBuf>,
     cargo: Option<CargoCache>,
+    #[cfg(unix)]
+    rustup_home: Option<PathBuf>,
 }
 
 fn compile_host_grants(
-    profile: Option<&HostProfile>,
+    paths: Option<&DeveloperPaths>,
+    backend: &str,
     home: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<HostGrants, PolicyError> {
+) -> HostGrants {
     let mut policy = HostGrants {
         home: home.map(Path::to_owned),
         ..HostGrants::default()
     };
-    let Some(profile) = profile else {
-        return Ok(policy);
+    let Some(paths) = paths else {
+        return policy;
     };
     let trusted = home
         .filter(|home| home.is_absolute() && home.parent().is_some())
@@ -892,20 +956,20 @@ fn compile_host_grants(
         .filter(|(_, real)| real.parent().is_some() && real.is_dir());
     let Some((home, real)) = trusted else {
         // Keep the built-in filesystem grants without enabling host extensions.
-        return Ok(policy);
+        return policy;
     };
     policy.trusted_home = Some(real.clone());
-    policy.read_root = profile.read_host_root;
+    policy.read_root = matches!(backend, "linux.process" | "macos.seatbelt");
     policy
         .optional_readonly
-        .extend(profile.optional_readonly_absolute.iter().cloned());
-    policy.sensitive = profile
+        .extend(paths.optional_readonly_absolute.iter().cloned());
+    policy.sensitive = paths
         .deny_home
         .iter()
         .map(|path| real.join(path))
-        .chain(profile.deny_absolute.iter().cloned())
+        .chain(paths.deny_absolute.iter().cloned())
         .collect();
-    policy.caches = profile
+    policy.caches = paths
         .cache
         .iter()
         .filter_map(|(variable, relative)| {
@@ -915,20 +979,22 @@ fn compile_host_grants(
             Some((OsString::from(variable), directory))
         })
         .collect();
-    policy.cargo = profile
+    policy.cargo = paths
         .cargo_home
         .as_deref()
         .and_then(|relative| cargo_cache(home, &real, relative, environment));
     #[cfg(windows)]
     policy
         .readonly
-        .extend(windows_host_readonly(profile, home, &real, environment));
-    Ok(policy)
+        .extend(windows_host_readonly(paths, home, &real, environment));
+    #[cfg(unix)]
+    policy.rustup_home.clone_from(&paths.rustup_home);
+    policy
 }
 
 #[cfg(windows)]
 fn windows_host_readonly(
-    profile: &HostProfile,
+    paths: &DeveloperPaths,
     home: &Path,
     real: &Path,
     environment: &BTreeMap<OsString, OsString>,
@@ -940,11 +1006,11 @@ fn windows_host_readonly(
             .filter(|path| path.is_dir())
             .collect::<BTreeSet<_>>()
     };
-    let mut granted = existing_dirs(&profile.install_roots);
-    let command_dirs = existing_dirs(&profile.command_dirs);
-    let search: Vec<_> = existing_dirs(&profile.search_roots)
+    let mut granted = existing_dirs(&paths.install_roots);
+    let command_dirs = existing_dirs(&paths.command_dirs);
+    let search: Vec<_> = existing_dirs(&paths.search_roots)
         .into_iter()
-        .chain(profile.system_roots.iter().filter_map(|name| {
+        .chain(paths.system_roots.iter().filter_map(|name| {
             // Some known folders are unavailable on particular architectures.
             super::windows::known_directory(name).ok().flatten()
         }))
@@ -1034,7 +1100,6 @@ fn cargo_cache(
 }
 
 fn apply_host_environment(
-    profile: &HostProfile,
     grants: HostGrants,
     environment: &BTreeMap<OsString, OsString>,
     task: &mut TaskPolicy,
@@ -1110,13 +1175,15 @@ fn apply_host_environment(
         }
     }
     #[cfg(unix)]
-    if let Some(rustup) = rustup_home(profile, home, environment, allows_read) {
+    if let Some(rustup) = grants
+        .rustup_home
+        .as_deref()
+        .and_then(|relative| rustup_home(relative, home, environment, allows_read))
+    {
         task.environment
             .entry("RUSTUP_HOME".into())
             .or_insert_with(|| rustup.into_os_string());
     }
-    #[cfg(windows)]
-    let _ = profile;
     #[cfg(windows)]
     if let Some(path) = super::windows::local_app_data(home) {
         // AppContainer setup uses this value; it is not a filesystem grant.
@@ -1146,12 +1213,11 @@ fn path_within(path: &Path, root: &Path) -> bool {
 
 #[cfg(unix)]
 fn rustup_home(
-    profile: &HostProfile,
+    relative: &Path,
     home: &Path,
     environment: &BTreeMap<OsString, OsString>,
     allows_read: impl Fn(&Path, &Path) -> bool,
 ) -> Option<PathBuf> {
-    let relative = profile.rustup_home.as_deref()?;
     let root = home.join(relative);
     let real = home.canonicalize().ok()?;
     if host_value(environment, "RUSTUP_HOME")
@@ -1847,7 +1913,7 @@ mod tests {
         fs::write(home.join(".codex/auth.json"), "synthetic").unwrap();
         fs::write(home.join("fixture-auth"), "synthetic").unwrap();
         symlink(home.join("fixture-auth"), home.join(".npmrc")).unwrap();
-        let host = HostProfile::for_backend("linux.process").unwrap().unwrap();
+        let host = DeveloperPaths::load("linux.process").unwrap().unwrap();
         let (rules, missing) = resolve_denies(
             host.deny_home.iter().map(|path| home.join(path)).collect(),
             &root.join("scratch"),
