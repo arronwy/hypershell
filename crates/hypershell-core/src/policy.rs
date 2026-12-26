@@ -16,7 +16,7 @@ mod compiler;
 #[cfg(windows)]
 mod windows;
 pub(crate) use compiler::random_id;
-pub use compiler::read_user_profile;
+pub use compiler::{read_user_profile, resolve_named_profile};
 mod digest;
 #[cfg(windows)]
 pub use hypershell_policy::exec_rules::{Action as ExecAction, RuleSource as ExecRuleSource};
@@ -41,6 +41,56 @@ pub const DEFAULT_PROFILE_SOURCE: &str =
 pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/default.toml");
 #[cfg(not(target_os = "linux"))]
 pub const DEFAULT_SELECTOR_SOURCE: &str = DEFAULT_PROFILE_SOURCE;
+
+/// The developer profile uses the native tool template with trusted host extensions.
+pub const DEVELOPER_PROFILE: &str = "developer";
+
+#[cfg(target_os = "linux")]
+pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
+    (
+        "agent-base",
+        include_str!("../../../profiles/agent-base.toml"),
+    ),
+    ("hermes", include_str!("../../../profiles/hermes.toml")),
+    ("openclaw", include_str!("../../../profiles/openclaw.toml")),
+    (
+        "linux-network-proxy",
+        include_str!("../../../profiles/linux-network-proxy.toml"),
+    ),
+    (
+        "jiuwenswarm",
+        include_str!("../../../profiles/jiuwenswarm.toml"),
+    ),
+];
+
+#[cfg(windows)]
+pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
+    (
+        "windows-network-host",
+        include_str!("../../../profiles/windows/network-host.toml"),
+    ),
+    (
+        "windows-network-proxy",
+        include_str!("../../../profiles/windows/network-proxy.toml"),
+    ),
+    (
+        "windows-legacy",
+        include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+    ),
+];
+
+#[cfg(target_os = "macos")]
+pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
+    ("default", DEFAULT_SELECTOR_SOURCE),
+    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+    (DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE),
+];
 
 /// Validate a profile registry name using the exact rules the compiler applies
 /// (non-empty, at most 128 bytes, ASCII alphanumeric / '-' / '_'). CLI tooling
@@ -360,7 +410,7 @@ impl fmt::Debug for FrozenSource {
 pub struct PolicyDeclaration {
     document: v1::PolicyDocumentV1,
     document_hash: String,
-    builtin: bool,
+    developer: bool,
     #[cfg(windows)]
     source: Option<FrozenSource>,
 }
@@ -384,18 +434,14 @@ impl PolicyDeclaration {
                 .then(|| FrozenSource(source.into())),
             document,
             document_hash,
-            builtin: false,
+            developer: false,
         })
     }
 
     /// Parse a profile selected from the runtime's embedded profile registry.
     pub fn parse_builtin(name: &str, source: &str) -> Result<Self, PolicyError> {
         let mut declaration = Self::parse(source)?;
-        declaration.builtin = match name {
-            "default" => source == DEFAULT_SELECTOR_SOURCE,
-            DEFAULT_PROFILE => source == DEFAULT_PROFILE_SOURCE,
-            _ => false,
-        };
+        declaration.developer = name == DEVELOPER_PROFILE && source == DEFAULT_PROFILE_SOURCE;
         Ok(declaration)
     }
 

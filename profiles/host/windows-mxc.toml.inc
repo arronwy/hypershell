@@ -32,3 +32,13 @@ system_roots = [
 npm_config_cache = "AppData/Local/npm-cache"
 npm_config_store_dir = "AppData/Local/pnpm/store"
 PIP_CACHE_DIR = "AppData/Local/pip/Cache"
+
+[environment]
+PATHEXT = ".COM;.EXE;.BAT;.CMD"
+HOME = "${SANDBOX_TMP}"
+USERPROFILE = "${SANDBOX_TMP}"
+TMPDIR = "${SANDBOX_TMP}"
+CARGO_HOME = "${SANDBOX_TMP}/cargo"
+npm_config_cache = "${SANDBOX_TMP}/npm-cache"
+npm_config_store_dir = "${SANDBOX_TMP}/pnpm-store"
+PIP_CACHE_DIR = "${SANDBOX_TMP}/pip-cache"

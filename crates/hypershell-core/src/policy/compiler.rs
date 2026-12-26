@@ -14,38 +14,51 @@ use std::{
 
 const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
 
-/// Resolve a named entry from the trusted user registry. Only a missing
-/// entry permits callers to use the built-in with the same name.
-pub fn read_user_profile(directory: Option<&Path>, name: &str) -> Result<Option<String>, PolicyError> {
+/// Resolve a named user or embedded source. The returned boolean is true
+/// only for an embedded source. A registered entry that cannot be read
+/// never falls back to a potentially more permissive embedded profile.
+pub fn resolve_named_profile(
+    directory: Option<&Path>,
+    name: &str,
+    builtin: Option<&str>,
+) -> Result<Option<(String, bool)>, PolicyError> {
     validate_profile_name(name).map_err(invalid)?;
-    let Some(directory) = directory else {
-        return Ok(None);
-    };
-    let path = directory.join(format!("{name}.toml"));
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(PolicyError::Io { path, source }),
+    if let Some(directory) = directory {
+        let path = directory.join(format!("{name}.toml"));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let root = canonical(directory)?;
+                let path = canonical(&path)?;
+                if !path.starts_with(&root) {
+                    return Err(invalid("user profile symlink escapes its registry"));
+                }
+                return fs::read_to_string(&path)
+                    .map(|source| Some((source, false)))
+                    .map_err(|source| PolicyError::Io { path, source });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(PolicyError::Io { path, source }),
+        }
     }
-    let root = canonical(directory)?;
-    let path = canonical(&path)?;
-    if !path.starts_with(&root) {
-        return Err(invalid("user profile symlink escapes its registry"));
-    }
-    fs::read_to_string(&path)
-        .map(Some)
-        .map_err(|source| PolicyError::Io { path, source })
+    Ok(builtin.map(|source| (source.to_owned(), true)))
+}
+
+/// Read only the user's registered entry.
+pub fn read_user_profile(
+    directory: Option<&Path>,
+    name: &str,
+) -> Result<Option<String>, PolicyError> {
+    resolve_named_profile(directory, name, None).map(|entry| entry.map(|(source, _)| source))
 }
 
 impl PolicyCompiler {
     pub(crate) fn load(&self, name: &str) -> Result<PolicyDeclaration, PolicyError> {
-        if let Some(source) = read_user_profile(self.user_dir.as_deref(), name)? {
-            return PolicyDeclaration::parse(&source);
+        let builtin = self.builtins.get(name).map(String::as_str);
+        match resolve_named_profile(self.user_dir.as_deref(), name, builtin)? {
+            Some((source, true)) => PolicyDeclaration::parse_builtin(name, &source),
+            Some((source, false)) => PolicyDeclaration::parse(&source),
+            None => Err(invalid(format!("unknown profile {name}"))),
         }
-        self.builtins
-            .get(name)
-            .ok_or_else(|| invalid(format!("unknown profile {name}")))
-            .and_then(|source| PolicyDeclaration::parse_builtin(name, source))
     }
 
     /// A successful registration freezes the declaration and receives an
@@ -119,7 +132,7 @@ impl PolicyCompiler {
             None => TaskDirectory::Expression(&document.identity.working_directory),
         };
         let bindings = Bindings::for_task(document, context, &cwd)?;
-        let host = if declaration.builtin && matches!(name, "default" | DEFAULT_PROFILE) {
+        let host = if declaration.developer && name == DEVELOPER_PROFILE {
             HostProfile::for_backend(&document.runtime.backend)
                 .map_err(|error| invalid(format!("invalid embedded host profile: {error}")))?
         } else {
@@ -133,10 +146,8 @@ impl PolicyCompiler {
             TaskDirectory::Literal(path) => path.to_owned(),
             TaskDirectory::Expression(text) => bindings.path(text)?,
         };
-        let mut task = self.compile_task(document, &bindings, cwd)?;
+        let mut task = self.compile_task(document, &bindings, cwd, host)?;
         if let Some(host) = host {
-            task.job_environment_defaults
-                .clone_from(&host.job_environment_defaults);
             apply_host_environment(
                 host,
                 grants,
@@ -182,6 +193,7 @@ impl PolicyCompiler {
         document: &PolicyDocumentV1,
         bindings: &Bindings<'_>,
         cwd: PathBuf,
+        host: Option<&HostProfile>,
     ) -> Result<TaskPolicy, PolicyError> {
         let isolation = &document.isolation;
         let identity = &document.identity;
@@ -200,19 +212,23 @@ impl PolicyCompiler {
         let environment = identity
             .environment
             .iter()
+            .chain(host.into_iter().flat_map(|profile| &profile.environment))
             .map(|(key, value)| Ok((OsString::from(key), bindings.environment(value)?)))
             .collect::<Result<_, PolicyError>>()?;
         Ok(TaskPolicy {
             cwd,
             inherited_environment,
             environment,
-            job_environment_defaults: BTreeSet::new(),
+            job_environment_defaults: host
+                .map(|profile| profile.job_environment_defaults.clone())
+                .unwrap_or_default(),
             umask: identity.umask,
             pid_private: isolation.process_view == "private",
             ipc_private: isolation.ipc_scope == "private",
             uts_private: isolation.hostname_scope == "private",
             hostname: isolation.hostname.clone(),
-            interpret_scripts: document.execution.script_launch == "interpret",
+            interpret_scripts: document.execution.script_launch == "interpret"
+                || host.is_some_and(|profile| profile.interpret_scripts),
             cargo_cache_source: None,
         })
     }
@@ -364,6 +380,7 @@ fn compile_filesystem(
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
     readonly.extend(host.readonly.iter().cloned());
+    optional.extend(host.optional_readonly.iter().cloned());
     writable.extend(host.caches.values().cloned());
     let mut optional_writable = BTreeSet::new();
     if let Some(cargo) = &host.cargo {
@@ -851,6 +868,7 @@ struct HostGrants {
     trusted_home: Option<PathBuf>,
     read_root: bool,
     readonly: BTreeSet<PathBuf>,
+    optional_readonly: BTreeSet<PathBuf>,
     sensitive: BTreeSet<PathBuf>,
     caches: BTreeMap<OsString, PathBuf>,
     cargo: Option<CargoCache>,
@@ -878,6 +896,9 @@ fn compile_host_grants(
     };
     policy.trusted_home = Some(real.clone());
     policy.read_root = profile.read_host_root;
+    policy
+        .optional_readonly
+        .extend(profile.optional_readonly_absolute.iter().cloned());
     policy.sensitive = profile
         .deny_home
         .iter()
@@ -1626,55 +1647,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_copies_of_default_never_activate_embedded_grants() {
-        let dir = std::env::temp_dir().join(format!("hypershell-policy-copy-{}", std::process::id()));
+    fn registry_copies_of_developer_never_activate_host_extensions() {
+        let dir =
+            std::env::temp_dir().join(format!("hypershell-policy-copy-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let mut compiler = PolicyCompiler::new(Some(dir.clone()));
         compiler
-            .register_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE)
+            .register_builtin(DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE)
             .unwrap();
-        let builtin = compiler.load(DEFAULT_PROFILE).unwrap();
-        assert!(builtin.builtin);
+        let builtin = compiler.load(DEVELOPER_PROFILE).unwrap();
+        assert!(builtin.developer);
         fs::write(
-            dir.join(format!("{DEFAULT_PROFILE}.toml")),
+            dir.join(format!("{DEVELOPER_PROFILE}.toml")),
             DEFAULT_PROFILE_SOURCE,
         )
         .unwrap();
-        let user = compiler.load(DEFAULT_PROFILE).unwrap();
+        let user = compiler.load(DEVELOPER_PROFILE).unwrap();
         fs::remove_dir_all(dir).unwrap();
-        assert!(!user.builtin);
+        assert!(!user.developer);
         assert_eq!(user.document_hash(), builtin.document_hash());
     }
 
     #[test]
-    fn only_the_selected_embedded_defaults_activate_development_grants() {
-        for (name, source) in [
-            ("default", DEFAULT_SELECTOR_SOURCE),
-            (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-        ] {
-            assert!(
+    fn only_the_embedded_developer_source_activates_host_extensions() {
+        for (name, source) in BUILTIN_PROFILES {
+            assert_eq!(
                 PolicyDeclaration::parse_builtin(name, source)
                     .unwrap()
-                    .builtin
-            );
-            assert!(!PolicyDeclaration::parse(source).unwrap().builtin);
-            assert!(
-                !PolicyDeclaration::parse_builtin("custom", source)
-                    .unwrap()
-                    .builtin
-            );
-            let modified = format!("{source}\n# user copy");
-            assert!(
-                !PolicyDeclaration::parse_builtin(name, &modified)
-                    .unwrap()
-                    .builtin
+                    .developer,
+                *name == DEVELOPER_PROFILE,
             );
         }
+        assert!(
+            !PolicyDeclaration::parse(DEFAULT_PROFILE_SOURCE)
+                .unwrap()
+                .developer
+        );
+        let modified = format!("{DEFAULT_PROFILE_SOURCE}\n# user copy");
+        assert!(
+            !PolicyDeclaration::parse_builtin(DEVELOPER_PROFILE, &modified)
+                .unwrap()
+                .developer
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn built_in_task_defaults_allow_job_environment_but_copies_stay_fixed() {
+    fn developer_task_defaults_allow_overrides_without_changing_narrow_templates() {
         let workspace = std::env::current_dir().unwrap();
         let context = CompileContext {
             job_scratch: workspace.clone(),
@@ -1683,20 +1702,29 @@ mod tests {
             uid: 0,
         };
         let compiler = PolicyCompiler::new(None);
-        for source in [
-            PolicyDeclaration::parse_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE).unwrap(),
-            PolicyDeclaration::parse(DEFAULT_PROFILE_SOURCE).unwrap(),
+        for (name, source) in [
+            (
+                DEVELOPER_PROFILE,
+                PolicyDeclaration::parse_builtin(DEVELOPER_PROFILE, DEFAULT_PROFILE_SOURCE)
+                    .unwrap(),
+            ),
+            (
+                DEFAULT_PROFILE,
+                PolicyDeclaration::parse_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE).unwrap(),
+            ),
+            (
+                "default",
+                PolicyDeclaration::parse_builtin("default", DEFAULT_SELECTOR_SOURCE).unwrap(),
+            ),
+            (
+                DEVELOPER_PROFILE,
+                PolicyDeclaration::parse(DEFAULT_PROFILE_SOURCE).unwrap(),
+            ),
         ] {
-            let snapshot = compiler
-                .prepare(
-                    DEFAULT_PROFILE,
-                    &source,
-                    &context,
-                    0,
-                    &JobRestrictions::default(),
-                )
+            let task = compiler
+                .prepare(name, &source, &context, 0, &JobRestrictions::default())
                 .unwrap();
-            let task = snapshot.task_policy().unwrap();
+            let task = task.task_policy().unwrap();
             for name in [
                 "HOME",
                 "TMPDIR",
@@ -1706,20 +1734,31 @@ mod tests {
                 "PIP_CACHE_DIR",
             ] {
                 let key = OsStr::new(name);
-                assert!(task.environment.contains_key(key), "{name}");
                 assert_eq!(
-                    task.fixed_environment_value(key).is_none(),
-                    source.builtin,
+                    task.environment.contains_key(key),
+                    source.developer
+                        || name == "TMPDIR"
+                        || cfg!(target_os = "macos") && name == "HOME",
+                    "{name}"
+                );
+                assert_eq!(
+                    task.fixed_environment_value(key).is_some(),
+                    !source.developer
+                        && (name == "TMPDIR" || cfg!(target_os = "macos") && name == "HOME"),
                     "{name}"
                 );
             }
             assert!(task.fixed_environment_value(OsStr::new("PATH")).is_some());
+            assert_eq!(
+                task.interpret_scripts,
+                cfg!(target_os = "linux") && source.developer
+            );
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn broad_read_is_limited_to_embedded_defaults_and_preserves_denies() {
+    fn broad_read_is_limited_to_embedded_developer_and_preserves_denies() {
         let root =
             std::env::temp_dir().join(format!("hypershell-default-read-{}", std::process::id()));
         let workspace = root.join("workspace");
@@ -1735,11 +1774,9 @@ mod tests {
             uid: 0,
         };
         let compiler = PolicyCompiler::new(None);
-        for (name, source) in [
-            ("default", DEFAULT_SELECTOR_SOURCE),
-            (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
-        ] {
-            let embedded = PolicyDeclaration::parse_builtin(name, source).unwrap();
+        {
+            let name = DEVELOPER_PROFILE;
+            let embedded = PolicyDeclaration::parse_builtin(name, DEFAULT_PROFILE_SOURCE).unwrap();
             let job = JobRestrictions {
                 filesystem: Some(JobFilesystemRestrictions {
                     read_write: Some(vec![workspace.to_string_lossy().into_owned()]),
@@ -1772,12 +1809,27 @@ mod tests {
                 .any(|path| project_config.starts_with(&path.declared)));
             assert!(snapshot.fs().missing_deny_warnings().next().is_none());
 
-            let copy = PolicyDeclaration::parse(source).unwrap();
-            let custom = compiler
-                .prepare(name, &copy, &context, 0, &JobRestrictions::default())
-                .unwrap();
-            assert!(!custom.fs().has_protected_default_read_root());
-            assert!(!custom.fs().readonly().contains(&PathBuf::from("/")));
+            for (name, narrow) in [
+                (
+                    "default",
+                    PolicyDeclaration::parse_builtin("default", DEFAULT_SELECTOR_SOURCE).unwrap(),
+                ),
+                (
+                    DEFAULT_PROFILE,
+                    PolicyDeclaration::parse_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE)
+                        .unwrap(),
+                ),
+                (
+                    DEVELOPER_PROFILE,
+                    PolicyDeclaration::parse(DEFAULT_PROFILE_SOURCE).unwrap(),
+                ),
+            ] {
+                let custom = compiler
+                    .prepare(name, &narrow, &context, 0, &JobRestrictions::default())
+                    .unwrap();
+                assert!(!custom.fs().has_protected_default_read_root());
+                assert!(!custom.fs().readonly().contains(&PathBuf::from("/")));
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }

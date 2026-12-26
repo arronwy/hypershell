@@ -16,11 +16,21 @@ fn host_cache_grants_and_search_path_follow_the_final_job_scope() {
     symlink(&workspace, home.join(".npm")).unwrap();
     let profile = HostProfile {
         read_host_root: true,
+        cargo_home: None,
+        deny_home: Vec::new(),
+        deny_absolute: Vec::new(),
+        optional_readonly_absolute: Vec::new(),
         cache: BTreeMap::from([
             ("PIP_CACHE_DIR".into(), PathBuf::from(".cache/pip")),
             ("npm_config_cache".into(), PathBuf::from(".npm")),
         ]),
-        ..HostProfile::default()
+        ..HostProfile::for_backend(if cfg!(target_os = "linux") {
+            "linux.process"
+        } else {
+            "macos.seatbelt"
+        })
+        .unwrap()
+        .unwrap()
     };
     let environment = BTreeMap::from([(
         "PATH".into(),
@@ -41,7 +51,7 @@ fn host_cache_grants_and_search_path_follow_the_final_job_scope() {
         assert_eq!(grants.caches.len(), 1);
         let fs = compile_filesystem(&document, &bindings, job, &grants).unwrap();
         let mut task = compiler
-            .compile_task(&document, &bindings, workspace.clone())
+            .compile_task(&document, &bindings, workspace.clone(), Some(&profile))
             .unwrap();
         apply_host_environment(
             &profile,
@@ -181,7 +191,7 @@ fn untrusted_account_home_keeps_builtin_policy_narrow() {
             assert_eq!(fs.writable(), base.writable());
             assert!(grants.caches.is_empty() && grants.cargo.is_none());
             let mut task = compiler
-                .compile_task(&document, &bindings, workspace.clone())
+                .compile_task(&document, &bindings, workspace.clone(), Some(&profile))
                 .unwrap();
             let defaults = task.environment.clone();
             apply_host_environment(

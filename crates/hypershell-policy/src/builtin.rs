@@ -7,13 +7,16 @@ use std::{
 };
 
 /// Host extensions selected only by the trusted built-in registry.
-/// All paths except `deny_absolute` are relative to the verified account home.
+/// The explicit absolute fields are the only paths outside the verified account home.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostProfile {
     pub read_host_root: bool,
     pub deny_home: Vec<PathBuf>,
     pub deny_absolute: Vec<PathBuf>,
+    pub optional_readonly_absolute: Vec<PathBuf>,
+    pub environment: BTreeMap<String, String>,
+    pub interpret_scripts: bool,
     pub cache: BTreeMap<String, PathBuf>,
     pub job_environment_defaults: BTreeSet<String>,
     pub install_roots: Vec<PathBuf>,

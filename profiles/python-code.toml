@@ -24,12 +24,7 @@ working_directory = "${WORKSPACE}"
 
 [identity.environment]
 PATH = "/usr/local/bin:/usr/bin:/bin"
-HOME = "${SANDBOX_TMP}"
 TMPDIR = "${SANDBOX_TMP}"
-CARGO_HOME = "${SANDBOX_TMP}/cargo"
-npm_config_cache = "${SANDBOX_TMP}/npm-cache"
-npm_config_store_dir = "${SANDBOX_TMP}/pnpm-store"
-PIP_CACHE_DIR = "${SANDBOX_TMP}/pip-cache"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
@@ -68,7 +63,6 @@ stderr_max = "1MiB"
 
 [execution]
 process_model = "fresh"
-script_launch = "interpret"
 
 [workspace]
 mode = "none"
