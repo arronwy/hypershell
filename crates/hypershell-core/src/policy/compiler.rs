@@ -135,6 +135,8 @@ impl PolicyCompiler {
         };
         let mut task = self.compile_task(document, &bindings, cwd)?;
         if let Some(host) = host {
+            task.job_environment_defaults
+                .clone_from(&host.job_environment_defaults);
             apply_host_environment(
                 host,
                 grants,
@@ -204,6 +206,7 @@ impl PolicyCompiler {
             cwd,
             inherited_environment,
             environment,
+            job_environment_defaults: BTreeSet::new(),
             umask: identity.umask,
             pid_private: isolation.process_view == "private",
             ipc_private: isolation.ipc_scope == "private",
@@ -268,6 +271,10 @@ impl PolicySnapshot {
             "filesystem": filesystem,
             "isolation": self.declaration.isolation,
         });
+        if !self.task.job_environment_defaults.is_empty() {
+            effective_policy["identity_environment"]["job_environment_defaults"] =
+                json!(self.task.job_environment_defaults);
+        }
         if let Some(network) = &self.declaration.network {
             effective_policy["network"] = json!(network);
         }
@@ -1662,6 +1669,51 @@ mod tests {
                     .unwrap()
                     .builtin
             );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn built_in_task_defaults_allow_job_environment_but_copies_stay_fixed() {
+        let workspace = std::env::current_dir().unwrap();
+        let context = CompileContext {
+            job_scratch: workspace.clone(),
+            workspace,
+            agent_root: PathBuf::new(),
+            uid: 0,
+        };
+        let compiler = PolicyCompiler::new(None);
+        for source in [
+            PolicyDeclaration::parse_builtin(DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE).unwrap(),
+            PolicyDeclaration::parse(DEFAULT_PROFILE_SOURCE).unwrap(),
+        ] {
+            let snapshot = compiler
+                .prepare(
+                    DEFAULT_PROFILE,
+                    &source,
+                    &context,
+                    0,
+                    &JobRestrictions::default(),
+                )
+                .unwrap();
+            let task = snapshot.task_policy().unwrap();
+            for name in [
+                "HOME",
+                "TMPDIR",
+                "CARGO_HOME",
+                "npm_config_cache",
+                "npm_config_store_dir",
+                "PIP_CACHE_DIR",
+            ] {
+                let key = OsStr::new(name);
+                assert!(task.environment.contains_key(key), "{name}");
+                assert_eq!(
+                    task.fixed_environment_value(key).is_none(),
+                    source.builtin,
+                    "{name}"
+                );
+            }
+            assert!(task.fixed_environment_value(OsStr::new("PATH")).is_some());
         }
     }
 

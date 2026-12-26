@@ -1,7 +1,10 @@
 //! Host path data embedded alongside the built-in profiles.
 
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// Host extensions selected only by the trusted built-in registry.
 /// All paths except `deny_absolute` are relative to the verified account home.
@@ -12,6 +15,7 @@ pub struct HostProfile {
     pub deny_home: Vec<PathBuf>,
     pub deny_absolute: Vec<PathBuf>,
     pub cache: BTreeMap<String, PathBuf>,
+    pub job_environment_defaults: BTreeSet<String>,
     pub install_roots: Vec<PathBuf>,
     pub command_dirs: Vec<PathBuf>,
     pub search_roots: Vec<PathBuf>,

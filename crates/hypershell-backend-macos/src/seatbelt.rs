@@ -266,8 +266,7 @@ impl LaunchPlan {
                 return Err(invalid("invalid task environment name or value"));
             }
             if task
-                .environment
-                .get(key)
+                .fixed_environment_value(key)
                 .is_some_and(|fixed| fixed != value)
             {
                 return Err(invalid(

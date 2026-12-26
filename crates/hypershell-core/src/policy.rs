@@ -4,7 +4,13 @@
 //! not implement `Deserialize`: untrusted JSON must never bypass compilation.
 
 use serde::Serialize;
-use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    ffi::{OsStr, OsString},
+    fmt, io,
+    path::PathBuf,
+};
 
 mod compiler;
 #[cfg(windows)]
@@ -267,6 +273,7 @@ pub struct TaskPolicy {
     pub cwd: PathBuf,
     pub inherited_environment: BTreeMap<OsString, OsString>,
     pub environment: BTreeMap<OsString, OsString>,
+    pub(crate) job_environment_defaults: BTreeSet<String>,
     pub umask: u32,
     pub pid_private: bool,
     pub ipc_private: bool,
@@ -280,6 +287,16 @@ pub struct TaskPolicy {
     pub interpret_scripts: bool,
     /// Trusted host cache source for the Linux task-private Cargo home.
     pub cargo_cache_source: Option<PathBuf>,
+}
+
+impl TaskPolicy {
+    /// Policy-supplied value that an individual job may not replace.
+    pub fn fixed_environment_value(&self, key: &OsStr) -> Option<&OsString> {
+        self.environment.get(key).filter(|_| {
+            !key.to_str()
+                .is_some_and(|name| self.job_environment_defaults.contains(name))
+        })
+    }
 }
 
 /// Per-call changes to the registered policy. Most fields only tighten it;
