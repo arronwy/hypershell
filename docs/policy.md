@@ -30,9 +30,10 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 程序分别嵌入 [Linux](../profiles/developer.paths.toml)、[macOS](../profiles/macos/developer.paths.toml)
 和 [Windows MXC](../profiles/windows/developer.paths.toml) 的开发者路径清单。清单只记录敏感路径和
-工具、缓存目录候选，不能作为独立的策略文件加载。各平台复用现有的 v1 模板，只有选中真正的内置
+工具、缓存目录候选。路径格式与平台归属由内置清单测试校验。该清单是程序内部数据，
+公开加载入口接受 v1 策略文件。各平台复用现有的 v1 模板，只有选中真正的内置
 `developer` 才会核验并应用这些路径。`profile show` 显示基础模板，`profile init` 导出普通窄策略。
-用 `check --profile developer --json` 查看实际生效的授权。
+用 `check --profile developer --json` 运行预检并查看当前后端提供的准备报告。
 
 Linux、macOS 内置开发策略使用宿主只读根与敏感路径拒读。Windows MXC 使用较窄的专用工具目录
 及可信工具路径。Windows Legacy 沿用 worker 账户的 ACL 和授权工作区。只读根不增加写入权限。
