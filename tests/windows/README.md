@@ -53,13 +53,17 @@ profile and an explicit `windows-tool-execution` both retain offline networking.
 ## MXC interactive terminal acceptance
 
 From a logged-in Windows desktop, install the test-only PTY driver and run
-the terminal smoke against an MXC profile that grants the calling Python
-installation read access and the supplied workspace write access:
+the terminal smoke with the offline profile. The test copies CPython and
+its standard library into the temporary workspace, excluding site-packages.
+The sandbox needs no grant to the host Python installation.
 
 ```powershell
 py -m pip install pywinpty
-py tests/windows/terminal_smoke.py --runtime $runtime --profile C:\Test\coding-agent.toml
+py tests/windows/terminal_smoke.py --runtime $runtime --profile windows-tool-execution
 ```
+
+When supplying a custom MXC profile, grant read access to the Python
+installation and write access to the workspace.
 
 The test exercises real ConPTY input, output, initial window size, resize,
 filesystem isolation, normal exit, timeout and descendant cleanup, output limits and redirected
@@ -79,7 +83,9 @@ This creates 80 worker-owned state files, reopens the same workspace in a
 second terminal job, verifies read/write access, and exercises a 160,000-character
 input burst with a delayed reader. It verifies grants across ACL journal batches
 and checks that a workspace over the 16,384-object inspection limit is rejected
-before the payload executes.
+before the payload executes. Before adding caller-owned files, the test runs a
+marker job that exits with code 23 to retire the retained authorization. This
+keeps host edits separate from the test of reuse across successful jobs.
 
 Use `--require-deny-glob` for Windows MXC release acceptance. The CLI test
 checks Profile and Job glob denies, unaffected files, per-pattern match counts,

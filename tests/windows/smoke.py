@@ -837,13 +837,30 @@ def verify_resource_limits(cli, workspace, shell):
     foreach ($w in $workers) { $w.Stop(); $w.Dispose() }
     [Console]::Write([int]$share)
     """
+    # A hard cap is a ceiling. First prove the uncapped workload can exceed it.
+    baseline = int(subprocess.check_output([*shell, busy], cwd=workspace, timeout=90))
+    print(f"Host CPU {baseline}%")
+    if baseline <= 50 * 1.25 + 2:
+        print("UNVERIFIED: host load cannot distinguish the 50% CPU cap", file=sys.stderr)
+        raise SystemExit(2)
     for percent in (10, 50, None):
         options = [] if percent is None else ["--max-cpu-percent", str(percent)]
         observed = int(run(busy, *options))
         expected = percent or 50
-        if not expected * 0.6 <= observed <= expected * 1.25 + 2:
+        print(f"CPU {observed}% (limit {expected}%, {options or 'profile default'})")
+        if not 0 < observed <= expected * 1.25 + 2:
             raise RuntimeError(f"CPU {observed}% outside tolerance for {expected}%")
     print("PASS: Windows per-job resource limits")
+
+
+def release_legacy(cli, workspace, shell):
+    # A completed nonzero job retires the broker's retained workspace grant.
+    result = subprocess.run(
+        [*cli, "--", *shell, "[Console]::WriteLine('RELEASE_OK'); exit 23"],
+        cwd=workspace, capture_output=True, timeout=30,
+    )
+    if result.returncode != 23 or result.stdout.strip() != b"RELEASE_OK":
+        raise RuntimeError(f"Legacy workspace release failed: {result.stderr!r}")
 
 
 def main() -> int:
@@ -917,7 +934,7 @@ def main() -> int:
     variants = [("explicit", explicit)]
     if args.profile is None:
         variants.insert(0, ("default", []))
-    with tempfile.TemporaryDirectory(prefix="hypershell-windows-") as root:
+    with tempfile.TemporaryDirectory(prefix="hypershell-windows-") as root, ExitStack() as cleanup:
         workspace = Path(root) / "workspace"
         workspace.mkdir()
         (workspace.parent / "private.txt").write_text("host fixture", encoding="ascii")
@@ -927,6 +944,12 @@ def main() -> int:
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
         cli = [str(runtime), "run", "--workspace", str(workspace)]
+
+        def before_host_edit():
+            if selector == "windows-legacy":
+                release_legacy([*cli, *explicit], workspace, shell)
+
+        cleanup.callback(before_host_edit)
         if selector in ("windows-tool-execution", "windows-legacy"):
             comspec = subprocess.run(
                 [*cli, *explicit, "--", *shell, """
@@ -945,6 +968,7 @@ exit $LASTEXITCODE
             if args.sdk and not profile.is_file():
                 verify_limit_reports(runtime, workspace, selector, shell)
         for mode, profile_args in variants:
+            before_host_edit()
             (workspace / "result.txt").unlink()
             sandbox = subprocess.run(
                 [*cli, *profile_args, "--", *shell, PAYLOAD],
@@ -956,6 +980,7 @@ exit $LASTEXITCODE
 
             if selector in ("windows-legacy", "windows-tool-execution"):
                 # Exercise an image created after setup, from a different launcher cwd.
+                before_host_edit()
                 tool = workspace / "local tool.exe"
                 shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", tool)
                 try:
@@ -970,6 +995,7 @@ exit $LASTEXITCODE
                             sys.stderr.buffer.write(direct.stderr)
                             parser.exit(1, f"FAIL: {mode} dynamic executable {command!r}\n")
                 finally:
+                    before_host_edit()
                     tool.unlink()
 
             missing = str(workspace / "missing.exe")
@@ -1019,6 +1045,7 @@ exit $LASTEXITCODE
 
             with selected_sandbox() as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
                 for name in (".agents", ".codex"):
+                    before_host_edit()
                     directory = workspace / name
                     directory.mkdir()
                     marker = directory / "protected.txt"
@@ -1081,6 +1108,7 @@ exit $LASTEXITCODE
                             or not (extra / "out.txt").is_file()
                             or (extra / ".git" / "HEAD").read_text(encoding="ascii") != "ref"):
                         raise RuntimeError(f"filesystem addition failed: {expanded.reason}; {expanded.stderr!r}")
+            before_host_edit()
             script = workspace / "executor fixture.py"
             script.write_text("print('executor path')", encoding="utf-8")
             (workspace / "executor_fixture.py").write_text(
@@ -1104,6 +1132,7 @@ exit $LASTEXITCODE
                 else:
                     raise RuntimeError("Executor restored an excluded Python installation grant")
             for mode in ("cancel", "disconnect", "foreground exit"):
+                before_host_edit()
                 for marker in ("descendant.pid", "foreground.exit"):
                     (workspace / marker).unlink(missing_ok=True)
                 verify_tree_cleanup(runtime, workspace, selector, shell, mode,

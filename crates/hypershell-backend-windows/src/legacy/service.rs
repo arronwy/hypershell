@@ -121,7 +121,16 @@ fn serve_worker(
 ) -> io::Result<()> {
     use local_pipe::Request;
     while !STOP.load(Ordering::Acquire) {
-        if let Ok((peer, request)) = pipe.receive_request(Duration::from_millis(250)) {
+        // Keep idle listeners armed. The greeting deadline starts only on connection.
+        let request = match pipe.arm() {
+            Ok(false) => {
+                std::thread::sleep(local_pipe::POLL);
+                continue;
+            }
+            Ok(true) => pipe.receive_request(Duration::from_millis(250)),
+            Err(error) => Err(error),
+        };
+        if let Ok((peer, request)) = request {
             if installed.verify_status_peer(&peer).is_ok() {
                 let budget = Duration::from_secs(1);
                 let _ = match request {

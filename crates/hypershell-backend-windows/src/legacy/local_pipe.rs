@@ -50,6 +50,7 @@ const INFRA_READY: &[u8; 8] = b"HSLRDV2\0";
 const RUN_UNAVAILABLE: &[u8; 8] = b"HSLNRU2\0";
 const CALLER_ACCESS: u32 = 0x120183; // add only FILE_WRITE_ATTRIBUTES for pipe mode
 pub(super) const CHUNK: usize = 3072;
+pub(super) const POLL: Duration = Duration::from_millis(15);
 const PIPE_QUOTA: u32 = 64 * 1024;
 pub(crate) const SERVICE_INSTANCES: u32 = 8;
 pub(crate) const HELLO: &[u8; 8] = b"HSLHEL2\0";
@@ -201,7 +202,7 @@ impl LocalPipe {
         self.arm().map(|_| ())
     }
 
-    fn arm(&self) -> io::Result<bool> {
+    pub(super) fn arm(&self) -> io::Result<bool> {
         // SAFETY: pipe is in nonblocking message mode; no overlapped storage.
         if unsafe { ConnectNamedPipe(self.0.as_raw_handle(), null_mut()) } != 0 {
             return Ok(true);
@@ -812,7 +813,7 @@ fn pause(start: Instant, budget: Duration) -> io::Result<()> {
             "Legacy peer greeting timed out",
         ));
     }
-    thread::sleep(remaining.min(Duration::from_millis(15)));
+    thread::sleep(remaining.min(POLL));
     Ok(())
 }
 
