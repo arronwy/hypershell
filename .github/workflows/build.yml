@@ -203,10 +203,9 @@ jobs:
           $env:TEMP = $temp
           $env:TMP = $temp
           cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib
-          cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features legacy-dev-trial --locked --lib
 
       - name: Build Windows CLI release
-        run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features legacy-dev-trial --locked --release
+        run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features cli --locked --release
 
       - name: Probe the built runtime
         # Informational on the runner image: the authoritative gate is the

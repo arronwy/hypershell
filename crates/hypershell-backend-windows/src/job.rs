@@ -1,5 +1,6 @@
 //! A controller-owned lifetime boundary for Windows workload processes.
 
+use crate::process::check;
 use hypershell_core::execution::{ExecutionError, JobResourceLimits, ResolvedResourceLimits};
 use std::{
     io,
@@ -11,7 +12,7 @@ use std::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECTINFOCLASS,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -53,6 +54,29 @@ pub(crate) fn resolve_limits(
     Ok(limits)
 }
 
+/// # Safety
+/// T must match the requested information class and accept every value the API writes.
+unsafe fn query<T: Default>(job: BorrowedHandle<'_>, class: JOBOBJECTINFOCLASS) -> io::Result<T> {
+    let mut info = T::default();
+    check(unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            class,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+            ptr::null_mut(),
+        )
+    })?;
+    Ok(info)
+}
+
+pub(crate) fn extended_limits(
+    job: BorrowedHandle<'_>,
+) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
+    // SAFETY: this information class returns JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+    unsafe { query(job, JobObjectExtendedLimitInformation) }
+}
+
 impl Job {
     pub(crate) fn new() -> io::Result<Self> {
         Self::create(None)
@@ -85,17 +109,14 @@ impl Job {
                 .ok_or_else(|| io::Error::other("process limit overflow"))?;
         }
         // SAFETY: the Job is live and the limit structure matches its information class.
-        if unsafe {
+        check(unsafe {
             SetInformationJobObject(
                 job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
             )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        })?;
         if let Some((budget, _)) = config {
             // SAFETY: these buffers match their information classes and the job is live.
             unsafe {
@@ -105,15 +126,12 @@ impl Job {
                 let rate = budget.max_cpu_percent as u32 * 100;
                 cpu.Anonymous.CpuRate = rate;
                 let handle = job.0.as_raw_handle();
-                if SetInformationJobObject(
+                check(SetInformationJobObject(
                     handle,
                     JobObjectCpuRateControlInformation,
-                    (&cpu as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
-                ) == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
+                    (&raw const cpu).cast(),
+                    size_of_val(&cpu) as u32,
+                ))?;
                 let (observed, actual) = job.read_limits()?;
                 if observed.BasicLimitInformation.LimitFlags
                     & limits.BasicLimitInformation.LimitFlags
@@ -136,41 +154,15 @@ impl Job {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     )> {
-        // SAFETY: each writable buffer matches its information class and size.
-        unsafe {
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = zeroed();
-            let handle = self.0.as_raw_handle();
-            if QueryInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                ptr::null_mut(),
-            ) == 0
-                || QueryInformationJobObject(
-                    handle,
-                    JobObjectCpuRateControlInformation,
-                    (&mut cpu as *mut JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
-                    ptr::null_mut(),
-                ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok((limits, cpu))
-        }
+        let limits = extended_limits(self.as_handle())?;
+        // SAFETY: this class returns JOBOBJECT_CPU_RATE_CONTROL_INFORMATION.
+        let cpu = unsafe { query(self.as_handle(), JobObjectCpuRateControlInformation) }?;
+        Ok((limits, cpu))
     }
 
     pub(crate) fn assign(&self, launcher: &impl AsRawHandle) -> io::Result<()> {
         // SAFETY: both handles are live for this call.
-        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), launcher.as_raw_handle()) }
-            == 0
-        {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        check(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), launcher.as_raw_handle()) })
     }
 
     pub(crate) fn terminate_and_confirm(&self, budget: Duration) -> io::Result<()> {
@@ -178,9 +170,7 @@ impl Job {
             return Ok(());
         }
         // SAFETY: the Job is live and contains only the dedicated launcher and its descendants.
-        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 125) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 125) })?;
         let start = Instant::now();
         loop {
             if self.active_processes()? == 0 {
@@ -197,23 +187,10 @@ impl Job {
     }
 
     pub(crate) fn active_processes(&self) -> io::Result<u32> {
-        // SAFETY: all-zero is a valid initial accounting structure.
-        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        // SAFETY: the output buffer matches the requested information class.
-        let available = unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                ptr::null_mut(),
-            )
-        };
-        if available == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(accounting.ActiveProcesses)
-        }
+        // SAFETY: this class returns JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+        let accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+            unsafe { query(self.as_handle(), JobObjectBasicAccountingInformation) }?;
+        Ok(accounting.ActiveProcesses)
     }
 }
 

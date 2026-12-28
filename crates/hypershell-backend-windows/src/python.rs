@@ -1,6 +1,6 @@
 //! Prepare a one-use Python interpreter inside the ordinary MXC workload.
 
-use crate::backend::local_path;
+use crate::path::local_path;
 use hypershell_core::execution::{ExecutionError, PythonJob};
 use std::{ffi::OsStr, fs, path::Path};
 

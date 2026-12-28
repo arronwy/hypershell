@@ -157,7 +157,6 @@ pub fn handle_native_helper() -> Option<io::Result<()>> {
 
 #[cfg(windows)]
 pub fn handle_native_helper() -> Option<io::Result<()>> {
-    #[cfg(feature = "legacy-dev-trial")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__legacy-provision")) {
         return Some(hypershell_backend_windows::provision_legacy(
             &std::env::args_os().skip(2).collect::<Vec<_>>(),

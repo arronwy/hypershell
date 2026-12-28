@@ -1,0 +1,788 @@
+//! Disposable worker paths under exact handles. A flushed marker blocks
+//! further admissions after an interrupted transaction; never sweep by name.
+use super::{
+    access::SecurityDescriptor,
+    acl::{has_creation_descriptor, FileIdentity},
+    journal::{
+        file_information, open_namespace_record, open_relative, retire_record,
+        verify_record_security, JournalOpen, RelativeOpen, TrustedJournalDir,
+    },
+};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Read, Write},
+    mem::size_of_val,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsHandle, AsRawHandle, BorrowedHandle},
+    },
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Wdk::Storage::FileSystem::{
+        FileNamesInformation, NtQueryDirectoryFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN,
+    },
+    Win32::{
+        Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE},
+        Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+
+const MAX_OBJECTS: usize = 1024;
+const MAX_DEPTH: usize = 16;
+const MAX_RESERVED: usize = 3;
+
+fn reserved_leaf(path: &Path) -> io::Result<&str> {
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| {
+            !name.is_empty() && *name != "." && *name != ".." && !name.contains(['/', '\\', ':'])
+        })
+        .ok_or_else(|| io::Error::other("invalid Legacy reserved directory name"))?;
+    Ok(name)
+}
+
+pub(crate) struct Namespace {
+    marker: File,
+    marker_text: Vec<u8>,
+    reservations: Vec<File>,
+    scratch: TaskScratch,
+}
+
+impl Namespace {
+    pub(crate) fn begin(
+        root: &TrustedJournalDir,
+        workspace: BorrowedHandle<'_>,
+        workspace_path: &Path,
+        workspace_id: FileIdentity,
+        reserved: &[PathBuf],
+        scratch: &Path,
+        worker: &str,
+        installation_id: &str,
+    ) -> io::Result<Self> {
+        super::identity::pinned_sid(worker)?;
+        let scratch_parent = pin_scratch_parent(root, scratch_parent_path(scratch)?)?;
+        let scratch_name = scratch_name(scratch)?;
+        if reserved.len() > MAX_RESERVED {
+            return Err(io::Error::other(
+                "Legacy reserved directory count exceeds the namespace slot limit",
+            ));
+        }
+        let header = RecoveryHeader {
+            boot: super::installation::current_boot()?,
+            stamp: super::identity::random_marker()?,
+            workspace: checked_text(workspace_path)?,
+            workspace_serial: workspace_id.volume_serial,
+            workspace_file: workspace_id.file_index,
+            reserved: reserved
+                .iter()
+                .map(|p| checked_text(p))
+                .collect::<io::Result<_>>()?,
+            scratch: checked_text(scratch)?,
+            installation_id: installation_id.into(),
+            readable_reservations: true,
+        };
+        let mut marker_text = format!(
+            "HSLNAMESPACE3\n{}\n",
+            serde_json::to_string(&header).map_err(io::Error::other)?
+        )
+        .into_bytes();
+        // Reserve space for every bounded full-path receipt before any mutation.
+        let receipts_bytes = header
+            .reserved
+            .iter()
+            .chain([&header.scratch])
+            .map(|p| 27 + p.len())
+            .sum::<usize>();
+        if marker_text.len() + receipts_bytes > 4096 {
+            return Err(io::Error::other("Legacy namespace record limit"));
+        }
+        let mut marker =
+            open_namespace_record(root.as_handle(), JournalOpen::CreateNew).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("Legacy namespace requires a fresh transaction: {e}"),
+                )
+            })?;
+        verify_record_security(&marker)?;
+        marker.write_all(&marker_text)?;
+        marker.sync_all()?;
+
+        // A failed create or receipt leaves the marker for trusted recovery.
+        let mut create = |parent, path: &Path, leaf: &str, slot| {
+            let directory = create_protected(
+                parent,
+                OsStr::new(leaf),
+                &header.directory_sddl(slot, Some(worker)),
+            )?;
+            record_created(&mut marker, &mut marker_text, path, &directory)?;
+            Ok::<_, io::Error>(directory)
+        };
+        let reservations = reserved
+            .iter()
+            .enumerate()
+            .map(|(slot, path)| create(workspace, path, reserved_leaf(path)?, slot))
+            .collect::<io::Result<_>>()?;
+        let scratch = TaskScratch {
+            path: scratch.to_owned(),
+            directory: create(scratch_parent.handle(), scratch, scratch_name, MAX_RESERVED)?,
+        };
+        Ok(Self {
+            marker,
+            marker_text,
+            reservations,
+            scratch,
+        })
+    }
+
+    pub(crate) fn task_scratch(&self, leaf: &OsStr, logon: &str) -> io::Result<TaskScratch> {
+        // The protected child grants access to exactly one logon session.
+        // The worker account cannot delete or replace this directory through
+        // the parent because the shared scratch ACL omits DELETE_CHILD.
+        // DELETE is inherit-only: tasks can remove their own temporary
+        // files and subdirectories while the broker retains the task root.
+        let acl = format!(
+            "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{logon})(A;OICIIO;0x10000;;;{logon})"
+        );
+        let directory = create_protected(self.scratch.directory.as_handle(), leaf, &acl)?;
+        Ok(TaskScratch {
+            path: self.scratch.path.join(leaf),
+            directory,
+        })
+    }
+
+    /// Caller may only invoke this once the same Job is confirmed empty and
+    /// filesystem ACLs restored. A failed cleanup leaves the admission marker.
+    pub(crate) fn finish(self, root: &TrustedJournalDir) -> io::Result<()> {
+        self.scratch.finish()?;
+        for directory in self.reservations.into_iter().rev() {
+            // No recurse: these are protected reserved names; a surprise
+            // entry blocks cleanup rather than losing a caller's file.
+            retire_record(directory).map_err(|error| {
+                io::Error::other(format!("Legacy protected reservation retirement: {error}"))
+            })?;
+        }
+        retire_marker(root, self.marker, &self.marker_text)
+    }
+}
+
+pub(crate) struct TaskScratch {
+    path: PathBuf,
+    directory: File,
+}
+
+impl TaskScratch {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        retire_scratch(self.directory)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryHeader {
+    boot: [u8; 16],
+    stamp: [u8; 16],
+    workspace: String,
+    workspace_serial: u32,
+    workspace_file: u64,
+    reserved: Vec<String>,
+    scratch: String,
+    installation_id: String,
+    #[serde(default)]
+    readable_reservations: bool,
+}
+
+impl RecoveryHeader {
+    fn directory_sddl(&self, slot: usize, worker: Option<&str>) -> String {
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            u32::from_le_bytes(self.stamp[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        // Created atomically with the directory, before any receipt can be
+        // appended. A non-inheriting zero-mask ACE conveys no access. A
+        // different slot cannot be mistaken for this directory.
+        let stamp = format!("(A;;0x0;;;S-1-9-{a}-{b}-{c}-{d}-{slot})");
+        match worker {
+            Some(worker) if slot == MAX_RESERVED => format!(
+                "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{worker}){stamp}"
+            ),
+            // Missing protected directories are reserved as empty SYSTEM
+            // directories. Directory walkers may inspect the empty reservation
+            // while write, delete and replacement stay prohibited.
+            Some(worker) if self.readable_reservations => {
+                format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{worker}){stamp}")
+            }
+            _ => format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA){stamp}"),
+        }
+    }
+}
+
+fn checked_text(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .filter(|s| !s.contains(['\r', '\n']) && !s.contains('\0'))
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("Legacy namespace path is not canonical text"))
+}
+
+fn read_recovery_marker(root: &TrustedJournalDir) -> io::Result<(File, Vec<u8>, RecoveryHeader)> {
+    let mut marker = open_namespace_record(root.as_handle(), JournalOpen::Read)?;
+    verify_record_security(&marker)?;
+    let mut bytes = Vec::new();
+    (&mut marker).take(4097).read_to_end(&mut bytes)?;
+    let header = parse_recovery_header(&bytes)?;
+    Ok((marker, bytes, header))
+}
+
+fn complete_lines(bytes: &[u8]) -> io::Result<&[u8]> {
+    bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .filter(|_| bytes.len() <= 4096)
+        .map(|end| &bytes[..=end])
+        .ok_or_else(|| io::Error::other("invalid Legacy namespace record framing"))
+}
+
+fn parse_recovery_header(bytes: &[u8]) -> io::Result<RecoveryHeader> {
+    let text = complete_lines(bytes)?;
+    let text = std::str::from_utf8(text).map_err(io::Error::other)?;
+    let (line, _) = text
+        .strip_prefix("HSLNAMESPACE3\n")
+        .and_then(|body| body.split_once('\n'))
+        .ok_or_else(|| {
+            io::Error::other("Legacy namespace recovery record is incomplete or unsupported")
+        })?;
+    let header: RecoveryHeader = serde_json::from_str(line).map_err(io::Error::other)?;
+    if header.boot == [0; 16]
+        || header.stamp == [0; 16]
+        || header.installation_id.is_empty()
+        || header.reserved.len() > MAX_RESERVED
+    {
+        return Err(io::Error::other("invalid Legacy namespace recovery header"));
+    }
+    Ok(header)
+}
+
+pub(crate) fn from_earlier_boot(root: &TrustedJournalDir, boot: [u8; 16]) -> io::Result<bool> {
+    let (_, _, header) = read_recovery_marker(root)?;
+    Ok(header.boot != boot)
+}
+
+/// A run record is written only after all namespace receipts were flushed.
+pub(crate) fn require_completed_creation(root: &TrustedJournalDir) -> io::Result<()> {
+    let (_, bytes, header) = read_recovery_marker(root)?;
+    if !bytes.ends_with(b"\n") || bytes.split(|b| *b == b'\n').count() != header.reserved.len() + 4
+    {
+        return Err(io::Error::other(
+            "pending Legacy workload lacks complete creation receipts",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn pin_recovery_workspace(
+    root: &TrustedJournalDir,
+    caller: &[u8; 28],
+    boot: [u8; 16],
+    installation_id: &str,
+) -> io::Result<super::file_plan::PinnedObject> {
+    let (_, _, header) = read_recovery_marker(root)?;
+    checked_recovery_workspace(root, caller, boot, installation_id, &header)
+}
+
+fn checked_recovery_workspace(
+    root: &TrustedJournalDir,
+    caller: &[u8; 28],
+    boot: [u8; 16],
+    installation_id: &str,
+    header: &RecoveryHeader,
+) -> io::Result<super::file_plan::PinnedObject> {
+    if header.boot == boot {
+        return Err(io::Error::other(
+            "Legacy recovery requires a full Windows restart",
+        ));
+    }
+    if header.installation_id != installation_id {
+        return Err(io::Error::other(
+            "Legacy recovery marker belongs to another installation instance",
+        ));
+    }
+    let workspace = Path::new(&header.workspace);
+    let workspace = super::file_plan::pin_job_workspace(workspace, caller)?;
+    if workspace.object.identity.volume_serial != header.workspace_serial
+        || workspace.object.identity.file_index != header.workspace_file
+        || header.workspace_serial != root.volume_serial()
+    {
+        return Err(io::Error::other(
+            "Legacy recovery workspace identity changed",
+        ));
+    }
+    Ok(workspace)
+}
+
+pub(crate) fn recover(
+    root: &TrustedJournalDir,
+    install_path: &Path,
+    caller: &[u8; 28],
+    worker: &str,
+    boot: [u8; 16],
+    installation_id: &str,
+) -> io::Result<()> {
+    use super::file_plan::same_local_path;
+    let (marker, bytes, header) = read_recovery_marker(root)?;
+    let workspace = checked_recovery_workspace(root, caller, boot, installation_id, &header)?;
+    let mut targets = std::collections::BTreeMap::new();
+    for (slot, path) in header.reserved.iter().enumerate() {
+        let path = Path::new(path);
+        let leaf = reserved_leaf(path)
+            .map_err(|_| io::Error::other("invalid Legacy reserved recovery name"))?;
+        if !same_local_path(
+            path.parent().unwrap_or(Path::new("")),
+            Path::new(&header.workspace),
+        )? || targets
+            .insert(leaf, (path, workspace.handle(), slot, None))
+            .is_some()
+        {
+            return Err(io::Error::other("invalid Legacy reserved recovery path"));
+        }
+    }
+    let scratch = Path::new(&header.scratch);
+    let parent = scratch_parent_path(scratch)?;
+    // Only recovery can use the older installation-root location. Both
+    // paths feed the same stamped identity and bounded cleanup checks.
+    let pinned_parent = if same_local_path(parent, install_path)? {
+        None
+    } else {
+        Some(pin_scratch_parent(root, parent)?)
+    };
+    let scratch_parent = pinned_parent
+        .as_ref()
+        .map_or_else(|| root.as_handle(), |p| p.handle());
+    let leaf = scratch_name(scratch)?;
+    if targets
+        .insert(leaf, (scratch, scratch_parent, MAX_RESERVED, None))
+        .is_some()
+    {
+        return Err(io::Error::other("invalid Legacy scratch recovery path"));
+    }
+    // Complete receipts remain authoritative. Directories from a creation
+    // interrupted before its receipt require independent creation proof.
+    // A service interrupted while appending can leave a torn last receipt.
+    // An authenticated incomplete line supplies no identity; its directory
+    // can only be retired by the original creation descriptor and if empty.
+    // The caller separately requires complete receipts if a workload ran.
+    let text = std::str::from_utf8(complete_lines(&bytes)?).map_err(io::Error::other)?;
+    for line in text.lines().skip(2) {
+        let mut fields = line.splitn(3, ':');
+        let serial = fields.next().and_then(|s| u32::from_str_radix(s, 16).ok());
+        let index = fields.next().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let path = fields.next().map(Path::new);
+        let Some((serial, index, path)) = serial.zip(index).zip(path).map(|((a, b), c)| (a, b, c))
+        else {
+            return Err(io::Error::other("invalid Legacy namespace receipt"));
+        };
+        let leaf = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let (expected, _, _, id) = targets
+            .get_mut(leaf)
+            .ok_or_else(|| io::Error::other("unexpected Legacy namespace receipt"))?;
+        if *expected != path || id.is_some() || index == 0 || serial != root.volume_serial() {
+            return Err(io::Error::other(
+                "invalid Legacy namespace receipt identity",
+            ));
+        }
+        *id = Some(FileIdentity {
+            volume_serial: serial,
+            file_index: index,
+            directory: true,
+        });
+    }
+
+    // Validate all handles before touching any target. For a missing recorded
+    // target, also verify it did not move elsewhere on the pinned volume.
+    let mut pinned = Vec::new();
+    for (leaf, (_, parent, slot, id)) in targets {
+        let is_scratch = slot == MAX_RESERVED;
+        match relative(parent, OsStr::new(leaf), None) {
+            Ok(file) => {
+                let actual = FileIdentity::inspect(&file)?;
+                if !actual.directory
+                    || actual.volume_serial != root.volume_serial()
+                    || id.is_some_and(|expected| actual != expected)
+                {
+                    return Err(io::Error::other(
+                        "Legacy recovery directory identity differs",
+                    ));
+                }
+                if !is_scratch || id.is_none() {
+                    let descriptor =
+                        SecurityDescriptor::from_sddl(&header.directory_sddl(slot, Some(worker)))?;
+                    if !has_creation_descriptor(&file, &descriptor)? {
+                        return Err(io::Error::other(
+                            "Legacy recovery directory creation stamp differs",
+                        ));
+                    }
+                }
+                // No recursion without a receipt: the worker cannot have
+                // started before all receipts were flushed. Delete only empty.
+                pinned.push((file, is_scratch && id.is_some()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(id) = id {
+                    match super::run_record::open_by_id(root, id, FILE_READ_ATTRIBUTES) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(io::Error::other("Legacy recovery directory moved")),
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    for (file, recurse) in pinned {
+        if recurse {
+            retire_scratch(file)?;
+        } else {
+            // Reservations and creations without a receipt must be empty.
+            retire_record(file)?;
+        }
+    }
+    retire_marker(root, marker, &bytes)
+}
+
+fn pin_scratch_parent(
+    root: &TrustedJournalDir,
+    parent: &Path,
+) -> io::Result<super::file_plan::PinnedObject> {
+    let pinned = super::file_plan::pin_program_data_scratch_parent()?;
+    if !super::file_plan::same_local_path(parent, &pinned.object.path)?
+        || root.volume_serial() != pinned.object.identity.volume_serial
+    {
+        return Err(io::Error::other("invalid Legacy scratch parent or volume"));
+    }
+    Ok(pinned)
+}
+
+fn scratch_parent_path(scratch: &Path) -> io::Result<&Path> {
+    scratch
+        .parent()
+        .ok_or_else(|| io::Error::other("missing scratch parent"))
+}
+
+fn scratch_name(scratch: &Path) -> io::Result<&str> {
+    scratch
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| scratch_leaf(name))
+        .ok_or_else(|| io::Error::other("invalid Legacy scratch name"))
+}
+
+fn scratch_leaf(name: &str) -> bool {
+    name.starts_with("hypershell-")
+        && name.len() < 64
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn retire_marker(root: &TrustedJournalDir, marker: File, expected: &[u8]) -> io::Result<()> {
+    let id = FileIdentity::inspect(&marker)?;
+    drop(marker);
+    let mut marker = open_namespace_record(root.as_handle(), JournalOpen::Retire)?;
+    verify_record_security(&marker)?;
+    let mut observed = Vec::new();
+    (&mut marker).take(4097).read_to_end(&mut observed)?;
+    if FileIdentity::inspect(&marker)? != id || observed != expected {
+        return Err(io::Error::other("Legacy namespace record changed"));
+    }
+    retire_record(marker)
+}
+
+fn record_created(
+    marker: &mut File,
+    bytes: &mut Vec<u8>,
+    path: &Path,
+    file: &File,
+) -> io::Result<()> {
+    let id = FileIdentity::inspect(file)?;
+    if !id.directory {
+        return Err(io::Error::other("expected Legacy directory identity"));
+    }
+    let entry = format!(
+        "{:08x}:{:016x}:{}\n",
+        id.volume_serial,
+        id.file_index,
+        path.display()
+    );
+    if bytes.len() + entry.len() > 4096 {
+        return Err(io::Error::other("Legacy namespace record limit"));
+    }
+    marker.write_all(entry.as_bytes())?;
+    marker.sync_all()?;
+    bytes.extend_from_slice(entry.as_bytes());
+    Ok(())
+}
+
+fn create_protected(parent: BorrowedHandle<'_>, name: &OsStr, sddl: &str) -> io::Result<File> {
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+    relative(parent, name, Some(&descriptor))
+}
+
+fn relative(
+    parent: BorrowedHandle<'_>,
+    name: &OsStr,
+    security: Option<&SecurityDescriptor>,
+) -> io::Result<File> {
+    let (disposition, kind) = if security.is_some() {
+        (FILE_CREATE, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_OPEN, 0)
+    };
+    open_relative(
+        parent,
+        name.encode_wide().collect(),
+        RelativeOpen {
+            access: DELETE | READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            sharing: FILE_SHARE_READ | FILE_SHARE_WRITE,
+            disposition,
+            kind,
+            security,
+            attributes: 0,
+        },
+    )
+}
+
+fn scratch_entries(root: &File, left: &mut usize) -> io::Result<Vec<OsString>> {
+    let mut entries = Vec::new();
+    loop {
+        let mut data = [0u32; 256];
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the synchronous directory handle and aligned name buffer
+        // stay live. The query enumerates this handle without path lookup.
+        let code = unsafe {
+            NtQueryDirectoryFile(
+                root.as_raw_handle(),
+                null_mut(),
+                None,
+                null(),
+                &mut status,
+                data.as_mut_ptr().cast(),
+                size_of_val(&data) as u32,
+                FileNamesInformation,
+                true,
+                null(),
+                false,
+            )
+        };
+        if matches!(code, STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE) {
+            return Ok(entries);
+        }
+        if code < 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(code) } as i32,
+            ));
+        }
+        let length = data[2] as usize;
+        if data[0] != 0
+            || length == 0
+            || length % 2 != 0
+            || 12 + length > status.Information
+            || status.Information > size_of_val(&data)
+        {
+            return Err(io::Error::other("invalid Legacy scratch directory entry"));
+        }
+        // SAFETY: the returned byte length is bounded by the initialized
+        // allocation, and file names start at the even byte offset 12.
+        let name =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().add(3).cast::<u16>(), length / 2) };
+        if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
+            continue;
+        }
+        *left = left
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("Legacy scratch entry count exceeded"))?;
+        entries.push(OsString::from_wide(name));
+    }
+}
+
+fn retire_scratch(directory: File) -> io::Result<()> {
+    let mut left = MAX_OBJECTS;
+    remove_descendants(&directory, 0, &mut left)
+        .map_err(|error| io::Error::other(format!("Legacy scratch contents: {error}")))?;
+    retire_record(directory)
+        .map_err(|error| io::Error::other(format!("Legacy scratch directory: {error}")))
+}
+
+fn remove_descendants(root: &File, depth: usize, left: &mut usize) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other("Legacy scratch depth exceeded"));
+    }
+    for name in scratch_entries(root, left)? {
+        let file = relative(root.as_handle(), &name, None)?;
+        let info = file_information(&file)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY
+        {
+            remove_descendants(&file, depth + 1, left)?;
+        }
+        // Retire the handle opened for this name only. Reparse points are
+        // never traversed, and no shared file attributes or ACLs are changed,
+        // including when the name is one alias of a hard-linked file.
+        retire_record(file)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn scratch_leaf_requires_the_reserved_prefix() {
+        let install = Path::new("C:/ProgramData/HyperShell/Legacy");
+        let scratch = install.join("hypershell-test");
+        assert_eq!(scratch_name(&scratch).unwrap(), "hypershell-test");
+        assert!(scratch_name(Path::new("C:/ProgramData/unrelated-directory")).is_err());
+    }
+
+    #[test]
+    fn scratch_retirement_preserves_shared_file_and_empty_only_reservations() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-scratch-retirement-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let result = (|| -> io::Result<()> {
+            let scratch = root.join("scratch");
+            let reserved = root.join("reserved");
+            let original = root.join("original.txt");
+            fs::create_dir_all(scratch.join("task"))?;
+            fs::create_dir(&reserved)?;
+            fs::write(&original, b"original")?;
+            fs::hard_link(&original, scratch.join("task/linked.txt"))?;
+            fs::write(reserved.join("keep.txt"), b"reserved")?;
+
+            let parent = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)?;
+            let open = |name| relative(parent.as_handle(), OsStr::new(name), None);
+            assert!(retire_record(open("reserved")?).is_err());
+            assert_eq!(fs::read(reserved.join("keep.txt"))?, b"reserved");
+            retire_scratch(open("scratch")?)?;
+            assert!(!scratch.exists());
+            assert_eq!(fs::read(&original)?, b"original");
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires SYSTEM in a disposable Windows VM"]
+    fn stamped_directory_is_recognized_before_receipt() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        crate::legacy::identity::require_system()?;
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-directory-stamp-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let result = (|| -> io::Result<()> {
+            let parent = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)?;
+            let mut header = RecoveryHeader {
+                boot: [1; 16],
+                stamp: [2; 16],
+                workspace: String::new(),
+                workspace_serial: 0,
+                workspace_file: 0,
+                reserved: Vec::new(),
+                scratch: String::new(),
+                installation_id: "ab".repeat(16),
+                readable_reservations: true,
+            };
+            let check = |file: &File, sddl: &str| {
+                let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+                has_creation_descriptor(file, &descriptor)
+            };
+            for (slot, worker) in [(0, None), (3, Some("S-1-5-32-545"))] {
+                let sddl = header.directory_sddl(slot, worker);
+                let target = OsStr::new("target");
+                drop(create_protected(parent.as_handle(), target, &sddl)?);
+                let file = relative(parent.as_handle(), target, None)?;
+                let matched = check(&file, &sddl)?;
+                let wrong_slot = check(&file, &header.directory_sddl(slot + 1, worker))?;
+                header.stamp = [3; 16];
+                let wrong_stamp = check(&file, &header.directory_sddl(slot, worker))?;
+                header.stamp = [2; 16];
+                retire_record(file)?;
+                assert!(matched);
+                assert!(!wrong_slot);
+                assert!(!wrong_stamp);
+            }
+            let ordinary = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+            let substitute = create_protected(parent.as_handle(), OsStr::new("target"), ordinary)?;
+            let accepted = check(&substitute, &header.directory_sddl(0, None))?;
+            retire_record(substitute)?;
+            assert!(!accepted);
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
+    }
+
+    #[test]
+    fn recovery_header_requires_version_complete_framing_and_boot_marker() {
+        let mut record = RecoveryHeader {
+            boot: [7; 16],
+            stamp: [1; 16],
+            workspace: "C:/Projects/Test".into(),
+            workspace_serial: 123,
+            workspace_file: 456,
+            reserved: vec!["C:/Projects/Test/.git".into()],
+            scratch: "C:/ProgramData/HyperShell/Legacy/hypershell-test".into(),
+            installation_id: "ab".repeat(16),
+            readable_reservations: false,
+        };
+        let encode = |record: &RecoveryHeader| {
+            format!(
+                "HSLNAMESPACE3\n{}\n",
+                serde_json::to_string(record).unwrap()
+            )
+            .into_bytes()
+        };
+        let bytes = encode(&record);
+        assert_eq!(parse_recovery_header(&bytes).unwrap().boot, [7; 16]);
+        assert!(parse_recovery_header(&bytes[..bytes.len() - 1]).is_err());
+        let mut torn = bytes.clone();
+        torn.extend(b"0000007b:00000000000001");
+        torn.push(0xff);
+        assert_eq!(complete_lines(&torn).unwrap(), bytes);
+        assert_eq!(parse_recovery_header(&torn).unwrap().stamp, [1; 16]);
+        assert_ne!(
+            record.directory_sddl(0, None),
+            record.directory_sddl(1, None)
+        );
+        assert!(record.directory_sddl(0, None).contains("(A;;0x0;;;"));
+        record.installation_id.clear();
+        assert!(parse_recovery_header(&encode(&record)).is_err());
+        record.installation_id = "ab".repeat(16);
+        record.boot = [0; 16];
+        assert!(parse_recovery_header(&encode(&record)).is_err());
+    }
+}

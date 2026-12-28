@@ -39,7 +39,7 @@ non-loopback inbound traffic remain blocked. Outbound access still follows
 
 ## Install the explicit Legacy preview
 
-Build the Windows release with the opt-in `legacy-dev-trial` Cargo feature.
+Build the Windows release CLI with the `cli` Cargo feature.
 Use `tools/windows/legacy-setup.ps1` from a trusted **LocalSystem** software
 deployment session on a 64-bit Windows host. The preview has been exercised
 on Windows 11 and Windows 10 Enterprise LTSC 2021 (build 19044).
@@ -93,7 +93,10 @@ The installation records only the worker, caller and journal identity.
 A later job may use a different executable or a caller-supplied profile
 without changing the installation. Approve installation only for a caller
 trusted to select host networking and an unlimited wall time. Use the
-matching CLI and broker release together. To migrate an older preview, remove it with the matching installer
+matching CLI and broker release together. Interactive runs require matching
+input flow control. The client waits for acknowledgement after each 32 input
+frames and can still send cancellation while the console is blocked.
+Older releases reject the new interactive request before launch. To migrate an older preview, remove it with the matching installer
 before installing this release. Its protected installation records use an older
 format.
 
@@ -128,7 +131,7 @@ deadline](#workspace-admission).
 
 ### Interactive terminal
 
-A Legacy-enabled build supports ConPTY when stdin, stdout and stderr are
+Legacy supports ConPTY when stdin, stdout and stderr are
 attached to the caller's console and no `--stdin` file is supplied. The
 service starts the workload with the existing restricted worker token and
 Job Object. Keyboard input and window resizing use the authenticated
@@ -241,7 +244,7 @@ another logon type or an unsandboxed run.
    installation, recover them only from a trusted record, and handle a BFE
    restart. Static WFP rules do not persist across BFE restart or reboot.
 
-## Status endpoint during integration
+## Status and readiness
 
 The Windows Service Control Manager (SCM) owns the named
 `HyperShellLegacy` service. For the Legacy profile, `check` can report
@@ -249,11 +252,9 @@ The Windows Service Control Manager (SCM) owns the named
 pipe server's process ID with the active dedicated SCM service before
 sending its fixed status greeting. The service verifies the caller from
 the Windows token attached to that message. No command, environment, or
-path can be passed through the status protocol. A reachable endpoint
-does not make the Legacy execution backend available. In a build with
-the opt-in Legacy feature, a separate authenticated probe reports
-infrastructure readiness, protocol version and recovery state, and lets the
-explicit profile enter the same Runtime used by CLI and SDK. Every launch
+path can be passed through the status protocol. A separate authenticated probe reports infrastructure
+readiness, protocol version and recovery state. The explicit profile uses
+this readiness probe when entering the Runtime shared by CLI and SDK. Every launch
 still checks the selected workspace, executable and submitted policy again
 before applying host changes.
 
@@ -271,10 +272,9 @@ qualify the Legacy implementation when it is explicitly selected, but it
 cannot qualify operation on a genuinely non-MXC Windows build. Both
 explicit profiles are held to the same public smoke-test contract.
 
-Builds without the opt-in Legacy feature, installations without a trusted
-infrastructure record, and policies the Legacy backend cannot enforce fail
-closed. The privileged account-native fixture is separate from the documented
-installer; its passing probes are not a substitute for the common suite.
+Installations without a trusted infrastructure record and policies the
+Legacy backend cannot enforce fail closed. The common suite exercises the
+documented installer independently of the privileged backend test fixture.
 
 ## Workspace admission
 

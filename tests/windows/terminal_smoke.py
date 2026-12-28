@@ -4,6 +4,7 @@ import ctypes
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -166,6 +167,12 @@ def legacy_repeat(runtime, profile, workspace):
     run_terminal(prefix + [burst], paste)
     print("PASS Legacy terminal input burst")
 
+    def before_host_edit():
+        # Retire the previous grant so the next launch inspects the new files.
+        run_terminal(prefix + ["[Console]::WriteLine('RELEASE_OK'); exit 23"],
+                     lambda _, wait: wait("RELEASE_OK"), expected=23)
+
+    before_host_edit()
     # Exercise more than one ACL journal batch with caller-owned files.
     for index in range(64):
         (workspace / f"caller-{index}.txt").write_text("caller", encoding="utf-8")
@@ -181,6 +188,7 @@ def legacy_repeat(runtime, profile, workspace):
         assert (workspace / f"caller-{index}.txt").read_text() == "worker"
     print("PASS Legacy caller-owned ACL changes across batches")
 
+    before_host_edit()
     # The workspace root itself counts toward the 16,384-object scan limit.
     overflow = workspace / "overflow"
     overflow.mkdir()
@@ -250,6 +258,19 @@ print("EXIT_MARKER", flush=True)
             "--workspace", str(workspace),
         ]
         python = sys.executable
+        if args.profile == "windows-tool-execution":
+            # The offline profile cannot read a per-user Python installation.
+            # Stage CPython and its standard library inside the test workspace.
+            source = Path(sys.base_prefix)
+            local = workspace / "python"
+            local.mkdir()
+            for pattern in ("python.exe", "python*.dll", "vcruntime*.dll"):
+                for file in source.glob(pattern):
+                    shutil.copyfile(file, local / file.name)
+            for folder in ("DLLs", "Lib"):
+                shutil.copytree(source / folder, local / folder,
+                                ignore=shutil.ignore_patterns("site-packages", "__pycache__"))
+            python = str(local / "python.exe")
         run_terminal(
             prefix + ["--", python, "-u", str(probe), str(outside)],
             keyboard_and_resize,

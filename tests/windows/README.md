@@ -53,13 +53,17 @@ profile and an explicit `windows-tool-execution` both retain offline networking.
 ## MXC interactive terminal acceptance
 
 From a logged-in Windows desktop, install the test-only PTY driver and run
-the terminal smoke against an MXC profile that grants the calling Python
-installation read access and the supplied workspace write access:
+the terminal smoke with the offline profile. The test copies CPython and
+its standard library into the temporary workspace, excluding site-packages.
+The sandbox needs no grant to the host Python installation.
 
 ```powershell
 py -m pip install pywinpty
-py tests/windows/terminal_smoke.py --runtime $runtime --profile C:\Test\coding-agent.toml
+py tests/windows/terminal_smoke.py --runtime $runtime --profile windows-tool-execution
 ```
+
+When supplying a custom MXC profile, grant read access to the Python
+installation and write access to the workspace.
 
 The test exercises real ConPTY input, output, initial window size, resize,
 filesystem isolation, normal exit, timeout and descendant cleanup, output limits and redirected
@@ -79,7 +83,9 @@ This creates 80 worker-owned state files, reopens the same workspace in a
 second terminal job, verifies read/write access, and exercises a 160,000-character
 input burst with a delayed reader. It verifies grants across ACL journal batches
 and checks that a workspace over the 16,384-object inspection limit is rejected
-before the payload executes.
+before the payload executes. Before adding caller-owned files, the test runs a
+marker job that exits with code 23 to retire the retained authorization. This
+keeps host edits separate from the test of reuse across successful jobs.
 
 Use `--require-deny-glob` for Windows MXC release acceptance. The CLI test
 checks Profile and Job glob denies, unaffected files, per-pattern match counts,
@@ -214,15 +220,37 @@ lines. The runner retains failed fixtures for inspection.
 
 ### Product guard qualification (disposable Windows VM)
 
-The Windows account-native test binary includes the ignored test
-`guard_acceptance::product_guard_start_and_cleanup`. Run it only as SYSTEM in
+The Windows backend library includes the ignored test
+`legacy::qualification::guard_acceptance::product_guard_start_and_cleanup`.
+Build the test executable with the following command.
+
+```powershell
+cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib --no-run
+```
+
+Run the printed test executable with
+`--ignored --exact legacy::qualification::guard_acceptance::product_guard_start_and_cleanup --test-threads=1`
+only as SYSTEM in
 a disposable workgroup VM, with `HYPERSHELL_TEST_PRODUCT_GUARD_ROOT` pointing
 to a freshly provisioned local NTFS fixture. Use a protected SYSTEM-owned
 `journal` directory with inheritable full control for SYSTEM and Builtin
-Administrators only. In a separate `work` directory readable by Builtin
+Administrators only. Pre-create protected SYSTEM-owned `install` and
+`install/runs` directories for the test binding and run journal. In a
+separate `work` directory readable by Builtin
 Users, create `task-temp` and two SYSTEM-owned files with protected DACLs:
 `allowed.txt` (Users read-only) and `protected-world.txt` (Everyone modify).
 Both must initially contain exactly `fixture`, without a line ending.
+
+The fixture creates a disposable worker and a separate disposable caller.
+If Windows denies either account's interactive logon with error 1385, the
+SYSTEM harness uses the installer mechanism to add
+`SeInteractiveLogonRight` for that account's verified SID only, then retries.
+Any denying policy still applies. Receipts are written under the fixture
+`install` directory. Cleanup revokes only rights recorded by those
+receipts before deleting the accounts.
+
+If the test process is forcibly stopped, a test receipt and account may
+remain. Discard the disposable VM overlay or restore its pre-test checkpoint.
 
 The test verifies a mismatched account SID is rejected before authorization,
 and checks the persisted lease during file authorization. It drives the
