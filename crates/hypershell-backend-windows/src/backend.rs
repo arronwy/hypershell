@@ -18,7 +18,7 @@ use hypershell_core::{
         EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
-    policy::ExecRuleSource,
+    policy::{ExecRuleSource, TaskPolicy},
     policy::v1::{
         WINDOWS_LEGACY_BACKEND, WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL,
         WINDOWS_LEGACY_WORKSPACE_CONTROL,
@@ -27,7 +27,7 @@ use hypershell_core::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     io::Read,
     os::windows::io::AsRawHandle,
@@ -384,6 +384,21 @@ fn launch_argv(job: &JobSpec, cwd: &Path) -> Result<Vec<String>, ExecutionError>
     Ok(argv)
 }
 
+fn path_to_filter<'a>(
+    task: &'a TaskPolicy,
+    job_env: &BTreeMap<OsString, OsString>,
+) -> Option<&'a OsStr> {
+    let key = OsStr::new("PATH");
+    task.environment.get(key).map(OsString::as_os_str).or_else(|| {
+        // The merged environment already contains an explicit Job PATH.
+        (!job_env.keys().any(|name| name.eq_ignore_ascii_case(key))).then(|| {
+            task.inherited_environment
+                .get(key)
+                .map_or(OsStr::new(""), OsString::as_os_str)
+        })
+    })
+}
+
 // MXC can let a more specific grant override a deny on its parent.
 struct GrantFilter<'a> {
     literal_roots: &'a [&'a Path],
@@ -651,18 +666,16 @@ impl WindowsBackend {
             .iter()
             .any(|name| name.eq_ignore_ascii_case("PATH"))
         {
-            let path = task.environment.get(std::ffi::OsStr::new("PATH"));
-            let paths = path
-                .into_iter()
-                .flat_map(std::env::split_paths)
-                .filter(|path| {
+            if let Some(path) = path_to_filter(task, &job.env) {
+                let paths = std::env::split_paths(path).filter(|path| {
                     !grants.covered(path)
                         && std::fs::canonicalize(path).is_ok_and(|real| !grants.covered(&real))
                 });
-            let path = std::env::join_paths(paths).map_err(|err| {
-                ExecutionError::Rejected(format!("cannot assemble MXC PATH: {err}"))
-            })?;
-            env.insert("PATH".into(), text(&path)?);
+                let path = std::env::join_paths(paths).map_err(|err| {
+                    ExecutionError::Rejected(format!("cannot assemble MXC PATH: {err}"))
+                })?;
+                env.insert("PATH".into(), text(&path)?);
+            }
         }
         if job.interactive_stdio && (job.stdin.is_some() || job.python.is_some()) {
             return Err(ExecutionError::Rejected(
@@ -1253,6 +1266,29 @@ impl PreparedTask for Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_path_filters_policy_values_without_overriding_job_path() {
+        let mut task = TaskPolicy {
+            cwd: PathBuf::new(),
+            inherited_environment: BTreeMap::from([("PATH".into(), "host-path".into())]),
+            environment: BTreeMap::new(),
+            umask: 0,
+            pid_private: false,
+            ipc_private: false,
+            uts_private: false,
+            hostname: None,
+            interpret_scripts: false,
+        };
+        let job = BTreeMap::from([("Path".into(), "job-path".into())]);
+        assert_eq!(
+            path_to_filter(&task, &BTreeMap::new()),
+            Some(OsStr::new("host-path"))
+        );
+        assert_eq!(path_to_filter(&task, &job), None);
+        task.environment.insert("PATH".into(), "fixed-path".into());
+        assert_eq!(path_to_filter(&task, &job), Some(OsStr::new("fixed-path")));
+    }
 
     #[test]
     fn termination_ca_is_materialized_in_job_scratch_and_removed() {

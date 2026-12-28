@@ -24,7 +24,6 @@ working_directory = "${WORKSPACE}"
 
 [identity.environment]
 RUSTUP_HOME = "${HOST_HOME}/.rustup"
-PATH = "/usr/local/bin:/usr/bin:/bin"
 HOME = "${SANDBOX_TMP}"
 TMPDIR = "${SANDBOX_TMP}"
 

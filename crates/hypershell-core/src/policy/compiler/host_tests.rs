@@ -44,12 +44,14 @@ fn profile_sources_share_final_grants_and_job_filtered_path() {
     let kept = root.directory("tools/kept");
     let removed = root.directory("tools/removed");
     let denied = root.directory("tools/kept/denied");
-    let fallback = root.directory("tools/kept/fallback");
+    let alternate = root.directory("tools/kept/second");
+    let venv = root.directory("workspace/.venv/bin");
     let outside = root.directory("outside");
     let alias = kept.join("alias");
     symlink(&outside, &alias).unwrap();
     let inherited = std::env::join_paths([
         removed.as_path(),
+        alternate.as_path(),
         kept.as_path(),
         denied.as_path(),
         alias.as_path(),
@@ -60,8 +62,10 @@ fn profile_sources_share_final_grants_and_job_filtered_path() {
     .unwrap();
     let mut table: toml::Table = DEFAULT_PROFILE_SOURCE.parse().unwrap();
     table["identity"]["inherit_environment"] = toml::Value::Array(vec!["PATH".into()]);
-    let fallback_path = std::env::join_paths([&outside, &fallback]).unwrap();
-    table["identity"]["environment"]["PATH"] = fallback_path.to_str().unwrap().into();
+    table["identity"]["environment"]
+        .as_table_mut()
+        .unwrap()
+        .remove("PATH");
     table["filesystem"]["read_only"] = toml::Value::Array(vec![tools.to_str().unwrap().into()]);
     table["filesystem"]["read_only_if_exists"] = toml::Value::Array(vec![]);
     table["filesystem"]["read_write"] = toml::Value::Array(vec!["${WORKSPACE}".into()]);
@@ -83,23 +87,40 @@ fn profile_sources_share_final_grants_and_job_filtered_path() {
     let registered = compiler.load("default").unwrap();
     let file = PolicyDeclaration::parse(&source).unwrap();
 
+    let path_key = OsStr::new("PATH");
+    let inherited_path = std::env::join_paths([&alternate, &kept]).unwrap();
     for declaration in [&builtin, &registered, &file] {
         let snapshot = compiler
             .prepare("default", declaration, &context, 0, &job)
             .unwrap();
         assert_eq!(snapshot.fs().readonly(), std::slice::from_ref(&kept));
-        let expected_path = std::env::join_paths([&kept, &fallback]).unwrap();
         assert_eq!(
-            snapshot.task.environment.get(OsStr::new("PATH")),
-            Some(&expected_path)
+            snapshot.task.inherited_environment.get(path_key),
+            Some(&inherited_path)
         );
-        assert!(
-            !snapshot
-                .task
-                .inherited_environment
-                .contains_key(OsStr::new("PATH"))
-        );
+        assert!(!snapshot.task.environment.contains_key(path_key));
     }
+
+    // When also declared as fixed, PATH is filtered in place and the
+    // inherited path must not displace the workspace virtual environment.
+    let fixed_path = std::env::join_paths([&venv, &outside]).unwrap();
+    table["identity"]["environment"]
+        .as_table_mut()
+        .unwrap()
+        .insert("PATH".into(), fixed_path.to_str().unwrap().into());
+    let fixed = PolicyDeclaration::parse(&toml::to_string(&table).unwrap()).unwrap();
+    let fixed = compiler.prepare("default", &fixed, &context, 0, &job).unwrap();
+    assert_eq!(
+        fixed.task.environment.get(path_key),
+        Some(&venv.into_os_string())
+    );
+    assert!(!fixed.task.inherited_environment.contains_key(path_key));
+
+    // Fixed-only policies retain their existing behavior.
+    table["identity"]["inherit_environment"] = toml::Value::Array(vec![]);
+    let fixed_only = PolicyDeclaration::parse(&toml::to_string(&table).unwrap()).unwrap();
+    let fixed_only = compiler.prepare("default", &fixed_only, &context, 0, &job).unwrap();
+    assert_eq!(fixed_only.task.environment.get(path_key), Some(&fixed_path));
 
     fs::write(registry.join("default.toml"), "invalid profile").unwrap();
     assert!(compiler.load("default").is_err());
@@ -153,5 +174,58 @@ fn windows_legacy_has_no_trusted_caller_home_binding() {
     );
     assert!(
         matches!(result, Err(PolicyError::Unsupported(message)) if message.contains("verified caller"))
+    );
+}
+
+#[test]
+fn unavailable_host_home_skips_only_matching_optional_environment() {
+    let root = TestRoot::new();
+    let context = root.context();
+    let compiler = PolicyCompiler::new(None);
+    let source = include_str!("../../../../../profiles/default.toml");
+    let mut document = PolicyDeclaration::parse(source).unwrap().document;
+    let optional = "${HOST_HOME}/tool".to_owned();
+    document.filesystem.read_only_if_exists.push(optional.clone());
+    document
+        .identity
+        .environment
+        .insert("TOOL_HOME".into(), optional);
+
+    let compile = |document: &PolicyDocumentV1, account_home| {
+        let bindings = Bindings {
+            context: &context,
+            scratch: root.0.join("task-scratch"),
+            host_home: trusted_host_home(account_home)?,
+        };
+        let fs = compile_filesystem(document, &bindings, None)?;
+        compiler.compile_task(document, &bindings, context.workspace.clone(), &fs)
+    };
+    for account_home in [None, Some(root.0.join("missing-home"))] {
+        let task = compile(&document, account_home.clone()).unwrap();
+        assert!(!task.environment.contains_key(OsStr::new("TOOL_HOME")));
+        assert!(!task.environment.contains_key(OsStr::new("RUSTUP_HOME")));
+
+        let mut required = document.clone();
+        required
+            .identity
+            .environment
+            .insert("REQUIRED_HOME".into(), "${HOST_HOME}/required".into());
+        assert!(matches!(
+            compile(&required, account_home),
+            Err(PolicyError::Invalid(message)) if message.contains("account home is unavailable")
+        ));
+    }
+
+    let home = root.directory("home");
+    let tool = root.directory("home/tool");
+    let rustup = root.directory("home/.rustup");
+    let task = compile(&document, Some(home)).unwrap();
+    assert_eq!(
+        task.environment.get(OsStr::new("RUSTUP_HOME")),
+        Some(&rustup.into_os_string())
+    );
+    assert_eq!(
+        task.environment.get(OsStr::new("TOOL_HOME")),
+        Some(&tool.into_os_string())
     );
 }

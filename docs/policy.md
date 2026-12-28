@@ -30,7 +30,7 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 [Linux](../profiles/default.toml)、[macOS](../profiles/macos/default.toml) 和 [Windows MXC](../profiles/windows/default.toml) 的 `default` 模板使用普通 v1 字段。用 `check --profile default --json` 查看当前后端提供的预检报告。
 
-`${HOST_HOME}` 解析为可信宿主账户目录。变量只提供路径。模板在 `read_only_if_exists` 声明可选的工具安装路径，任务临时主目录则通过环境配置指定。显式请求继承 PATH 时，按任务最终文件系统授权过滤绝对目录和解析后的路径，同时保留平台搜索顺序。工作区可以存放由用户或项目管理的持久缓存。
+`${HOST_HOME}` 解析为可信宿主账户目录。变量只提供路径。模板在 `read_only_if_exists` 声明可选的工具安装路径，任务临时主目录则通过环境配置指定。宿主主目录不可用时，仅跳过值与可选声明中的 `${HOST_HOME}` 路径表达式完全相同的环境项，必需引用仍会报错。显式请求继承 PATH 时，继承值与策略固定值分别按任务最终文件系统授权过滤并保留各自的搜索顺序，优先级从高到低为策略固定值、Job 设置、宿主继承值。工作区可以存放由用户或项目管理的持久缓存。
 
 ## 跨平台运行时限
 

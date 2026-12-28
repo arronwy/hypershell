@@ -192,21 +192,38 @@ impl PolicyCompiler {
         let mut environment = identity
             .environment
             .iter()
+            .filter(|(_, text)| {
+                !bindings.unavailable_optional_home(text, &document.filesystem.read_only_if_exists)
+            })
             .map(|(key, text)| Ok((OsString::from(key), bindings.environment(text)?)))
             .collect::<Result<_, PolicyError>>()?;
+        let path_key = OsStr::new("PATH");
         if identity
             .inherit_environment
             .iter()
-            .any(|key| env_key_eq(key.as_ref(), "PATH".as_ref()))
+            .any(|key| env_key_eq(key.as_ref(), path_key))
         {
-            let fallback = host_value(&environment, "PATH");
-            let inherited = (document.runtime.backend != v1::WINDOWS_LEGACY_BACKEND)
-                .then(|| host_value(&self.environment, "PATH"))
-                .flatten();
-            let path = filtered_path(inherited, fallback, fs)?;
-            inherited_environment.retain(|key, _| !env_key_eq(key, "PATH".as_ref()));
-            environment.retain(|key, _| !env_key_eq(key, "PATH".as_ref()));
-            environment.insert("PATH".into(), path);
+            // Filter only the path selected by the policy's precedence
+            // rules, and keep it in the layer where it was declared.
+            let fixed = host_value(&environment, path_key)
+                .map(OsStr::to_owned)
+                // Legacy's broker must not forward its own PATH to the task.
+                .or_else(|| {
+                    (document.runtime.backend == v1::WINDOWS_LEGACY_BACKEND)
+                        .then(OsString::new)
+                });
+            let (layer, value) = if fixed.is_some() {
+                inherited_environment.retain(|key, _| !env_key_eq(key, path_key));
+                (&mut environment, fixed)
+            } else {
+                let inherited = host_value(&inherited_environment, path_key).map(OsStr::to_owned);
+                (&mut inherited_environment, inherited)
+            };
+            if let Some(path) = value {
+                let filtered = filtered_path(&path, fs)?;
+                layer.retain(|key, _| !env_key_eq(key, path_key));
+                layer.insert(path_key.to_owned(), filtered);
+            }
         }
         Ok(TaskPolicy {
             cwd,
@@ -245,11 +262,7 @@ fn host_value<'a>(
         .map(OsString::as_os_str)
 }
 
-fn filtered_path(
-    inherited: Option<&OsStr>,
-    fallback: Option<&OsStr>,
-    fs: &FsPolicy,
-) -> Result<OsString, PolicyError> {
+fn filtered_path(path: &OsStr, fs: &FsPolicy) -> Result<OsString, PolicyError> {
     let roots: Vec<_> = fs
         .readonly()
         .iter()
@@ -258,11 +271,7 @@ fn filtered_path(
         .flatten()
         .collect();
     let mut paths = Vec::<PathBuf>::new();
-    for path in inherited
-        .into_iter()
-        .chain(fallback)
-        .flat_map(std::env::split_paths)
-    {
+    for path in std::env::split_paths(path) {
         let Some(physical) = command_directory(&path) else {
             continue;
         };
@@ -1120,6 +1129,12 @@ impl<'a> Bindings<'a> {
         } else {
             Ok(PathBuf::from(text))
         }
+    }
+
+    fn unavailable_optional_home(&self, text: &str, optional_paths: &[String]) -> bool {
+        self.host_home.is_none()
+            && matches!(variable_path(text), Some(("HOST_HOME", _)))
+            && optional_paths.iter().any(|path| path == text)
     }
 
     fn environment(&self, text: &str) -> Result<OsString, PolicyError> {

@@ -25,7 +25,6 @@ working_directory = "${WORKSPACE}"
 RUSTUP_HOME = "${HOST_HOME}/.rustup"
 TMPDIR = "${SANDBOX_TMP}"
 HOME = "${SANDBOX_TMP}"
-PATH = "/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 [filesystem]
 read_only = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/share", "/System/Library"]
