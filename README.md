@@ -103,18 +103,6 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
-
-### Local workspace profile
-
-Use `--profile default` for workspace development on Linux, macOS, and Windows MXC. It allows host networking and gives tasks read-only access to the tool installation paths declared in each platform’s TOML. The inherited PATH keeps the host priority order and includes only directories allowed by the task. The workspace and task scratch are writable. Tasks use temporary homes, and projects may manage persistent caches in the workspace.
-
-Omitting `--profile` selects `python-code` on Linux, `macos-tool-execution` on macOS, and `windows-tool-execution` on Windows. The Python SDK and stdio service use the same implicit platform names. Windows Legacy is selected separately.
-
-Windows MXC uses the caller's trusted Local AppData location to initialize
-per-container temporary directories. The location itself grants no access to
-host AppData. Store PowerShell and other MSIX apps may still fail to start
-on some MXC hosts.
-
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 
 The `windows-tool-execution` profile runs offline. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).

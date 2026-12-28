@@ -104,16 +104,6 @@ Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端�
 
 Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
 
-
-### 本地工作区策略
-
-在 Linux、macOS 和 Windows MXC 上显式传入 `--profile default`，即可使用宿主网络和各平台 TOML 声明的只读工具安装目录。继承的 PATH 保留宿主顺序，并按任务最终的路径授权过滤。工作区和任务临时目录可写。任务使用临时主目录，项目可在工作区内管理持久缓存。
-
-省略 `--profile` 时，Linux 选择 `python-code`，macOS 选择 `macos-tool-execution`，Windows 选择 `windows-tool-execution`。Python SDK 和 stdio 服务也使用这些隐式名称。Windows Legacy 单独选择。
-
-Windows MXC 从调用者身份取得可信的 Local AppData 位置，用于初始化容器临时目录。该位置本身
-不会授予宿主 AppData 访问。商店版 PowerShell 等 MSIX 应用仍可能无法在部分 MXC 宿主启动。
-
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 
 `windows-tool-execution` 使用离线模式，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
