@@ -2,46 +2,22 @@
 use super::{launcher, native_request, LaunchRequest};
 use crate::{
     job::Job,
+    path::wide,
     process::{check, AttributeList},
-    terminal::{
-        close_console, console_viewport, create_console, spawn_input_relay, stop_relay,
-        wait_for_console_close, Relay, Terminal,
-    },
+    terminal::{close_console, console_viewport, create_console, ConsoleInput, Terminal},
 };
 use mxc_sdk::v1::{self, WaitResult};
 use std::{
     fs::File,
     io::{self, Write},
-    mem::size_of,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null,
-    sync::{atomic::AtomicBool, Arc},
     thread,
 };
 use windows_sys::Win32::{
     Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
     System::{Console::HPCON, Threading::*},
 };
-
-pub(crate) struct MxcConsole {
-    console: HPCON,
-    input: Relay,
-    stopping: Arc<AtomicBool>,
-}
-
-impl MxcConsole {
-    pub(crate) fn input_stopped(&self) -> bool {
-        self.input.is_finished()
-    }
-
-    pub(crate) fn close<T>(self, output: &thread::JoinHandle<T>) -> io::Result<()> {
-        stop_relay(self.input, &self.stopping)?;
-        wait_for_console_close(self.console, Some(output))
-    }
-}
 
 // The parent owns the console and places the helper in the Job at creation.
 // Control pipes stay separate from the console inherited by the workload.
@@ -65,21 +41,12 @@ pub(crate) fn start_mxc(job: &Job, payload: Vec<u8>) -> io::Result<launcher::Sta
         let _ = request_output.write_all(&payload);
     });
     let (terminal, receiver) = Terminal::new();
-    let stopping = Arc::new(AtomicBool::new(false));
-    let input = spawn_input_relay(writer, console, receiver, stopping.clone());
     Ok(launcher::Started {
         process,
         stdout: Box::new(reader),
         stderr: None,
         status: Some(status_input),
-        terminal: Some((
-            terminal,
-            MxcConsole {
-                console,
-                input,
-                stopping,
-            },
-        )),
+        terminal: Some((terminal, ConsoleInput::spawn(writer, console, receiver))),
     })
 }
 
@@ -93,14 +60,11 @@ fn spawn_console_child(
     let jobs = [job.as_handle().as_raw_handle()];
     let mut attributes = AttributeList::new(3)?;
     let exe = std::env::current_exe()?;
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let mut command: Vec<u16> = format!(
+    let path = wide(exe);
+    let mut command = wide(format!(
         "hypershell --__hypershell-mxc terminal {} {}",
         handles[0] as usize, handles[1] as usize
-    )
-    .encode_utf16()
-    .chain([0])
-    .collect();
+    ));
     unsafe {
         for handle in handles {
             check(SetHandleInformation(
@@ -109,24 +73,10 @@ fn spawn_console_child(
                 HANDLE_FLAG_INHERIT,
             ))?;
         }
-        attributes.update(
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            handles.as_ptr().cast(),
-            size_of_val(&handles),
-        )?;
-        attributes.update(
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            console as *const _,
-            size_of::<HPCON>(),
-        )?;
-        attributes.update(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            jobs.as_ptr().cast(),
-            size_of_val(&jobs),
-        )?;
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.lpAttributeList = attributes.as_mut_ptr();
+        attributes.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        attributes.pseudoconsole(console)?;
+        attributes.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        let startup = attributes.startup_info();
         let mut process = PROCESS_INFORMATION::default();
         check(CreateProcessW(
             path.as_ptr(),
@@ -204,11 +154,7 @@ pub(crate) fn run_mxc_helper() -> io::Result<()> {
     let (mut child, _console_input, _console_output) = match launch {
         Ok(launch) => launch,
         Err(error) => {
-            let message = error.to_string();
-            status.write_all(&launcher::LAUNCH_ERROR_PID.to_le_bytes())?;
-            status
-                .write_all(&message.as_bytes()[..message.len().min(launcher::LAUNCH_ERROR_MAX)])?;
-            return Ok(());
+            return launcher::write_launch_error(status, error);
         }
     };
     status.write_all(&child.id().to_le_bytes())?;

@@ -33,23 +33,17 @@ pub(crate) fn logon_sid_text(token: BorrowedHandle<'_>) -> io::Result<String> {
     Ok(format!("S-1-5-5-{high}-{low}"))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LegacyWritePolicy {
-    /// Windows may permit existing World-authorized writes. Explicit deny
-    /// policies, filesystem preparation, and networking are caller duties.
-    CodexCompatible,
-}
-
 /// Derive an owned primary token. The caller must supply the trusted,
 /// provisioned standard account SID (not learn it from the supplied handle)
 /// and an unshared, freshly generated cryptographically random capability.
 /// The base must allow token queries and duplication; launch permissions
-/// are subject to the base handle's access mask.
+/// are subject to the base handle's access mask. Windows may permit existing
+/// World-authorized writes. Explicit deny policies, filesystem preparation,
+/// and networking are caller duties.
 pub(crate) fn create_task_token(
     base: BorrowedHandle<'_>,
     expected_account_sid: &[u8],
     task_capability: [u32; 4],
-    policy: LegacyWritePolicy,
 ) -> io::Result<OwnedHandle> {
     if !domain_account_sid(expected_account_sid) || task_capability == [0; 4] {
         return Err(invalid(
@@ -57,7 +51,6 @@ pub(crate) fn create_task_token(
         ));
     }
 
-    let LegacyWritePolicy::CodexCompatible = policy;
     if scalar(base, TokenType)? != TokenPrimary as u32
         || scalar(base, TokenElevation)? != 0
         || scalar(base, TokenIsAppContainer)? != 0

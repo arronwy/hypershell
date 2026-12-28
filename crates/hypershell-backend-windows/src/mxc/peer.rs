@@ -23,7 +23,10 @@ use windows_sys::Win32::{
 };
 
 use super::gateway_protocol::{recv, route, send, Op, Pending, Request, Response};
-use crate::process::{check, AttributeList};
+use crate::{
+    path::wide,
+    process::{check, AttributeList},
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -183,7 +186,7 @@ fn cleanup_stale() {
         }
         drop(Profile {
             dir: entry.path(),
-            wide: name.encode_utf16().chain([0]).collect(),
+            wide: wide(name),
         });
     }
 }
@@ -415,15 +418,15 @@ impl Drop for Sid {
 }
 fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWriter, PipeReader)> {
     let job = crate::job::Job::new()?;
-    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let profile_name = wide(name);
     let dir = std::env::temp_dir().join(name);
     fs::create_dir(&dir)?;
     let mut sid = null_mut();
     let hr = unsafe {
         CreateAppContainerProfile(
-            wide.as_ptr(),
-            wide.as_ptr(),
-            wide.as_ptr(),
+            profile_name.as_ptr(),
+            profile_name.as_ptr(),
+            profile_name.as_ptr(),
             null(),
             0,
             &mut sid,
@@ -435,7 +438,10 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
             "CreateAppContainerProfile HRESULT {hr:#010x}"
         )));
     }
-    let profile = Profile { wide, dir };
+    let profile = Profile {
+        wide: profile_name,
+        dir,
+    };
     let sid = Sid(sid);
     let exe = profile.dir.join("gateway.exe");
     fs::copy(std::env::current_exe()?, &exe)?;
@@ -478,10 +484,8 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
     let handles = [reader.as_raw_handle(), writer.as_raw_handle()];
     let mut storage = [[0u32; 17]; 2];
     let mut caps = [SID_AND_ATTRIBUTES::default(); 2];
-    let mut cmd: Vec<u16> = "\"gateway.exe\" --__hypershell-mxc proxy\0"
-        .encode_utf16()
-        .collect();
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut cmd = wide("\"gateway.exe\" --__hypershell-mxc proxy");
+    let path = wide(exe);
     // Avoid passing credentials and controller proxy settings to the gateway.
     let mut environment = Vec::<u16>::new();
     for key in [
@@ -505,7 +509,7 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
         }
     }
     environment.push(0);
-    let cwd: Vec<u16> = system.as_os_str().encode_wide().chain([0]).collect();
+    let cwd = wide(&system);
     // Attribute values and SID buffers must remain live until CreateProcessW returns.
     unsafe {
         for (i, kind) in [
@@ -534,14 +538,8 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
             Reserved: 0,
         };
         let mut attributes = AttributeList::new(1)?;
-        attributes.update(
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            (&raw const security).cast(),
-            size_of_val(&security),
-        )?;
-        let mut si = STARTUPINFOEXW::default();
-        si.StartupInfo.cb = size_of_val(&si) as u32;
-        si.lpAttributeList = attributes.as_mut_ptr();
+        attributes.update(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security)?;
+        let si = attributes.startup_info();
         let mut pi = PROCESS_INFORMATION::default();
         check(CreateProcessW(
             path.as_ptr(),

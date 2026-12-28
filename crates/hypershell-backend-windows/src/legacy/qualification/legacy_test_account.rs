@@ -63,7 +63,7 @@ impl DisposableAccount {
         grant_dir: &Path,
         save: impl FnOnce(&Self, &[u16]) -> io::Result<()>,
     ) -> io::Result<Self> {
-        super::super::account_secret::require_system()?;
+        super::super::identity::require_system()?;
         Self::create_inner(Some(grant_dir), save)
     }
 
@@ -165,7 +165,7 @@ impl DisposableAccount {
                 ));
             }
             let token = match account.logon(&password.0) {
-                Err(error) if super::super::account_secret::logon_denied(&error) => {
+                Err(error) if super::super::identity::logon_denied(&error) => {
                     let Some(grant_dir) = grant_dir else {
                         return Err(error);
                     };
@@ -181,7 +181,7 @@ impl DisposableAccount {
                     }
                     account.logon_grant = Some((receipt, sid));
                     let (receipt, sid) = account.logon_grant.as_ref().unwrap();
-                    super::super::provision::set_logon_right_at(receipt, sid, true)?;
+                    super::super::installation::set_logon_right_at(receipt, sid, true)?;
                     // A deny policy still wins. The normal setup failure path
                     // revokes any grant this fixture made before deleting SAM.
                     account.logon(&password.0)?
@@ -291,7 +291,7 @@ impl DisposableAccount {
     fn revoke_own_logon_grant(&mut self) -> io::Result<()> {
         if let Some((receipt, sid)) = &self.logon_grant {
             if receipt.try_exists()? {
-                super::super::provision::set_logon_right_at(receipt, sid, false)?;
+                super::super::installation::set_logon_right_at(receipt, sid, false)?;
                 fs::remove_file(receipt)?;
             }
             self.logon_grant = None;

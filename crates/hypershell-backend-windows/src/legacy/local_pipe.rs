@@ -1,6 +1,10 @@
 //! Bounded request transport for the local Legacy controller. The transport
 //! authenticates the message writer; only the controller can authorize a run.
-use super::{identity, run_request};
+use super::{
+    access::SecurityDescriptor,
+    identity,
+    protocol::{self, invalid, refused},
+};
 use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
@@ -14,12 +18,8 @@ use windows_sys::Win32::{
         ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{
-        Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
-        },
-        IsWellKnownSid, RevertToSelf, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        IsWellKnownSid, RevertToSelf, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
     },
     Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
@@ -41,10 +41,7 @@ const CANCEL: &[u8; 8] = b"HSLCAN2\0";
 
 fn validate_cancel(frame: &[u8]) -> io::Result<bool> {
     if frame != CANCEL {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid Legacy cancellation frame",
-        ));
+        return Err(invalid("invalid Legacy cancellation frame"));
     }
     Ok(true)
 }
@@ -52,7 +49,7 @@ const INFRA_PROBE: &[u8; 8] = b"HSLPRV2\0";
 const INFRA_READY: &[u8; 8] = b"HSLRDV2\0";
 const RUN_UNAVAILABLE: &[u8; 8] = b"HSLNRU2\0";
 const CALLER_ACCESS: u32 = 0x120183; // add only FILE_WRITE_ATTRIBUTES for pipe mode
-const CHUNK: usize = 3072;
+pub(super) const CHUNK: usize = 3072;
 const PIPE_QUOTA: u32 = 64 * 1024;
 pub(crate) const SERVICE_INSTANCES: u32 = 8;
 pub(crate) const HELLO: &[u8; 8] = b"HSLHEL2\0";
@@ -63,7 +60,7 @@ pub(crate) struct AuthenticatedPeer(OwnedHandle);
 pub(crate) enum Request {
     Status,
     InfrastructureProbe,
-    Run(Box<run_request::RunV2>),
+    Run(Box<protocol::RunV2>),
 }
 
 fn decode_request(message: &[u8]) -> io::Result<Request> {
@@ -73,7 +70,7 @@ fn decode_request(message: &[u8]) -> io::Result<Request> {
     if message == HELLO {
         Ok(Request::Status)
     } else {
-        run_request::decode_run(message)
+        protocol::decode_run(message)
             .map(Box::new)
             .map(Request::Run)
     }
@@ -105,33 +102,14 @@ impl LocalPipe {
         // Specific READ/WRITE_DATA, READ_ATTRIBUTES, READ_CONTROL, and SYNCHRONIZE.
         // Generic write would grant FILE_CREATE_PIPE_INSTANCE; no owner or ACL
         // modification right is granted to the caller.
-        let acl: Vec<u16> =
-            format!("{owner}D:P(A;;GA;;;SY)(A;;0x{CALLER_ACCESS:x};;;{caller})S:(ML;;NW;;;ME)")
-                .encode_utf16()
-                .chain([0])
-                .collect();
-        let mut sd = null_mut();
-        // SAFETY: canonical SID from the trusted install record, NUL-terminated SDDL.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                acl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
+        let descriptor = SecurityDescriptor::from_sddl(&format!(
+            "{owner}D:P(A;;GA;;;SY)(A;;0x{CALLER_ACCESS:x};;;{caller})S:(ML;;NW;;;ME)"
+        ))?;
+        let attributes = descriptor.noninheritable_attributes();
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: descriptor and fixed name are live until the API copies them.
-        let (pipe, error) = unsafe {
-            let pipe = CreateNamedPipeW(
+        let pipe = unsafe {
+            CreateNamedPipeW(
                 name.as_ptr(),
                 PIPE_ACCESS_DUPLEX
                     | if first {
@@ -148,13 +126,10 @@ impl LocalPipe {
                 PIPE_QUOTA,
                 0,
                 &attributes,
-            );
-            let error = (pipe == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
-            LocalFree(sd);
-            (pipe, error)
+            )
         };
-        if let Some(error) = error {
-            return Err(error);
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: successful call returned an owned non-inheritable handle.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(pipe) }))
@@ -166,7 +141,7 @@ impl LocalPipe {
         &mut self,
         budget: Duration,
     ) -> io::Result<(AuthenticatedPeer, Request)> {
-        let mut packet = vec![0; run_request::MAX_HEADER + 1];
+        let mut packet = vec![0; protocol::MAX_HEADER + 1];
         let n = self.read_message(budget, &mut packet)?;
         let request = decode_request(&packet[..n])?;
         Ok((self.last_writer()?, request))
@@ -177,10 +152,7 @@ impl LocalPipe {
         let (peer, request) = self.receive_request(budget)?;
         match request {
             Request::Status => Ok(peer),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected Legacy status request",
-            )),
+            _ => Err(invalid("expected Legacy status request")),
         }
     }
 
@@ -188,14 +160,11 @@ impl LocalPipe {
     pub(crate) fn receive_run(
         &mut self,
         budget: Duration,
-    ) -> io::Result<(AuthenticatedPeer, run_request::RunV2)> {
+    ) -> io::Result<(AuthenticatedPeer, protocol::RunV2)> {
         let (peer, request) = self.receive_request(budget)?;
         match request {
             Request::Run(intent) => Ok((peer, *intent)),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected Legacy run request",
-            )),
+            _ => Err(invalid("expected Legacy run request")),
         }
     }
 
@@ -203,16 +172,9 @@ impl LocalPipe {
         let start = Instant::now();
         let raw = self.0.as_raw_handle();
         loop {
-            // SAFETY: pipe is in nonblocking message mode; no overlapped storage.
-            if unsafe { ConnectNamedPipe(raw, null_mut()) } == 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_PIPE_LISTENING as i32) {
-                    pause(start, budget)?;
-                    continue;
-                }
-                if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
-                    return Err(error);
-                }
+            if !self.arm()? {
+                pause(start, budget)?;
+                continue;
             }
             match read_pipe(raw, message) {
                 Err(error)
@@ -236,16 +198,20 @@ impl LocalPipe {
         }
         // A disconnected nonblocking instance must be armed again before
         // another CreateFile can reach it.
-        if unsafe { ConnectNamedPipe(raw, null_mut()) } == 0 {
-            let e = io::Error::last_os_error();
-            if !matches!(
-                e.raw_os_error().map(|code| code as u32),
-                Some(ERROR_PIPE_LISTENING) | Some(ERROR_PIPE_CONNECTED)
-            ) {
-                return Err(e);
-            }
+        self.arm().map(|_| ())
+    }
+
+    fn arm(&self) -> io::Result<bool> {
+        // SAFETY: pipe is in nonblocking message mode; no overlapped storage.
+        if unsafe { ConnectNamedPipe(self.0.as_raw_handle(), null_mut()) } != 0 {
+            return Ok(true);
         }
-        Ok(())
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_PIPE_LISTENING) => Ok(false),
+            Some(ERROR_PIPE_CONNECTED) => Ok(true),
+            _ => Err(error),
+        }
     }
 
     /// Hold the reply on the instance until the client reads and closes it.
@@ -254,12 +220,8 @@ impl LocalPipe {
         self.reply(STATUS, budget)
     }
 
-    pub(crate) fn reply_infrastructure_ready(&self, budget: Duration) -> io::Result<()> {
-        self.reply(INFRA_READY, budget)
-    }
-
-    pub(crate) fn reply_run_unavailable(&self, budget: Duration) -> io::Result<()> {
-        self.reply(RUN_UNAVAILABLE, budget)
+    pub(crate) fn reply_infrastructure(&self, ready: bool, budget: Duration) -> io::Result<()> {
+        self.reply(if ready { INFRA_READY } else { RUN_UNAVAILABLE }, budget)
     }
 
     fn reply(&self, message: &[u8], budget: Duration) -> io::Result<()> {
@@ -286,10 +248,7 @@ impl LocalPipe {
 
     pub(crate) fn trial_output(&self, stderr: bool, offset: u64, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() || bytes.len() > CHUNK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Legacy output chunk exceeds its limit",
-            ));
+            return Err(invalid("Legacy output chunk exceeds its limit"));
         }
         let mut notice = Vec::with_capacity(16 + bytes.len());
         notice.extend_from_slice(if stderr { b"HSLSTE1\0" } else { b"HSLSTO1\0" });
@@ -346,14 +305,6 @@ impl LocalPipe {
         peek_available(self.0.as_raw_handle()).is_ok()
     }
 
-    pub(crate) fn receive_trial_input(
-        &mut self,
-        length: usize,
-        verify: impl Fn(&AuthenticatedPeer) -> io::Result<()>,
-    ) -> io::Result<Vec<u8>> {
-        self.receive_bounded(length, run_request::MAX_INPUT, "stdin", verify)
-    }
-
     pub(crate) fn receive_bounded(
         &mut self,
         length: usize,
@@ -401,10 +352,7 @@ impl LocalPipe {
 
         // The only legal post-request message is one complete control frame.
         if available != CANCEL.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Legacy control length",
-            ));
+            return Err(invalid("invalid Legacy control length"));
         }
         let mut frame = [0; CANCEL.len()];
         let read = read_pipe(raw, &mut frame)?;
@@ -473,10 +421,7 @@ fn verify_system_owner(raw: HANDLE) -> io::Result<()> {
     if result.1 {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Legacy pipe is not owned by LocalSystem",
-        ))
+        Err(refused("Legacy pipe is not owned by LocalSystem"))
     }
 }
 
@@ -505,10 +450,7 @@ fn query_status_at(name: &str, expected_pid: impl Fn() -> io::Result<u32>) -> io
         Duration::from_secs(1),
     )?;
     if result != STATUS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected Legacy status reply",
-        ));
+        return Err(invalid("unexpected Legacy status reply"));
     }
     Ok(())
 }
@@ -550,30 +492,32 @@ fn bounded_reply(budget: Duration, elapsed: Duration) -> Duration {
 
 pub(crate) fn call_trial(
     expected_pid: impl Fn() -> io::Result<u32>,
-    request: &[u8],
+    request: &protocol::RunV2,
     policy: &[u8],
     restrictions: &[u8],
     input: &[u8],
-    max_reply: usize,
-    admission_budget: Duration,
-    wall: Option<Duration>,
+    limits: super::run_guard::CaptureLimits,
     terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
     mut on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
-) -> io::Result<(Vec<u8>, hypershell_core::execution::OutputUsage)> {
+) -> io::Result<(
+    protocol::TrialResult,
+    hypershell_core::execution::OutputUsage,
+)> {
     use windows_sys::Win32::System::Pipes::SetNamedPipeHandleState;
-    if request.len() > run_request::MAX_HEADER
-        || policy.is_empty()
-        || policy.len() > run_request::MAX_POLICY
-        || restrictions.len() > run_request::MAX_RESTRICTIONS
-        || input.len() > run_request::MAX_INPUT
+    if policy.is_empty()
+        || policy.len() > protocol::MAX_POLICY
+        || restrictions.len() > protocol::MAX_RESTRICTIONS
+        || input.len() > protocol::MAX_INPUT
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Legacy trial request, policy or stdin exceeds its limit",
         ));
     }
+    let wire = protocol::encode(request)?;
+    let max_reply = protocol::reply_capacity(request.output, limits.combined)?;
     let pid = expected_pid()?;
     let pipe = connect_wait(PIPE, Duration::from_secs(2))?;
     let raw = pipe.as_raw_handle();
@@ -585,7 +529,7 @@ pub(crate) fn call_trial(
     }
     let begin = Instant::now();
     let send_budget = Duration::from_secs(30);
-    write_wait(raw, request, begin, send_budget)?;
+    write_wait(raw, &wire, begin, send_budget)?;
     for payload in [policy, restrictions, input] {
         for chunk in payload.chunks(CHUNK) {
             if cancelled() {
@@ -614,25 +558,16 @@ pub(crate) fn call_trial(
                         pending = receiver.try_recv().ok();
                     }
                     if let Some(frame) = &pending {
-                        let mut written = 0;
-                        if unsafe {
-                            WriteFile(
-                                raw,
-                                frame.as_ptr(),
-                                frame.len() as u32,
-                                &mut written,
-                                null_mut(),
-                            )
-                        } == 0
-                        {
-                            let error = io::Error::last_os_error();
-                            if error.raw_os_error() != Some(ERROR_NO_DATA as i32) {
-                                return Err(error);
+                        match write_pipe(raw, frame) {
+                            Ok(written) if written == frame.len() => pending = None,
+                            Ok(0) => {}
+                            Ok(_) => {
+                                return Err(io::Error::other(
+                                    "partial Legacy terminal input message",
+                                ))
                             }
-                        } else if written as usize == frame.len() {
-                            pending = None;
-                        } else if written != 0 {
-                            return Err(io::Error::other("partial Legacy terminal input message"));
+                            Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -660,45 +595,36 @@ pub(crate) fn call_trial(
         }
         Ok(())
     };
-    let mut reported = false;
+    let mut observed_pid = None;
     let mut usage = hypershell_core::execution::OutputUsage::default();
-    let mut budget = admission_budget;
+    let mut budget = super::broker::QUEUE_BUDGET + REPLY_GRACE;
     loop {
         let mut size = [0; 4];
-        read(&mut size, budget, reported)?;
+        read(&mut size, budget, observed_pid.is_some())?;
         let bytes = u32::from_le_bytes(size) as usize;
         let frame_limit = max_reply.max(16 + CHUNK);
         if bytes == 0 || bytes > frame_limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Legacy result frame length",
-            ));
+            return Err(invalid("invalid Legacy result frame length"));
         }
         let mut content = vec![0; bytes];
         read(
             &mut content,
             bounded_reply(budget, receive_start.elapsed()),
-            reported,
+            observed_pid.is_some(),
         )?;
         verify_peer(raw, pid, &expected_pid)?;
         if content.len() == 12 && content.starts_with(b"HSLPID1\0") {
             let child = u32::from_le_bytes(content[8..12].try_into().unwrap());
-            if reported || child == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Legacy Job start notice",
-                ));
+            if observed_pid.is_some() || child == 0 {
+                return Err(invalid("invalid Legacy Job start notice"));
             }
-            reported = true;
+            observed_pid = Some(child);
             // Only a verified start notice can lift the admission deadline.
-            budget = after_start(receive_start.elapsed(), wall);
+            budget = after_start(receive_start.elapsed(), limits.wall);
             started(child);
         } else if content.starts_with(b"HSLSTO1\0") || content.starts_with(b"HSLSTE1\0") {
-            if !reported || content.len() <= 16 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Legacy output notice",
-                ));
+            if observed_pid.is_none() || content.len() <= 16 {
+                return Err(invalid("invalid Legacy output notice"));
             }
             let offset = u64::from_le_bytes(content[8..16].try_into().unwrap());
             let payload = &content[16..];
@@ -709,24 +635,18 @@ pub(crate) fn call_trial(
                 &mut usage.stdout
             };
             if offset != *expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Legacy output offset is out of order",
-                ));
+                return Err(invalid("Legacy output offset is out of order"));
             }
-            *expected = offset.checked_add(payload.len() as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Legacy output offset overflow")
-            })?;
+            *expected = offset
+                .checked_add(payload.len() as u64)
+                .ok_or_else(|| invalid("Legacy output offset overflow"))?;
             on_output(stderr, payload)?;
         } else if bytes > max_reply {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Legacy final result exceeds its limit",
-            ));
+            return Err(invalid("Legacy final result exceeds its limit"));
         } else {
             // Admission, launch and cleanup errors can precede the notice.
             // Let the result decoder preserve their status and diagnostics.
-            return Ok((content, usage));
+            return Ok((protocol::decode_reply(&content, observed_pid)?, usage));
         }
     }
 }
@@ -749,17 +669,11 @@ fn exchange_at(
         let available = peek_available(raw)?;
         if available != 0 {
             if available > max_reply {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected Legacy reply size",
-                ));
+                return Err(invalid("unexpected Legacy reply size"));
             }
             let mut bytes = vec![0; available];
             if read_pipe(raw, &mut bytes)? != available {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected Legacy reply",
-                ));
+                return Err(invalid("unexpected Legacy reply"));
             }
             verify_peer(raw, pid, &expected_pid)?;
             return Ok(bytes);
@@ -813,15 +727,14 @@ fn verify_peer(
         return Err(io::Error::last_os_error());
     }
     if pid == 0 || actual != pid || expected_pid()? != pid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+        return Err(refused(
             "Legacy pipe does not belong to the running SCM service",
         ));
     }
     Ok(())
 }
 
-fn peek_available(raw: HANDLE) -> io::Result<usize> {
+pub(super) fn peek_available(raw: HANDLE) -> io::Result<usize> {
     let mut available = 0;
     // SAFETY: callers keep the pipe handle alive; only the byte count is requested.
     if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0 {
@@ -863,7 +776,7 @@ fn write_wait(raw: HANDLE, message: &[u8], start: Instant, budget: Duration) -> 
     }
 }
 
-fn write_message(raw: HANDLE, message: &[u8]) -> io::Result<()> {
+fn write_pipe(raw: HANDLE, message: &[u8]) -> io::Result<usize> {
     let mut written = 0;
     if unsafe {
         WriteFile(
@@ -877,7 +790,11 @@ fn write_message(raw: HANDLE, message: &[u8]) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    if written as usize == message.len() {
+    Ok(written as usize)
+}
+
+fn write_message(raw: HANDLE, message: &[u8]) -> io::Result<()> {
+    if write_pipe(raw, message)? == message.len() {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -1023,8 +940,8 @@ mod request_tests {
 
     #[test]
     fn run_framing_is_distinct_from_status() {
-        let intent = run_request::test_request();
-        let wire = run_request::encode(&intent).unwrap();
+        let intent = protocol::test_request();
+        let wire = protocol::encode(&intent).unwrap();
         assert!(matches!(decode_request(&wire).unwrap(), Request::Run(value) if *value == intent));
         assert!(decode_request(&wire[..wire.len() - 1]).is_err());
     }

@@ -1,12 +1,12 @@
+use crate::path::{disk_letter, disk_root, ordinal_eq};
 use std::{
     ffi::OsStr,
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Component, Path, PathBuf},
 };
-use windows_sys::Win32::{
-    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
-    Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT},
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 const STAR: u16 = b'*' as u16;
@@ -32,19 +32,6 @@ fn charge(used: &mut usize, limit: usize, resource: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn ordinal_eq(left: &[u16], right: &[u16]) -> bool {
-    // SAFETY: Both buffers remain live for the call and Windows path lengths fit in i32.
-    unsafe {
-        CompareStringOrdinal(
-            left.as_ptr(),
-            left.len() as i32,
-            right.as_ptr(),
-            right.len() as i32,
-            1,
-        ) == CSTR_EQUAL
-    }
-}
-
 pub(crate) fn contains(root: &Path, path: &Path) -> bool {
     let components = |left: &OsStr, right: &OsStr| {
         ordinal_eq(
@@ -52,14 +39,10 @@ pub(crate) fn contains(root: &Path, path: &Path) -> bool {
             &right.encode_wide().collect::<Vec<_>>(),
         )
     };
-    let disk = |prefix| match prefix {
-        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
-        _ => None,
-    };
     let mut path = path.components();
     root.components().all(|part| match (part, path.next()) {
         (Component::Prefix(left), Some(Component::Prefix(right))) => {
-            disk(left.kind()).is_some_and(|drive| Some(drive) == disk(right.kind()))
+            disk_letter(left.kind()).is_some_and(|drive| Some(drive) == disk_letter(right.kind()))
         }
         (Component::Normal(left), Some(Component::Normal(right))) => components(left, right),
         (left, Some(right)) => left == right,
@@ -74,15 +57,7 @@ pub(crate) fn expand(pattern: &Path, budget: &mut Budget) -> io::Result<Vec<Path
             "expected an absolute disk glob",
         )
     };
-    let mut parts = pattern.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return Err(invalid());
-    };
-    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        || parts.next() != Some(Component::RootDir)
-    {
-        return Err(invalid());
-    }
+    let (_, prefix, parts) = disk_root(pattern).ok_or_else(invalid)?;
     let mut anchor = PathBuf::from(prefix.as_os_str());
     anchor.push(r"\");
     let mut suffix = Vec::new();

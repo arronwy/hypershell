@@ -1,7 +1,12 @@
 //! Wire framing for the local Legacy broker. A decoded request is only
 //! intent: it is never authority to launch or to change ACLs.
+use super::{
+    broker::{TrialFailure, QUEUE_BUDGET},
+    run_guard::CapturedRun,
+};
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::time::Duration;
 
 const MAGIC: &[u8; 8] = b"HSLIPC2\0";
 const HEADER: usize = MAGIC.len() + 4;
@@ -68,7 +73,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn invalid(message: &'static str) -> io::Error {
+pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -180,6 +185,177 @@ pub(crate) fn encode(intent: &RunV2) -> io::Result<Vec<u8>> {
     Ok(message)
 }
 
+const RESULT_MAGIC: &[u8; 8] = b"HSLRES4\0";
+const RESULT_HEADER: usize = 36;
+const SHARED_CLEANUP_PENDING: u32 = 1 << 31;
+
+pub(crate) struct TrialResult {
+    pub kind: u32,
+    pub pending_shared_cleanup: bool,
+    pub code: u32,
+    pub pid: Option<u32>,
+    pub queue_duration: Duration,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl TrialResult {
+    pub(super) fn internal_error(
+        error: impl std::fmt::Display,
+        queued: Duration,
+        clean: bool,
+    ) -> Self {
+        Self {
+            kind: if clean { 4 } else { 5 },
+            pending_shared_cleanup: false,
+            code: 125,
+            pid: None,
+            queue_duration: queued,
+            stdout: Vec::new(),
+            stderr: format!("hypershell: internal Legacy trial: {error}\n").into_bytes(),
+        }
+    }
+
+    fn encode(self) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(RESULT_HEADER + self.stdout.len() + self.stderr.len());
+        frame.extend_from_slice(RESULT_MAGIC);
+        frame.extend_from_slice(&self.code.to_le_bytes());
+        let flags = if self.pending_shared_cleanup {
+            SHARED_CLEANUP_PENDING
+        } else {
+            0
+        };
+        frame.extend_from_slice(&(self.kind | flags).to_le_bytes());
+        frame.extend_from_slice(&self.pid.unwrap_or(0).to_le_bytes());
+        frame.extend_from_slice(&(self.stdout.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(self.stderr.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(self.queue_duration.as_millis() as u64).to_le_bytes());
+        frame.extend_from_slice(&self.stdout);
+        frame.extend_from_slice(&self.stderr);
+        frame
+    }
+}
+
+pub(crate) fn reply(
+    run: CapturedRun,
+    pending_shared_cleanup: bool,
+    queue_duration: Duration,
+) -> Vec<u8> {
+    use super::run_guard::CapturedExit::*;
+    let (kind, code): (u32, u32) = match run.status {
+        Exited(code) => (0, code),
+        Cancelled => (1, 130),
+        Timeout => (2, 124),
+        OutputLimit => (3, 125),
+    };
+    TrialResult {
+        kind,
+        pending_shared_cleanup,
+        code,
+        pid: Some(run.pid),
+        queue_duration,
+        stdout: run.stdout,
+        stderr: run.stderr,
+    }
+    .encode()
+}
+
+pub(crate) fn rejected_reply(
+    failure: TrialFailure,
+    cleanup_clear: impl FnOnce() -> bool,
+) -> Vec<u8> {
+    // Only the first three cases are known to precede any workspace changes.
+    // Another job's active lease may legitimately keep the global journal open.
+    let (error, queued, cleanup_confirmed) = match failure {
+        TrialFailure::QueueFull => (
+            "Legacy execution queue is full".into(),
+            Duration::ZERO,
+            true,
+        ),
+        TrialFailure::QueueTimeout(wait) => (
+            format!(
+                "Legacy workspace admission timed out after {} seconds",
+                QUEUE_BUDGET.as_secs()
+            ),
+            wait,
+            true,
+        ),
+        TrialFailure::Cancelled(wait) => (
+            "Legacy admission cancelled before launch".into(),
+            wait,
+            true,
+        ),
+        TrialFailure::CleanupBlocked(wait) => (
+            "Legacy admission blocked by unconfirmed cleanup".into(),
+            wait,
+            false,
+        ),
+        TrialFailure::Other(error, wait) => (error.to_string(), wait, cleanup_clear()),
+    };
+    // Report an admission or cleanup error without returning workload stdout.
+    let mut result = TrialResult::internal_error(error, queued, cleanup_confirmed);
+    result.stderr.truncate(512);
+    result.encode()
+}
+
+pub(super) fn reply_capacity(delivery: Delivery, combined: usize) -> io::Result<usize> {
+    let payload = if delivery == Delivery::Capture {
+        combined.max(512)
+    } else {
+        512
+    };
+    RESULT_HEADER
+        .checked_add(payload)
+        .ok_or_else(|| refused("Legacy output budget overflow"))
+}
+
+pub(super) fn decode_reply(result: &[u8], observed_pid: Option<u32>) -> io::Result<TrialResult> {
+    if result.len() < RESULT_HEADER || !result.starts_with(RESULT_MAGIC) {
+        return Err(refused(
+            "Legacy trial was refused; no workload result returned",
+        ));
+    }
+    let code = u32::from_le_bytes(result[8..12].try_into().unwrap());
+    let status = u32::from_le_bytes(result[12..16].try_into().unwrap());
+    let pending_shared_cleanup = status & SHARED_CLEANUP_PENDING != 0;
+    let kind = status & !SHARED_CLEANUP_PENDING;
+    let pid = u32::from_le_bytes(result[16..20].try_into().unwrap());
+    if kind > 5
+        || (kind >= 4 && pending_shared_cleanup)
+        || (kind >= 4) != (pid == 0)
+        || (kind == 1 && code != 130)
+        || (kind == 2 && code != 124)
+        || (kind >= 3 && code != 125)
+    {
+        return Err(refused("invalid Legacy trial termination status"));
+    }
+    if kind < 4 && observed_pid != Some(pid) {
+        return Err(refused(
+            "Legacy broker reported a different workload identity",
+        ));
+    }
+    let stdout = u32::from_le_bytes(result[20..24].try_into().unwrap()) as usize;
+    let stderr = u32::from_le_bytes(result[24..28].try_into().unwrap()) as usize;
+    if result.len() != RESULT_HEADER + stdout + stderr {
+        return Err(refused("malformed Legacy trial result"));
+    }
+    Ok(TrialResult {
+        kind,
+        pending_shared_cleanup,
+        code,
+        pid: (pid != 0).then_some(pid),
+        queue_duration: Duration::from_millis(u64::from_le_bytes(
+            result[28..36].try_into().unwrap(),
+        )),
+        stdout: result[RESULT_HEADER..RESULT_HEADER + stdout].to_vec(),
+        stderr: result[RESULT_HEADER + stdout..].to_vec(),
+    })
+}
+
+pub(super) fn refused(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+}
+
 #[cfg(test)]
 pub(crate) fn test_request() -> RunV2 {
     RunV2 {
@@ -211,6 +387,46 @@ pub(crate) fn test_request() -> RunV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_frames_preserve_the_hslres4_wire_layout() {
+        let frame = reply(
+            CapturedRun {
+                pid: 0x1234,
+                status: super::super::run_guard::CapturedExit::Exited(259),
+                stdout: b"out".to_vec(),
+                stderr: b"err".to_vec(),
+            },
+            true,
+            Duration::from_millis(0x0102),
+        );
+        assert_eq!(
+            frame,
+            b"HSLRES4\0\x03\x01\0\0\0\0\0\x80\x34\x12\0\0\x03\0\0\0\x03\0\0\0\x02\x01\0\0\0\0\0\0outerr"
+        );
+        let decoded = decode_reply(&frame, Some(0x1234)).unwrap();
+        assert!(decoded.pending_shared_cleanup);
+        assert_eq!(decoded.queue_duration, Duration::from_millis(0x0102));
+        assert!(decode_reply(&frame, Some(0x1235)).is_err());
+
+        let frame = rejected_reply(
+            TrialFailure::CleanupBlocked(Duration::from_millis(7)),
+            || panic!("an explicit cleanup block must not call the cleanup probe"),
+        );
+        let diagnostic =
+            b"hypershell: internal Legacy trial: Legacy admission blocked by unconfirmed cleanup\n";
+        let mut expected = b"HSLRES4\0\x7d\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        expected.extend_from_slice(&(diagnostic.len() as u32).to_le_bytes());
+        expected.extend_from_slice(b"\x07\0\0\0\0\0\0\0");
+        expected.extend_from_slice(diagnostic);
+        assert_eq!(frame, expected);
+        let decoded = decode_reply(&frame, None).unwrap();
+        assert_eq!(
+            (decoded.kind, decoded.pid, decoded.pending_shared_cleanup),
+            (5, None, false)
+        );
+        assert_eq!(decoded.queue_duration, Duration::from_millis(7));
+    }
 
     fn frame(payload: &str) -> Vec<u8> {
         let mut buf = Vec::from(MAGIC.as_slice());

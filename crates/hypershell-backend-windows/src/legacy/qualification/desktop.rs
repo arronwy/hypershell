@@ -1,22 +1,11 @@
 //! Temporary private window station + desktop for the fixed test payload.
 //! No changes to the session default station/desktop DACL.
 use super::{io_ok, wide};
-use std::{
-    ffi::OsStr,
-    io,
-    mem::size_of,
-    ptr::{null, null_mut},
-};
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        SECURITY_ATTRIBUTES,
-    },
-    System::StationsAndDesktops::{
-        CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-        GetProcessWindowStation, SetProcessWindowStation, HDESK, HWINSTA,
-    },
+use crate::legacy::access::SecurityDescriptor;
+use std::{ffi::OsStr, io, ptr::null};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+    GetProcessWindowStation, SetProcessWindowStation, HDESK, HWINSTA,
 };
 
 pub struct PrivateDesktop {
@@ -47,40 +36,20 @@ pub fn open(account_sid: &str, task_sid: &str) -> io::Result<PrivateDesktop> {
         return Err(io::Error::other("unexpected qualification SID"));
     }
     // Rights only on these new, invisible user objects, not WinSta0 or Default.
-    let sddl = wide(OsStr::new(&format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{account_sid})(A;;GA;;;{task_sid})"
-    )));
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{account_sid})(A;;GA;;;{task_sid})");
+    let descriptor = SecurityDescriptor::from_sddl(&sddl).map_err(|error| {
+        io::Error::other(format!(
+            "qualification desktop security descriptor: {error}"
+        ))
+    })?;
     let station_label = format!("HyperShellQualification-{task_sid}");
     let station_name = wide(OsStr::new(&station_label));
     let desktop = wide(OsStr::new("Task"));
     let selector = wide(OsStr::new(&format!("{station_label}\\Task")));
+    let attrs = descriptor.noninheritable_attributes();
     // SAFETY: descriptors are local allocations; Windows copies the supplied
     // descriptor during object creation. The switch affects only this worker.
     unsafe {
-        let mut sd = null_mut();
-        io_ok(
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            ),
-            "qualification desktop security descriptor",
-        )?;
-        struct Descriptor(*mut core::ffi::c_void);
-        impl Drop for Descriptor {
-            fn drop(&mut self) {
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
-        let descriptor = Descriptor(sd);
-        let attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        };
         let previous = GetProcessWindowStation();
         if previous.is_null() {
             return Err(io::Error::last_os_error());

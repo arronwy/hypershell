@@ -2,16 +2,18 @@
 use std::{
     ffi::c_void,
     io,
-    mem::size_of,
+    mem::{size_of, size_of_val},
     os::windows::io::{AsRawHandle, BorrowedHandle},
     ptr::{null, null_mut},
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Console::HPCON,
     System::Threading::{
         DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
         UpdateProcThreadAttribute, WaitForSingleObject, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
     },
 };
 
@@ -50,7 +52,30 @@ impl AttributeList {
     /// # Safety
     /// The value and any referenced data must satisfy the selected attribute's
     /// Win32 contract and remain valid until the attribute list is dropped.
-    pub(crate) unsafe fn update(
+    pub(crate) unsafe fn update<T: ?Sized>(&mut self, attribute: u32, value: &T) -> io::Result<()> {
+        unsafe {
+            self.update_raw(
+                attribute,
+                std::ptr::from_ref(value).cast(),
+                size_of_val(value),
+            )
+        }
+    }
+
+    /// # Safety
+    /// The pseudoconsole must remain open until this list is dropped.
+    pub(crate) unsafe fn pseudoconsole(&mut self, console: HPCON) -> io::Result<()> {
+        // Unlike pointer-based attributes, the console handle is passed by value.
+        unsafe {
+            self.update_raw(
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                console as *const _,
+                size_of::<HPCON>(),
+            )
+        }
+    }
+
+    unsafe fn update_raw(
         &mut self,
         attribute: u32,
         value: *const c_void,
@@ -69,7 +94,14 @@ impl AttributeList {
         })
     }
 
-    pub(crate) fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(crate) fn startup_info(&mut self) -> STARTUPINFOEXW {
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = self.as_mut_ptr();
+        startup
+    }
+
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.0.as_mut_ptr().cast()
     }
 }

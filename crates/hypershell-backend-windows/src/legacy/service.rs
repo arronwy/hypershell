@@ -1,5 +1,6 @@
 //! Windows SCM-owned endpoint for authenticated Legacy requests.
 use super::{installation::InstalledController, local_pipe};
+use crate::{path::wide, process::check};
 use std::{
     ffi::c_void,
     io,
@@ -16,12 +17,8 @@ use windows_sys::Win32::{
 const NAME: &str = "HyperShellLegacy";
 static STOP: AtomicBool = AtomicBool::new(false);
 
-fn wide_name() -> Vec<u16> {
-    NAME.encode_utf16().chain([0]).collect()
-}
-
 pub fn run_service_dispatcher() -> io::Result<()> {
-    let mut name = wide_name();
+    let mut name = wide(NAME);
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: name.as_mut_ptr(),
@@ -30,16 +27,12 @@ pub fn run_service_dispatcher() -> io::Result<()> {
         SERVICE_TABLE_ENTRYW::default(),
     ];
     // Contract: only the fixed SCM dispatcher starts the service entry point.
-    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    check(unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) })
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let handle =
-        unsafe { RegisterServiceCtrlHandlerExW(wide_name().as_ptr(), Some(control), null()) };
+        unsafe { RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), Some(control), null()) };
     if handle.is_null() {
         return;
     }
@@ -68,11 +61,7 @@ fn publish(handle: SERVICE_STATUS_HANDLE, state: u32, error: u32) -> io::Result<
         dwCheckPoint: u32::from(pending),
         dwWaitHint: if pending { 3000 } else { 0 },
     };
-    if unsafe { SetServiceStatus(handle, &value) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    check(unsafe { SetServiceStatus(handle, &value) })
 }
 
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
@@ -96,7 +85,7 @@ fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
     publish(status, SERVICE_RUNNING, NO_ERROR)?;
 
     let result = {
-        let coordinator = super::trial::TrialCoordinator::new(&installed);
+        let coordinator = super::broker::RunCoordinator::new(&installed);
         // Borrow the pipes so even a failed worker holds its endpoint until all workers exit.
         let result = std::thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -127,7 +116,7 @@ fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
 
 fn serve_worker(
     installed: &InstalledController,
-    coordinator: &super::trial::TrialCoordinator<'_>,
+    coordinator: &super::broker::RunCoordinator<'_>,
     pipe: &mut local_pipe::LocalPipe,
 ) -> io::Result<()> {
     use local_pipe::Request;
@@ -137,18 +126,17 @@ fn serve_worker(
                 let budget = Duration::from_secs(1);
                 let _ = match request {
                     Request::Status => pipe.reply_status(budget),
-                    Request::InfrastructureProbe if coordinator.ready() => {
-                        pipe.reply_infrastructure_ready(budget)
+                    Request::InfrastructureProbe => {
+                        pipe.reply_infrastructure(coordinator.ready(), budget)
                     }
-                    Request::InfrastructureProbe => pipe.reply_run_unavailable(budget),
                     Request::Run(intent) => {
                         let frame = match coordinator
                             .run(&peer, &intent, pipe, || STOP.load(Ordering::Acquire))
                         {
                             Ok((result, pending, queued)) => {
-                                super::trial::reply(result, pending, queued)
+                                super::protocol::reply(result, pending, queued)
                             }
-                            Err(failure) => super::trial::rejected_reply(failure, || {
+                            Err(failure) => super::protocol::rejected_reply(failure, || {
                                 installed.cleanup_clear().unwrap_or(false)
                             }),
                         };
@@ -184,13 +172,13 @@ impl Drop for ScHandle {
 
 fn open_service() -> io::Result<ScHandle> {
     let manager = ScHandle::new(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
-    ScHandle::new(unsafe { OpenServiceW(manager.0, wide_name().as_ptr(), SERVICE_QUERY_STATUS) })
+    ScHandle::new(unsafe { OpenServiceW(manager.0, wide(NAME).as_ptr(), SERVICE_QUERY_STATUS) })
 }
 
 fn running_pid(service: &ScHandle) -> io::Result<u32> {
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0;
-    if unsafe {
+    check(unsafe {
         QueryServiceStatusEx(
             service.0,
             SC_STATUS_PROCESS_INFO,
@@ -198,10 +186,7 @@ fn running_pid(service: &ScHandle) -> io::Result<u32> {
             size_of::<SERVICE_STATUS_PROCESS>() as u32,
             &mut needed,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     if status.dwProcessId == 0
         || status.dwCurrentState != SERVICE_RUNNING
         || status.dwServiceType != SERVICE_WIN32_OWN_PROCESS
@@ -214,35 +199,15 @@ fn running_pid(service: &ScHandle) -> io::Result<u32> {
     Ok(status.dwProcessId)
 }
 
-pub(crate) fn probe_status() -> io::Result<()> {
+pub(crate) fn running_service_pid() -> io::Result<impl Fn() -> io::Result<u32>> {
     let service = open_service()?;
-    local_pipe::query_status(|| running_pid(&service))
+    Ok(move || running_pid(&service))
+}
+
+pub(crate) fn probe_status() -> io::Result<()> {
+    local_pipe::query_status(running_service_pid()?)
 }
 
 pub(crate) fn probe_infrastructure() -> io::Result<bool> {
-    let service = open_service()?;
-    local_pipe::query_infrastructure(|| running_pid(&service))
-}
-
-pub(crate) fn run_legacy_trial(
-    plan: &super::trial::TrialPrepared,
-    limits: super::run_guard::CaptureLimits,
-    terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
-    cancelled: impl Fn() -> bool,
-    started: impl FnMut(u32),
-    on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
-) -> io::Result<(
-    super::trial::TrialResult,
-    hypershell_core::execution::OutputUsage,
-)> {
-    let service = open_service()?;
-    super::trial::request(
-        || running_pid(&service),
-        plan,
-        limits,
-        terminal_input,
-        cancelled,
-        started,
-        on_output,
-    )
+    local_pipe::query_infrastructure(running_service_pid()?)
 }

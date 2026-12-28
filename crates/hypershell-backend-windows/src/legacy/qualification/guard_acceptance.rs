@@ -1,16 +1,15 @@
 //! VM-only qualification of the product guard; not an installed broker.
 use super::super::{
-    account_secret,
     acl::FileIdentity,
+    identity,
     installation::{InstallRecord, InstalledController},
-    journal::FenceRecord,
-    journal_dir::{JournalDirId, TrustedJournalDir},
+    journal::{JournalDirId, TrustedJournalDir},
     launch::{self, Launch, WorkloadPipes},
     local_pipe::{listen_as_fixture_owner, query_fixture_status, LocalPipe, HELLO},
     network::RetainedFenceKeys,
+    protocol::{self, RunV2},
     run_guard::{CaptureLimits, CapturedExit, LegacyRunGuard},
-    run_record::{RunRecord, TrustedRunJournal},
-    run_request::{self, RunV2},
+    run_record::{FenceRecord, RunRecord, TrustedRunJournal},
 };
 use super::{acl_acceptance, desktop, legacy_test_account::DisposableAccount};
 use std::{
@@ -144,7 +143,7 @@ fn run(root: &Path) -> io::Result<()> {
     let install = TrustedJournalDir::open_installation_root(&install_path)?;
     let account =
         DisposableAccount::create_for_product_guard(&install_path, |account, password| {
-            account_secret::persist_worker(&install, account.name(), &account.sid_text(), password)
+            identity::persist_worker(&install, account.name(), &account.sid_text(), password)
         })?;
     drop(install);
     let sid = account.sid_text();
@@ -395,7 +394,7 @@ fn run(root: &Path) -> io::Result<()> {
         .into_iter()
         .map(String::from)
         .collect(),
-        ..run_request::test_request()
+        ..protocol::test_request()
     };
     drop(install);
     let controller = InstalledController::open_fixture_root(&install_path)?;
@@ -448,7 +447,7 @@ fn run(root: &Path) -> io::Result<()> {
         pipe.reset()?;
         let mut request = intent.clone();
         request.args[2] = test.into();
-        let client = fixture_pipe_client(&caller, &run_request::encode(&request)?)?;
+        let client = fixture_pipe_client(&caller, &protocol::encode(&request)?)?;
         let (peer, wire) = pipe.receive_run(Duration::from_secs(2))?;
         let success = expected == CapturedExit::Exited(0);
         assert_eq!(wire, request);
@@ -710,7 +709,7 @@ fn scm_status_endpoint() {
     let install = TrustedJournalDir::open_installation_root(&root).unwrap();
     let worker = DisposableAccount::create_with_worker_password(|worker, secret| {
         if trial.is_some() {
-            account_secret::persist_worker(&install, worker.name(), &worker.sid_text(), secret)?;
+            identity::persist_worker(&install, worker.name(), &worker.sid_text(), secret)?;
         }
         Ok(())
     })
@@ -1066,7 +1065,7 @@ fn job_pins_paths_only_for_the_current_launch() -> io::Result<()> {
     );
     let benign = std::process::Command::new(&program)
         .current_dir(&workspace)
-        .args(["--list", "run_request::tests::"])
+        .args(["--list", "protocol::tests::"])
         .output()?;
     assert!(
         benign.status.success(),

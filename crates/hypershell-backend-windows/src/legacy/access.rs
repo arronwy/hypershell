@@ -1,11 +1,10 @@
 //! Caller and worker access checks against pinned Legacy objects.
 //! Identification-level pipe tokens are never used to impersonate a read.
+use crate::{path::wide, process::check};
 use std::{
-    ffi::OsStr,
     fs::OpenOptions,
     io,
     os::windows::{
-        ffi::OsStrExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, BorrowedHandle},
     },
@@ -17,11 +16,14 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             AuthzAccessCheck, AuthzFreeContext, AuthzFreeResourceManager,
-            AuthzInitializeContextFromSid, AuthzInitializeResourceManager, GetNamedSecurityInfoW,
-            AUTHZ_ACCESS_REPLY, AUTHZ_ACCESS_REQUEST, AUTHZ_RM_FLAG_NO_AUDIT, SE_FILE_OBJECT,
+            AuthzInitializeContextFromSid, AuthzInitializeResourceManager,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+            GetSecurityInfo, AUTHZ_ACCESS_REPLY, AUTHZ_ACCESS_REQUEST, AUTHZ_RM_FLAG_NO_AUDIT,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        ImpersonateLoggedOnUser, RevertToSelf, DACL_SECURITY_INFORMATION,
-        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        ImpersonateLoggedOnUser, RevertToSelf, ACL, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
         FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -33,14 +35,11 @@ fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
+pub(crate) struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 
-struct Descriptor(PSECURITY_DESCRIPTOR);
-
-impl Drop for Descriptor {
+impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
+        // SAFETY: only Windows local-allocation APIs can supply the pointer.
         if !self.0.is_null() {
             unsafe {
                 LocalFree(self.0.cast());
@@ -49,46 +48,93 @@ impl Drop for Descriptor {
     }
 }
 
-fn object_descriptor(path: &Path) -> io::Result<Descriptor> {
-    let mut descriptor = null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide(path).as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != ERROR_SUCCESS || descriptor.is_null() {
-        return Err(io::Error::from_raw_os_error(status as i32));
+impl SecurityDescriptor {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = wide(sddl);
+        let mut descriptor = Self(null_mut());
+        // SAFETY: the NUL-terminated string and output pointer are live.
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor.0,
+                null_mut(),
+            )
+        })?;
+        Ok(descriptor)
     }
-    Ok(Descriptor(descriptor))
+
+    pub(crate) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    /// Keep this descriptor alive through the call that uses the attributes.
+    pub(crate) fn noninheritable_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.as_ptr(),
+            bInheritHandle: 0,
+        }
+    }
+
+    /// Owner and DACL pointers refer into the returned descriptor.
+    pub(crate) fn file_owner_dacl(file: BorrowedHandle<'_>) -> io::Result<(Self, PSID, *mut ACL)> {
+        let mut descriptor = Self(null_mut());
+        let mut owner = null_mut();
+        let mut dacl = null_mut();
+        // SAFETY: the file and outputs are live. The descriptor owns the data.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor.0,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok((descriptor, owner, dacl))
+    }
+
+    fn for_path(path: &Path) -> io::Result<Self> {
+        let mut descriptor = Self(null_mut());
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide(path).as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor.0,
+            )
+        };
+        if status != ERROR_SUCCESS || descriptor.0.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(descriptor)
+    }
 }
 
 fn sid_allows(sid: &[u8; 28], path: &Path, desired: u32) -> io::Result<()> {
-    let descriptor = object_descriptor(path)?;
+    let descriptor = SecurityDescriptor::for_path(path)?;
     let mut manager = null_mut();
-    if unsafe {
+    check(unsafe {
         AuthzInitializeResourceManager(
             AUTHZ_RM_FLAG_NO_AUDIT,
             None,
             None,
             None,
-            OsStr::new("HyperShellLegacy")
-                .encode_wide()
-                .chain([0])
-                .collect::<Vec<_>>()
-                .as_ptr(),
+            wide("HyperShellLegacy").as_ptr(),
             &mut manager,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     struct Manager(*mut core::ffi::c_void);
     impl Drop for Manager {
         fn drop(&mut self) {
@@ -99,7 +145,7 @@ fn sid_allows(sid: &[u8; 28], path: &Path, desired: u32) -> io::Result<()> {
     }
     let manager = Manager(manager);
     let mut context = null_mut();
-    if unsafe {
+    check(unsafe {
         AuthzInitializeContextFromSid(
             0,
             sid.as_ptr().cast_mut().cast(),
@@ -109,10 +155,7 @@ fn sid_allows(sid: &[u8; 28], path: &Path, desired: u32) -> io::Result<()> {
             null_mut(),
             &mut context,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     struct Context(*mut core::ffi::c_void);
     impl Drop for Context {
         fn drop(&mut self) {
@@ -137,22 +180,19 @@ fn sid_allows(sid: &[u8; 28], path: &Path, desired: u32) -> io::Result<()> {
         SaclEvaluationResults: null_mut(),
         Error: &mut error,
     };
-    if unsafe {
+    check(unsafe {
         AuthzAccessCheck(
             0,
             context.0,
             &request,
             null_mut(),
-            descriptor.0,
+            descriptor.as_ptr(),
             null(),
             0,
             &mut reply,
             null_mut(),
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     if error != ERROR_SUCCESS || granted & desired != desired {
         return Err(denied(
             "Legacy caller lacks execute or traverse rights on a pinned object",
@@ -209,9 +249,7 @@ struct WorkerImpersonation;
 
 impl WorkerImpersonation {
     fn begin(token: BorrowedHandle<'_>) -> io::Result<Self> {
-        if unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        check(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) })?;
         Ok(Self)
     }
 }

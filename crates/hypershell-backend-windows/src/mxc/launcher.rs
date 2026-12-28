@@ -1,8 +1,9 @@
-use super::{
-    console::{self, MxcConsole},
-    spawn, LaunchRequest,
+use super::{console, spawn, LaunchRequest};
+use crate::{
+    job::Job,
+    process::exit_status,
+    terminal::{ConsoleInput, Terminal},
 };
-use crate::{job::Job, process::exit_status, terminal::Terminal};
 use mxc_sdk::v1::WaitResult;
 use std::{
     io::{self, Read, Write},
@@ -21,8 +22,15 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 pub(crate) static START_LOCK: Mutex<()> = Mutex::new(());
 const REQUEST_MAX: usize = 8 * 1024 * 1024;
 // The initial word is the workload PID. Zero introduces a bounded diagnostic.
-pub(crate) const LAUNCH_ERROR_PID: u32 = 0;
-pub(crate) const LAUNCH_ERROR_MAX: usize = 4096;
+pub(super) const LAUNCH_ERROR_PID: u32 = 0;
+pub(super) const LAUNCH_ERROR_MAX: usize = 4096;
+
+pub(super) fn write_launch_error(mut output: impl Write, error: io::Error) -> io::Result<()> {
+    let message = error.to_string();
+    let bytes = message.as_bytes();
+    output.write_all(&LAUNCH_ERROR_PID.to_le_bytes())?;
+    output.write_all(&bytes[..bytes.len().min(LAUNCH_ERROR_MAX)])
+}
 
 // Validate the exact bytes that will be sent, before acquiring launch resources.
 pub(crate) fn encode_request(request: &LaunchRequest) -> io::Result<Vec<u8>> {
@@ -46,7 +54,7 @@ pub(crate) struct Started {
     pub stdout: Box<dyn Read + Send>,
     pub stderr: Option<Box<dyn Read + Send>>,
     pub status: Option<io::PipeReader>,
-    pub terminal: Option<(Arc<Terminal>, MxcConsole)>,
+    pub terminal: Option<(Arc<Terminal>, ConsoleInput)>,
 }
 
 pub(crate) fn try_exit(process: &OwnedHandle) -> io::Result<Option<i32>> {
@@ -113,6 +121,17 @@ fn relay(mut input: impl Read, mut output: impl Write, buffer: &mut [u8]) -> io:
     }
 }
 
+fn spawn_relay(
+    receiver: std::sync::mpsc::Receiver<impl Read + Send + 'static>,
+    output: impl Write + Send + 'static,
+) -> io::Result<thread::JoinHandle<io::Result<()>>> {
+    let mut buffer = vec![0; 8192];
+    thread::Builder::new().spawn(move || {
+        let input = receiver.recv().map_err(io::Error::other)?;
+        relay(input, output, &mut buffer)
+    })
+}
+
 pub fn run_helper() -> io::Result<()> {
     match std::env::args().nth(2).as_deref() {
         Some("proxy") => return super::peer::serve(),
@@ -154,24 +173,8 @@ pub fn run_helper() -> io::Result<()> {
     let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
     let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
     let (in_tx, in_rx) = std::sync::mpsc::sync_channel(1);
-    let mut out_buffer = vec![0; 8192];
-    let mut err_buffer = vec![0; 8192];
-    let output = io::stdout();
-    let error = io::stderr();
-    let out_thread = thread::Builder::new().spawn(move || {
-        relay(
-            out_rx.recv().map_err(io::Error::other)?,
-            output,
-            &mut out_buffer,
-        )
-    })?;
-    let err_thread = thread::Builder::new().spawn(move || {
-        relay(
-            err_rx.recv().map_err(io::Error::other)?,
-            error,
-            &mut err_buffer,
-        )
-    })?;
+    let out_thread = spawn_relay(out_rx, io::stdout())?;
+    let err_thread = spawn_relay(err_rx, io::stderr())?;
     fn write_input(mut pipe: impl Write, data: &[u8]) {
         let _ = pipe.write_all(data);
     }
@@ -183,11 +186,8 @@ pub fn run_helper() -> io::Result<()> {
     let mut child = match spawn(&request) {
         Ok(child) => child,
         Err(error) => {
-            let message = error.to_string();
-            let bytes = message.as_bytes();
             let mut output = io::stdout().lock();
-            output.write_all(&LAUNCH_ERROR_PID.to_le_bytes())?;
-            output.write_all(&bytes[..bytes.len().min(LAUNCH_ERROR_MAX)])?;
+            write_launch_error(&mut output, error)?;
             return output.flush();
         }
     };

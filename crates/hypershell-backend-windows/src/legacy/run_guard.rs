@@ -6,27 +6,24 @@ use super::launch::StdioPipes;
 use super::{
     acl::{ExactTarget, PlannedAcl},
     identity,
-    journal::FenceRecord,
-    journal_dir::TrustedJournalDir,
+    journal::TrustedJournalDir,
     launch::{self, Launch, StartedProcess},
+    local_pipe::{peek_available, CHUNK},
     network::RetainedFenceKeys,
-    run_record::{RunRecord, TrustedRunJournal},
-    token::{self, LegacyWritePolicy},
+    run_record::{FenceRecord, RunRecord, TrustedRunJournal},
+    token,
 };
 use crate::job::Job;
+use hypershell_core::policy::PolicySnapshot;
 use std::{
     fs::File,
     io::{self, Read, Write},
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle},
-    ptr::null_mut,
     thread,
     time::{Duration, Instant},
 };
 
-use windows_sys::Win32::{
-    Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA},
-    System::Pipes::PeekNamedPipe,
-};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA};
 
 // The fixture exercises the original single-job guard against real account ACLs.
 #[cfg(test)]
@@ -98,6 +95,14 @@ pub(crate) struct CapturedRun {
     pub stderr: Vec<u8>,
 }
 
+fn output_bound(limit: usize) -> usize {
+    if limit == 0 {
+        usize::MAX
+    } else {
+        limit
+    }
+}
+
 fn peer_closed(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error().map(|code| code as u32),
@@ -136,31 +141,15 @@ fn pump(
     capture: bool,
     on_output: &mut impl FnMut(bool, u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let mut available = 0;
-    // SAFETY: a live NT pipe and a valid pointer for the available byte count.
-    if unsafe {
-        PeekNamedPipe(
-            reader.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            &mut available,
-            null_mut(),
-        )
-    } == 0
-    {
-        let error = io::Error::last_os_error();
-        return if peer_closed(&error) {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
+    let available = match peek_available(reader.as_raw_handle()) {
+        Err(error) if peer_closed(&error) => return Ok(false),
+        result => result?,
+    };
     if available == 0 {
         return Ok(false);
     }
     let mut buffer = [0; 8192];
-    let next = (available as usize).min(buffer.len());
+    let next = available.min(buffer.len());
     let read = reader.read(&mut buffer[..next])?;
     let keep = read
         .min(stream_limit.saturating_sub(*sent as usize))
@@ -169,7 +158,7 @@ fn pump(
         output.extend_from_slice(&buffer[..keep]);
         *sent += keep as u64;
     } else {
-        for chunk in buffer[..keep].chunks(3072) {
+        for chunk in buffer[..keep].chunks(CHUNK) {
             on_output(stderr, *sent, chunk)?;
             *sent += chunk.len() as u64;
         }
@@ -203,10 +192,9 @@ fn capture_process(
         });
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let budget = |limit| if limit == 0 { usize::MAX } else { limit };
-    let mut remaining = budget(limits.combined);
-    let stdout_limit = budget(limits.stdout);
-    let stderr_limit = budget(limits.stderr);
+    let mut remaining = output_bound(limits.combined);
+    let stdout_limit = output_bound(limits.stdout);
+    let stderr_limit = output_bound(limits.stderr);
     let (mut stdout_sent, mut stderr_sent) = (0u64, 0u64);
     let mut pump_both = || -> io::Result<(bool, bool)> {
         let before = (stdout_sent, stderr_sent);
@@ -355,6 +343,35 @@ pub(crate) fn capture_job(
     )
 }
 
+impl CaptureLimits {
+    pub(super) fn wall_limit(
+        policy_ms: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> Option<Duration> {
+        policy_ms
+            .map(Duration::from_millis)
+            .into_iter()
+            .chain(timeout)
+            .min()
+            .map(|limit| limit.max(Duration::from_millis(1)))
+    }
+
+    pub(super) fn from_snapshot(
+        snapshot: &PolicySnapshot,
+        timeout: Option<Duration>,
+        output: Option<u64>,
+    ) -> Self {
+        let resources = &snapshot.declaration().resources;
+        let combined = resources.output_budget().into_iter().chain(output).min();
+        Self {
+            wall: Self::wall_limit(snapshot.limits().timeout_ms(), timeout),
+            stdout: resources.stdout_max as usize,
+            stderr: resources.stderr_max as usize,
+            combined: combined.unwrap_or(0) as usize,
+        }
+    }
+}
+
 impl<'a> LegacyRunLease<'a> {
     pub(crate) fn service_ingress(&self) -> super::network::ServiceIngress {
         self.fence.service_ingress()
@@ -412,10 +429,7 @@ impl<'a> LegacyRunLease<'a> {
                 // exact lease after independently rechecking the persisted
                 // DACL state via the existing recovery path. Ambiguity keeps
                 // the journal and fence in place.
-                let recovered = journal
-                    .restore_files_after_reap(record)
-                    .and_then(|()| fence.retire_after_reap())
-                    .and_then(|()| journal.remove_after_cleanup(record));
+                let recovered = journal.cleanup_after_reap(record, || fence.retire_after_reap());
                 if let Err(recovery) = recovered {
                     return Err(io::Error::other(format!(
                         "{error}; Legacy cleanup remains pending: {recovery}"
@@ -439,24 +453,18 @@ impl<'a> LegacyRunLease<'a> {
         &self,
         base: BorrowedHandle<'_>,
     ) -> io::Result<std::os::windows::io::OwnedHandle> {
-        token::create_task_token(
-            base,
-            &self.sid,
-            self.capability,
-            LegacyWritePolicy::CodexCompatible,
-        )
+        token::create_task_token(base, &self.sid, self.capability)
     }
 
     /// The coordinator calls this only after every admitted Job is confirmed empty.
     pub(crate) fn finish_after_reap(mut self) -> io::Result<()> {
-        self.restore_after_reap()?;
-        self.fence.retire_after_reap()?;
-        self.journal.remove_after_cleanup(&self.record)
+        self.cleanup_after_reap()
     }
 
-    fn restore_after_reap(&mut self) -> io::Result<()> {
+    fn cleanup_after_reap(&mut self) -> io::Result<()> {
         self.files.take();
-        self.journal.restore_files_after_reap(&self.record)
+        self.journal
+            .cleanup_after_reap(&self.record, || self.fence.retire_after_reap())
     }
 }
 
@@ -500,9 +508,7 @@ impl<'a> LegacyRunGuard<'a> {
 
     pub(crate) fn finish(mut self, budget: Duration) -> io::Result<()> {
         self.job.terminate_and_confirm(budget)?;
-        self.lease.restore_after_reap()?;
-        self.lease.fence.retire_after_reap()?;
-        self.lease.journal.remove_after_cleanup(&self.lease.record)
+        self.lease.cleanup_after_reap()
     }
 }
 
@@ -510,7 +516,11 @@ impl<'a> LegacyRunGuard<'a> {
 impl Drop for LegacyRunGuard<'_> {
     fn drop(&mut self) {
         if self.lease.files.is_some() && self.job.terminate_and_confirm(REAP_BUDGET).is_ok() {
-            let _ = self.lease.restore_after_reap();
+            self.lease.files.take();
+            let _ = self
+                .lease
+                .journal
+                .restore_files_after_reap(&self.lease.record);
         }
     }
 }
@@ -540,8 +550,7 @@ pub(crate) fn capture_terminal_job(
     let exceeded = Arc::new(AtomicBool::new(false));
     let output_queue = pending_output.clone();
     let read_exceeded = exceeded.clone();
-    let budget = |limit| if limit == 0 { usize::MAX } else { limit };
-    let limit = budget(limits.stdout).min(budget(limits.combined));
+    let limit = output_bound(limits.stdout).min(output_bound(limits.combined));
     let output_worker = thread::spawn(move || -> io::Result<()> {
         // The queue holds only unsent bytes. Budgeting counts all accepted bytes.
         let mut remaining = limit;
@@ -573,12 +582,11 @@ pub(crate) fn capture_terminal_job(
         }
     };
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
-    let stopping = Arc::new(AtomicBool::new(false));
-    let input_worker = terminal::spawn_input_relay(writer, console, rx, stopping.clone());
+    let input_worker = terminal::ConsoleInput::spawn(writer, console, rx);
 
     let mut sent = 0u64;
     let mut publish = || -> io::Result<bool> {
-        let chunk = pending_output.take(3072);
+        let chunk = pending_output.take(CHUNK);
         if chunk.is_empty() {
             return Ok(false);
         }
@@ -633,10 +641,11 @@ pub(crate) fn capture_terminal_job(
     })();
 
     let drained = reap_job(job, reaped);
-    stopping.store(true, Ordering::Release);
+    input_worker.request_stop();
     drop(tx);
-    if let Err(error) = terminal::stop_relay(input_worker, &stopping)
-        .and_then(|()| terminal::close_console(console, Some(output_worker)))
+    if let Err(error) = input_worker
+        .stop()
+        .and_then(|console| terminal::close_console(console, Some(output_worker)))
     {
         *reaped = false;
         return Err(error);

@@ -2,7 +2,8 @@
 //! A successful plan is not enforcement: the provisioner must protect against
 //! namespace/ACL races while applying and verifying the plan before launch.
 
-use super::acl::FileIdentity;
+use super::acl::{self, ExactAccess, ExactTarget, FileIdentity, PlannedAcl};
+use crate::path::ordinal_eq;
 use hypershell_core::{
     execution::ExecutionError,
     policy::{v1::WINDOWS_LEGACY_BACKEND, PolicySnapshot},
@@ -15,15 +16,15 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsHandle, AsRawHandle},
     },
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Component, Path, PathBuf},
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Storage::FileSystem::{
         FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationW,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE,
+        READ_CONTROL, WRITE_DAC,
     },
     System::WindowsProgramming::DRIVE_FIXED,
 };
@@ -73,17 +74,7 @@ struct LocalPath {
 
 fn local(path: &Path) -> Result<LocalPath, ExecutionError> {
     let invalid = || refused("expected a normalized local drive path", path);
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return Err(invalid());
-    };
-    let drive = match prefix.kind() {
-        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive.to_ascii_uppercase(),
-        _ => return Err(invalid()),
-    };
-    if components.next() != Some(Component::RootDir) {
-        return Err(invalid());
-    }
+    let (drive, _, components) = crate::path::disk_root(path).ok_or_else(invalid)?;
     let mut parts = Vec::new();
     for component in components {
         let Component::Normal(component) = component else {
@@ -127,14 +118,6 @@ fn local(path: &Path) -> Result<LocalPath, ExecutionError> {
     Ok(LocalPath { drive, parts })
 }
 
-fn equivalent_component(a: &[u16], b: &[u16]) -> bool {
-    // SAFETY: both counted strings are valid buffers for each API call.
-    unsafe {
-        CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
-            == CSTR_EQUAL
-    }
-}
-
 impl LocalPath {
     fn within(&self, parent: &Self) -> bool {
         self.drive == parent.drive
@@ -143,7 +126,7 @@ impl LocalPath {
                 .parts
                 .iter()
                 .zip(&parent.parts)
-                .all(|(a, b)| equivalent_component(a, b))
+                .all(|(a, b)| ordinal_eq(a, b))
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -359,7 +342,7 @@ fn pin_with_final_access(
         return Err(refused("invalid volume root handle", &prefix));
     }
     if trusted_install {
-        super::journal_dir::verify_trusted_install_security(&drive, true)?;
+        super::journal::verify_trusted_install_security(&drive, true)?;
     }
     let mut chain = vec![drive];
     let mut object = root.clone();
@@ -374,14 +357,14 @@ fn pin_with_final_access(
             .filter(|_| index + 1 == key.parts.len())
             .or_else(|| (workspace_root_depth == Some(index + 1)).then_some(FILE_TRAVERSE));
         let handle = if let Some(rights) = rights {
-            super::journal_io::open_component(
+            super::journal::open_component(
                 chain.last().expect("pinned drive").as_handle(),
                 component,
                 expect_dir,
                 Some(rights),
             )
         } else {
-            super::journal_io::pin_component(
+            super::journal::pin_component(
                 chain.last().expect("pinned drive").as_handle(),
                 component,
                 expect_dir,
@@ -403,7 +386,7 @@ fn pin_with_final_access(
             ));
         }
         if trusted_install {
-            super::journal_dir::verify_trusted_install_security(&handle, false)?;
+            super::journal::verify_trusted_install_security(&handle, false)?;
         }
         chain.push(handle);
     }
@@ -418,8 +401,6 @@ fn pin_with_final_access(
 }
 
 pub(crate) fn pin_program_data_scratch_parent() -> io::Result<PinnedObject> {
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
-
     let parent = super::installation::program_data()?;
     let pinned = pin_with_final_access(
         &parent,
@@ -433,7 +414,7 @@ pub(crate) fn pin_program_data_scratch_parent() -> io::Result<PinnedObject> {
     // ProgramData may permit unprivileged creation of siblings. The parent
     // itself must be trusted and protected against untrusted deletion, ACL
     // edits or retargeting. Scratch creation is exclusive and handle-relative.
-    super::journal_dir::verify_program_data_scratch_parent(
+    super::journal::verify_program_data_scratch_parent(
         pinned._chain.last().expect("pinned ProgramData"),
     )?;
     Ok(pinned)
@@ -442,7 +423,6 @@ pub(crate) fn pin_program_data_scratch_parent() -> io::Result<PinnedObject> {
 /// Pin a caller-selected workspace from the volume root. The directory must
 /// be a local NTFS object owned by the authenticated caller.
 pub(crate) fn pin_job_workspace(path: &Path, caller: &[u8; 28]) -> io::Result<PinnedObject> {
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     let pin = pin_with_final_access(
         path,
         true,
@@ -507,8 +487,6 @@ pub(crate) fn pin_scoped_image(
     path: &Path,
     workspace_worker: Option<(&PinnedObject, &[u8; 28])>,
 ) -> io::Result<PinnedObject> {
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
-
     let key = local(path).map_err(io::Error::other)?;
     if !path
         .extension()
@@ -661,7 +639,7 @@ fn check_junction(
     let leaf = path
         .file_name()
         .ok_or_else(|| refused("missing junction name", path))?;
-    let link = super::journal_io::pin_component(
+    let link = super::journal::pin_component(
         parent_pin._chain.last().expect("pinned parent").as_handle(),
         &leaf.encode_wide().collect::<Vec<_>>(),
         true,
@@ -754,6 +732,84 @@ fn walk_workspace(
         }
     }
     Ok(objects)
+}
+
+pub(super) fn plan_exact(
+    workspace: &PinnedObject,
+    extra_roots: &[PinnedObject],
+    plan: &LegacyFilePlan,
+    sid: &[u8; 28],
+    words: [u32; 4],
+    caller: &[u8; 28],
+) -> io::Result<PlannedAcl> {
+    let denied = |reason| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+    let mut targets = Vec::new();
+    if !same_local_path(&plan.workspace, &workspace.object.path)? {
+        return Err(denied("Legacy workspace does not match the installed plan"));
+    }
+    let mut saw_root = false;
+    for object in &plan.workspace_objects {
+        let admitted = std::iter::once(workspace)
+            .chain(extra_roots)
+            .map(|pin| &pin.object)
+            .filter(|root| local_path_within(&object.path, &root.path).unwrap_or(false))
+            .max_by_key(|root| root.path.components().count())
+            .ok_or_else(|| denied("unexpected object in Legacy workspace plan"))?;
+        let is_root = same_local_path(&object.path, &admitted.path)?;
+        saw_root |=
+            object.identity.directory && is_root && admitted.identity == workspace.object.identity;
+        let mut readonly = false;
+        let mut protected_descendant = false;
+        for protected in &plan.read_only {
+            readonly |= local_path_within(&object.path, protected)?;
+            protected_descendant |= local_path_within(protected, &object.path)?;
+        }
+        for protected in &plan.absent_optional {
+            protected_descendant |= local_path_within(protected, &object.path)?;
+        }
+        let linked = !object.identity.directory && object.links > 1;
+        // Task-owned artifacts retain their DACL, so qualify them without WRITE_DAC.
+        if linked || (!is_root && !readonly && !protected_descendant) {
+            let (file, _pins) = open_scoped_acl_target(object, admitted, READ_CONTROL)?;
+            let owned = acl::workspace_owner(&file)? == sid;
+            if linked && (!owned || readonly) {
+                return Err(denied(
+                    "Legacy hard-linked files must be writable worker-owned outputs",
+                ));
+            }
+            if owned {
+                continue;
+            }
+        }
+
+        let access = match (object.identity.directory, readonly) {
+            (true, true) => ExactAccess::DirectoryReadOnly,
+            (true, false) if is_root || protected_descendant => ExactAccess::DirectoryCreate,
+            (true, false) => ExactAccess::DirectoryCreateDelete,
+            (false, true) => ExactAccess::ReadOnly,
+            (false, false) if admitted.identity == workspace.object.identity => {
+                ExactAccess::WorkspaceReadWriteExecuteDelete
+            }
+            (false, false) => ExactAccess::ReadWriteDelete,
+        };
+        if targets.len() == acl::MAX_TARGETS {
+            return Err(denied(
+                "Legacy workspace exceeds the exact ACL change budget",
+            ));
+        }
+        let (file, pins) = open_scoped_acl_target(object, admitted, READ_CONTROL | WRITE_DAC)?;
+        targets.push(ExactTarget {
+            expected: object.identity,
+            file,
+            _parent_pins: pins,
+            access,
+            original_path: Some(object.path.to_string_lossy().into_owned()),
+        });
+    }
+    if !saw_root {
+        return Err(denied("Legacy trial workspace root is not pinned"));
+    }
+    acl::plan_scoped_files(targets, caller, sid, words)
 }
 
 pub(crate) fn plan(

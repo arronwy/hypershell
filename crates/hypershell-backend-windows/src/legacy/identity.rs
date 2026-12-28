@@ -1,25 +1,38 @@
 //! Validate Windows Legacy accounts against their pinned identities.
 //! The SID and account name must come from the trusted installer/controller,
 //! never from task input, environment variables, or the account being queried.
+use super::{
+    journal::{open_worker_secret, JournalOpen, TrustedJournalDir},
+    token,
+};
 use std::{
     ffi::c_void,
-    io,
+    io::{self, Read, Write},
+    os::windows::io::{AsHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
+    slice,
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_DOMAIN_CONTROLLER_NOT_FOUND, ERROR_NO_LOGON_SERVERS, ERROR_NO_SUCH_DOMAIN,
-        ERROR_TIMEOUT,
+        LocalFree, ERROR_DOMAIN_CONTROLLER_NOT_FOUND, ERROR_LOGON_TYPE_NOT_GRANTED,
+        ERROR_NO_LOGON_SERVERS, ERROR_NO_SUCH_DOMAIN, ERROR_NO_TOKEN, ERROR_TIMEOUT,
     },
     NetworkManagement::NetManagement::{
         NetApiBufferFree, NetUserGetInfo, UF_ACCOUNTDISABLE, UF_NORMAL_ACCOUNT, USER_INFO_4,
         USER_PRIV_USER,
     },
     Security::{
-        Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
-        GetLengthSid, IsValidSid, LookupAccountNameW, LookupAccountSidW, SidTypeUser, SID_NAME_USE,
+        Cryptography::{
+            BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        },
+        GetLengthSid, IsValidSid, LogonUserW, LookupAccountNameW, LookupAccountSidW, SidTypeUser,
+        LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, SID_NAME_USE, TOKEN_QUERY,
     },
-    System::Rpc::RPC_S_SERVER_UNAVAILABLE,
+    System::{
+        Rpc::RPC_S_SERVER_UNAVAILABLE,
+        Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
+    },
 };
 
 pub(crate) fn random_marker() -> io::Result<[u8; 16]> {
@@ -253,6 +266,182 @@ pub(crate) fn verify_local_account(name: &str, expected_sid: &str) -> io::Result
         ));
     }
     Ok(expected)
+}
+
+// The installer-owned credential is protected for LocalSystem and bound to the
+// pinned SAM SID. It never enters argv, the environment, or IPC.
+const MAX_SEALED: u64 = 8192;
+const MAX_PASSWORD: usize = 128;
+
+pub(crate) fn require_system() -> io::Result<()> {
+    let mut raw = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut raw) } != 0 {
+        drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy credential access while impersonating",
+        ));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
+        return Err(error);
+    }
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if !token::is_local_system(token.as_handle())? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy credential access requires LocalSystem",
+        ));
+    }
+    Ok(())
+}
+
+struct DpapiBuffer(CRYPT_INTEGER_BLOB);
+impl DpapiBuffer {
+    fn bytes(&self) -> io::Result<&[u8]> {
+        if self.0.pbData.is_null() || self.0.cbData == 0 || u64::from(self.0.cbData) > MAX_SEALED {
+            return Err(invalid("invalid protected Legacy worker credential"));
+        }
+        // SAFETY: DPAPI returned an initialized owned array of cbData bytes.
+        Ok(unsafe { slice::from_raw_parts(self.0.pbData, self.0.cbData as usize) })
+    }
+}
+impl Drop for DpapiBuffer {
+    fn drop(&mut self) {
+        if !self.0.pbData.is_null() {
+            // SAFETY: buffer is from DPAPI and must be released with LocalFree.
+            unsafe {
+                for i in 0..self.0.cbData as usize {
+                    self.0.pbData.add(i).write_volatile(0);
+                }
+                LocalFree(self.0.pbData.cast());
+            }
+        }
+    }
+}
+struct Password([u16; MAX_PASSWORD + 1]);
+impl Drop for Password {
+    fn drop(&mut self) {
+        for word in &mut self.0 {
+            unsafe { std::ptr::write_volatile(word, 0) };
+        }
+    }
+}
+fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
+    }
+}
+fn entropy(sid: &[u8; 28]) -> Vec<u8> {
+    [b"hypershell/local-worker/v1\0".as_slice(), sid.as_slice()].concat()
+}
+
+pub(crate) fn persist_worker(
+    root: &TrustedJournalDir,
+    account: &str,
+    expected_sid: &str,
+    password: &[u16],
+) -> io::Result<()> {
+    require_system()?;
+    let sid = verify_local_account(account, expected_sid)?;
+    if password.is_empty() || password.len() > MAX_PASSWORD || password.contains(&0) {
+        return Err(invalid("invalid protected Legacy worker credential"));
+    }
+    // SAFETY: initialized UTF-16 storage. CryptProtectData reads it only.
+    let bytes = unsafe { slice::from_raw_parts(password.as_ptr().cast(), password.len() * 2) };
+    let mut sealed = DpapiBuffer(CRYPT_INTEGER_BLOB::default());
+    let extra = entropy(&sid);
+    if unsafe {
+        CryptProtectData(
+            &blob(bytes),
+            null(),
+            &blob(&extra),
+            null(),
+            null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut sealed.0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = open_worker_secret(root.as_handle(), JournalOpen::CreateNew)?;
+    file.write_all(sealed.bytes()?)?;
+    file.sync_all()
+}
+
+pub(crate) fn logon_worker(
+    root: &TrustedJournalDir,
+    account: &str,
+    expected_sid: &str,
+) -> io::Result<OwnedHandle> {
+    require_system()?;
+    let sid = verify_local_account(account, expected_sid)?;
+    let file = open_worker_secret(root.as_handle(), JournalOpen::Read)?;
+    let mut ciphertext = Vec::new();
+    file.take(MAX_SEALED + 1).read_to_end(&mut ciphertext)?;
+    if ciphertext.is_empty() || ciphertext.len() as u64 > MAX_SEALED {
+        return Err(invalid("invalid protected Legacy worker credential"));
+    }
+    let extra = entropy(&sid);
+    let mut decrypted = DpapiBuffer(CRYPT_INTEGER_BLOB::default());
+    if unsafe {
+        CryptUnprotectData(
+            &blob(&ciphertext),
+            null_mut(),
+            &blob(&extra),
+            null(),
+            null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut decrypted.0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let bytes = decrypted.bytes()?;
+    if bytes.len() % 2 != 0 || bytes.len() / 2 > MAX_PASSWORD {
+        return Err(invalid("invalid protected Legacy worker credential"));
+    }
+    let mut password = Password([0; MAX_PASSWORD + 1]);
+    for (word, bytes) in password.0.iter_mut().zip(bytes.chunks_exact(2)) {
+        *word = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if *word == 0 {
+            return Err(invalid("invalid protected Legacy worker credential"));
+        }
+    }
+    drop(decrypted);
+    let user: Vec<u16> = account.encode_utf16().chain([0]).collect();
+    let domain = [b'.' as u16, 0];
+    let mut raw = null_mut();
+    if unsafe {
+        LogonUserW(
+            user.as_ptr(),
+            domain.as_ptr(),
+            password.0.as_ptr(),
+            LOGON32_LOGON_INTERACTIVE,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut raw,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if raw.is_null() {
+        return Err(invalid("invalid protected Legacy worker credential"));
+    }
+    // SAFETY: LogonUserW returned a new primary token owned by this caller.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    token::verify_user_sid(token.as_handle(), &sid)?;
+    Ok(token)
+}
+
+pub(crate) fn logon_denied(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_LOGON_TYPE_NOT_GRANTED as i32)
 }
 
 #[cfg(test)]

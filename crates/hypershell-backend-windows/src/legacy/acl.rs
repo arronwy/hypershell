@@ -5,33 +5,36 @@
 //! is durable and their ACLs are applied.
 //! Scoped caller-owned objects additionally admit usual allow/deny inheritance.
 
+use super::{
+    access::SecurityDescriptor,
+    journal::{file_index, file_information},
+};
 use std::{
-    ffi::c_void,
     fs::File,
     io,
     mem::size_of,
-    os::windows::io::AsRawHandle,
+    os::windows::io::{AsHandle, AsRawHandle},
     ptr::{null, null_mut},
     slice,
 };
 use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
 use windows_sys::Win32::{
-    Foundation::{LocalFree, RtlNtStatusToDosError, ERROR_SUCCESS},
+    Foundation::{RtlNtStatusToDosError, ERROR_SUCCESS},
     Security::{
         AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce,
-        Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+        Authorization::{SetSecurityInfo, SE_FILE_OBJECT},
         GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, InitializeAcl,
         IsValidAcl, IsValidSid, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        SECURITY_DESCRIPTOR_RELATIVE, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
-        SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_DESCRIPTOR_RELATIVE,
+        SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
+        SE_DACL_PROTECTED, SE_SELF_RELATIVE,
     },
     Storage::FileSystem::{
-        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
-        FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-        WRITE_DAC, WRITE_OWNER,
+        GetFileType, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
+        WRITE_OWNER,
     },
 };
 
@@ -64,15 +67,12 @@ impl FileIdentity {
 
     pub(crate) fn observe(file: &File) -> io::Result<(Self, u32)> {
         let raw = file.as_raw_handle();
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: an open file and valid out pointer are live across these checks.
+        // SAFETY: the file handle is live.
         if unsafe { GetFileType(raw) } != FILE_TYPE_DISK {
             return Err(unsupported("Legacy ACL supports disk files only"));
         }
-        if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let info = file_information(file)?;
+        let file_index = file_index(&info);
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file_index == 0 {
             return Err(unsupported(
@@ -230,46 +230,16 @@ impl AclMode {
 }
 
 struct Snapshot {
-    descriptor: *mut c_void,
+    _descriptor: SecurityDescriptor,
     dacl: *const ACL,
     owner: Vec<u8>,
     control: u16,
 }
 
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        // SAFETY: the allocation came from successful GetSecurityInfo.
-        unsafe {
-            LocalFree(self.descriptor);
-        }
-    }
-}
-
 impl Snapshot {
     fn of(file: &File, require_protected: bool) -> io::Result<Self> {
-        let mut descriptor = null_mut();
-        let mut owner = null_mut();
-        let mut dacl = null_mut();
-        // SAFETY: success supplies a LocalFree-owned descriptor and interior pointers.
-        win32(unsafe {
-            GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut descriptor,
-            )
-        })?;
-        let mut snapshot = Self {
-            descriptor,
-            dacl,
-            owner: Vec::new(),
-            control: 0,
-        };
-        if descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        let (descriptor, owner, dacl) = SecurityDescriptor::file_owner_dacl(file.as_handle())?;
+        if descriptor.as_ptr().is_null() || owner.is_null() || dacl.is_null() {
             return Err(unsupported("Legacy ACL refuses missing owner or NULL DACL"));
         }
         // SAFETY: pointers are live for the descriptor's lifetime and non-null.
@@ -281,17 +251,23 @@ impl Snapshot {
         let mut control = 0;
         let mut revision = 0;
         // SAFETY: all pointer outputs and the native descriptor are live.
-        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+        if unsafe { GetSecurityDescriptorControl(descriptor.as_ptr(), &mut control, &mut revision) }
+            == 0
+        {
             return Err(io::Error::last_os_error());
         }
         if require_protected && control & SE_DACL_PROTECTED == 0 {
             return Err(unsupported("Legacy ACL requires an already protected DACL"));
         }
-        snapshot.control = control;
         // SAFETY: a validated SID lives in descriptor storage; only copy its bytes.
-        snapshot.owner =
+        let owner =
             unsafe { slice::from_raw_parts(owner.cast(), GetLengthSid(owner) as usize) }.to_vec();
-        Ok(snapshot)
+        Ok(Self {
+            _descriptor: descriptor,
+            owner,
+            dacl,
+            control,
+        })
     }
 
     fn entries(&self, mode: AclMode) -> io::Result<Vec<u8>> {
@@ -302,20 +278,20 @@ impl Snapshot {
 
 /// Check the protected owner and exact ACE bytes against the descriptor used
 /// at creation. This neither grants rights nor accepts a caller-supplied ACL.
-pub(crate) unsafe fn has_creation_descriptor(
+pub(crate) fn has_creation_descriptor(
     file: &File,
-    expected: *mut core::ffi::c_void,
+    expected: &SecurityDescriptor,
 ) -> io::Result<bool> {
     use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut present = 0;
     let mut defaulted = 0;
-    // SAFETY: caller holds the converted, native security descriptor alive;
-    // these output pointers and all descriptor interior data are live here.
+    // SAFETY: the native descriptor and output pointers are live.
     if unsafe {
-        GetSecurityDescriptorOwner(expected, &mut owner, &mut defaulted) == 0
-            || GetSecurityDescriptorDacl(expected, &mut present, &mut dacl, &mut defaulted) == 0
+        GetSecurityDescriptorOwner(expected.as_ptr(), &mut owner, &mut defaulted) == 0
+            || GetSecurityDescriptorDacl(expected.as_ptr(), &mut present, &mut dacl, &mut defaulted)
+                == 0
             || owner.is_null()
             || present == 0
             || dacl.is_null()
@@ -333,7 +309,7 @@ pub(crate) unsafe fn has_creation_descriptor(
 
 /// The caller must first qualify the object's identity on this same handle.
 pub(crate) fn workspace_owner(file: &File) -> io::Result<Vec<u8>> {
-    Ok(Snapshot::of(file, false)?.owner.clone())
+    Ok(Snapshot::of(file, false)?.owner)
 }
 
 fn win32(status: u32) -> io::Result<()> {
@@ -793,7 +769,7 @@ impl PlannedAcl {
 
     pub(crate) fn verify_recovery_volume(
         &self,
-        directory: &super::journal_dir::TrustedJournalDir,
+        directory: &super::journal::TrustedJournalDir,
     ) -> io::Result<()> {
         for change in &self.changes {
             if change.target.expected.volume_serial != directory.volume_serial()

@@ -763,18 +763,11 @@ fn capture(
                 return Ok(captured.take_local());
             }
             let requested = n.min(limit.saturating_sub(delivered));
-            let mut remaining = budget.load(Ordering::Acquire);
-            loop {
-                match budget.compare_exchange_weak(
-                    remaining,
-                    remaining.saturating_sub(requested),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => remaining = current,
-                }
-            }
+            let remaining = budget
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    Some(remaining.saturating_sub(requested))
+                })
+                .expect("output budget update always succeeds");
             let keep = remaining.min(requested);
             if keep < n {
                 exceeded.store(true, Ordering::Release);
@@ -946,7 +939,7 @@ impl PreparedTask for Prepared {
                 }
             }
             if console.as_ref().is_some_and(|console| {
-                console.input_stopped() || (control.started_pid().is_some() && stdout.is_finished())
+                console.is_finished() || (control.started_pid().is_some() && stdout.is_finished())
             }) {
                 break TerminationReason::RuntimeError {
                     message: "MXC terminal relay stopped before workload exit".into(),
@@ -959,7 +952,9 @@ impl PreparedTask for Prepared {
         drop(job);
         // Reap the workload before closing ConPTY, and let the reader drain
         // while ClosePseudoConsole runs on older Windows.
-        let console_closed = console.map_or(Ok(()), |console| console.close(&stdout));
+        let console_closed = console.map_or(Ok(()), |console| {
+            crate::terminal::wait_for_console_close(console.stop()?, Some(&stdout))
+        });
         let [out_incomplete, err_incomplete] = if drained.is_err() || console_closed.is_err() {
             drain_after_failure([Some(&stdout), stderr.as_ref()], Duration::from_millis(200))
         } else {

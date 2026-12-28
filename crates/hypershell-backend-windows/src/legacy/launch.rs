@@ -2,12 +2,16 @@
 //! A trusted caller owns the token, the named private desktop, the job and
 //! the pipe ends; policy compilation and provisioning are deliberately absent.
 
-use crate::process::{exit_status, wait_process, AttributeList};
+use super::access::SecurityDescriptor;
+use crate::{
+    path::wide,
+    process::{check, exit_status, wait_process, AttributeList},
+};
+use hypershell_core::policy::PolicySnapshot;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
-    mem::{size_of, size_of_val},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
@@ -25,17 +29,18 @@ use windows_sys::Win32::{
     System::{
         Console::HPCON,
         JobObjects::{
-            IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
-        Pipes::CreatePipe,
+        StationsAndDesktops::{
+            CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+            GetProcessWindowStation, SetProcessWindowStation, HDESK, HWINSTA,
+        },
         Threading::{
             CreateProcessAsUserW, GetCurrentProcess, QueryFullProcessImageNameW, ResumeThread,
             TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
             EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
         },
     },
 };
@@ -77,6 +82,66 @@ pub(crate) fn private_environment(
             .map(|&key| (key.into(), private.clone())),
     );
     Ok(values)
+}
+
+fn same_private_root(value: &OsStr, scratch: &Path, scratch_root: &Path) -> bool {
+    let path = Path::new(value);
+    path == scratch
+        || path == scratch_root
+        || super::file_plan::same_local_path(path, scratch).unwrap_or(false)
+        || super::file_plan::same_local_path(path, scratch_root).unwrap_or(false)
+}
+
+pub(super) fn merge_profile_environment(
+    values: &mut Vec<(OsString, OsString)>,
+    snapshot: &PolicySnapshot,
+    scratch: &Path,
+) -> io::Result<()> {
+    let denied = |reason| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+    let Some(task) = snapshot.task_policy() else {
+        return Ok(());
+    };
+    for (key, value) in &task.environment {
+        let previous = values
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key));
+        if previous
+            .as_ref()
+            .is_some_and(|(_, current)| current == value)
+        {
+            continue;
+        }
+        if PRIVATE_DIRECTORIES
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+        {
+            // The compiler binds SANDBOX_TMP to the root. The launch has a
+            // separate private child unless the profile selects workspace state.
+            let path = Path::new(value);
+            if same_private_root(value, scratch, snapshot.job_scratch_root()) {
+                continue;
+            }
+            if !super::file_plan::local_path_within(path, snapshot.workspace_root())? {
+                return Err(denied(
+                    "Legacy directory override requires a workspace-local path",
+                ));
+            }
+            if let Some((_, current)) = previous {
+                *current = environment_path(path)?;
+            }
+        } else if key.eq_ignore_ascii_case("SYSTEMROOT") {
+            return Err(denied(
+                "Legacy profile environment conflicts with a reserved system key",
+            ));
+        } else if previous.is_some() {
+            return Err(denied(
+                "Legacy profile environment repeats an application key with a different value",
+            ));
+        } else {
+            values.push((key.clone(), value.clone()));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn add_command_environment(
@@ -174,6 +239,79 @@ pub(crate) fn environment_path(path: &Path) -> io::Result<OsString> {
     Ok(OsString::from_wide(&validated[start..validated.len() - 1]))
 }
 
+static DESKTOP_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) struct Desktop {
+    pub(super) selector: String,
+    desktop: HDESK,
+    station: HWINSTA,
+}
+
+impl Desktop {
+    pub(super) fn create(logon: &str, cap: [u32; 4]) -> io::Result<Self> {
+        let _station_change = DESKTOP_CREATION
+            .lock()
+            .map_err(|_| io::Error::other("Legacy desktop lock poisoned"))?;
+        let [a, b, c, d] = cap;
+        let capability = format!("S-1-9-{a}-{b}-{c}-{d}");
+        let label = format!("HyperShellTrial-{a}-{b}-{c}-{d}");
+        let selector = format!(r"{label}\Task");
+        let descriptor = SecurityDescriptor::from_sddl(&format!(
+            "O:SYD:P(A;;GA;;;SY)(A;;GA;;;{logon})(A;;GA;;;{capability})"
+        ))?;
+        let attrs = descriptor.noninheritable_attributes();
+        // SAFETY: fixed station/desktop, copied local descriptors, noninheritable
+        // handles. Desktop creation holds the process window station lock.
+        unsafe {
+            let previous = GetProcessWindowStation();
+            if previous.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let station = CreateWindowStationW(wide(&label).as_ptr(), 0, 0x1000_0000, &attrs);
+            if station.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if SetProcessWindowStation(station) == 0 {
+                let error = io::Error::last_os_error();
+                CloseWindowStation(station);
+                return Err(error);
+            }
+            let desktop = CreateDesktopW(
+                wide("Task").as_ptr(),
+                null(),
+                null(),
+                0,
+                0x1000_0000,
+                &attrs,
+            );
+            let error = desktop.is_null().then(io::Error::last_os_error);
+            if SetProcessWindowStation(previous) == 0 {
+                std::process::abort();
+            }
+            if let Some(error) = error {
+                CloseWindowStation(station);
+                return Err(error);
+            }
+            Ok(Self {
+                selector,
+                desktop,
+                station,
+            })
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        let _station_change = DESKTOP_CREATION
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe {
+            CloseDesktop(self.desktop);
+            CloseWindowStation(self.station);
+        }
+    }
+}
+
 pub(crate) struct StdioPipes<'a> {
     pub stdin: BorrowedHandle<'a>,
     pub stdout: BorrowedHandle<'a>,
@@ -198,14 +336,14 @@ pub(crate) struct HostStdio {
 
 impl WorkloadPipes {
     pub(crate) fn new() -> io::Result<Self> {
-        let (input, stdin) = anonymous_pipe()?;
-        let (stdout, output) = anonymous_pipe()?;
-        let (stderr, errors) = anonymous_pipe()?;
+        let (input, stdin) = io::pipe()?;
+        let (stdout, output) = io::pipe()?;
+        let (stderr, errors) = io::pipe()?;
         Ok(Self {
             host: HostStdio {
-                stdin,
-                stdout,
-                stderr,
+                stdin: File::from(OwnedHandle::from(stdin)),
+                stdout: File::from(OwnedHandle::from(stdout)),
+                stderr: File::from(OwnedHandle::from(stderr)),
             },
             input: duplicate_for_child(input.as_handle())?,
             output: duplicate_for_child(output.as_handle())?,
@@ -226,26 +364,13 @@ impl WorkloadPipes {
     }
 }
 
-fn anonymous_pipe() -> io::Result<(File, File)> {
-    let mut reader = null_mut();
-    let mut writer = null_mut();
-    // SAFETY: both output slots are live. Null security attributes make both
-    // ends non-inheritable; only explicit duplicates go into the launch list.
-    unsafe {
-        if CreatePipe(&mut reader, &mut writer, null(), 0) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((File::from_raw_handle(reader), File::from_raw_handle(writer)))
-    }
-}
-
 fn duplicate_for_child(source: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
     let mut child_end = null_mut();
     // SAFETY: living handles in the same trusted process, and one valid
     // writable output. Launch uses only these explicit inheritable copies.
     unsafe {
         let this = GetCurrentProcess();
-        if DuplicateHandle(
+        check(DuplicateHandle(
             this,
             source.as_raw_handle(),
             this,
@@ -253,10 +378,7 @@ fn duplicate_for_child(source: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
             0,
             1,
             DUPLICATE_SAME_ACCESS,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        ))?;
         Ok(OwnedHandle::from_raw_handle(child_end))
     }
 }
@@ -340,9 +462,7 @@ fn start_with_stdio(
             let raw = handle.as_raw_handle();
             let mut flags = 0;
             // SAFETY: caller owns each live pipe handle for the duration of the call.
-            if unsafe { GetHandleInformation(raw, &mut flags) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            check(unsafe { GetHandleInformation(raw, &mut flags) })?;
             // SAFETY: raw was just validated by GetHandleInformation.
             if flags & HANDLE_FLAG_INHERIT == 0 || unsafe { GetFileType(raw) } != FILE_TYPE_PIPE {
                 return Err(invalid("legacy stdio requires inheritable pipe handles"));
@@ -360,26 +480,13 @@ fn start_with_stdio(
     // process creation and list destruction. A pseudoconsole is passed by value.
     unsafe {
         if let Some(console) = console {
-            attributes.update(
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                console as *const _,
-                size_of::<HPCON>(),
-            )?;
+            attributes.pseudoconsole(console)?;
         } else {
-            attributes.update(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                allowed.as_ptr().cast(),
-                size_of_val(allowed.as_slice()),
-            )?;
+            attributes.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allowed.as_slice())?;
         }
-        attributes.update(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            jobs.as_ptr().cast(),
-            size_of_val(&jobs),
-        )?;
+        attributes.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
     }
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    let mut startup = attributes.startup_info();
     startup.StartupInfo.lpDesktop = desktop.as_ptr().cast_mut();
     if let Some(pipes) = pipes {
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -387,7 +494,6 @@ fn start_with_stdio(
         startup.StartupInfo.hStdOutput = pipes.stdout.as_raw_handle();
         startup.StartupInfo.hStdError = pipes.stderr.as_raw_handle();
     }
-    startup.lpAttributeList = attributes.as_mut_ptr();
 
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: caller owns token/job/stdio handles, the UTF-16 buffers remain
@@ -432,11 +538,9 @@ fn start_with_stdio(
         }
         let mut enrolled = 0;
         // SAFETY: both handles are live, and enrolled is a writable BOOL.
-        if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut enrolled) }
-            == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        check(unsafe {
+            IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut enrolled)
+        })?;
         if enrolled == 0 {
             return Err(io::Error::other(
                 "Windows did not enroll the suspended process in its Legacy Job",
@@ -469,12 +573,9 @@ fn verify_suspended_image(process: BorrowedHandle<'_>, expected: &Path) -> io::R
     let mut buffer = vec![0u16; 32768];
     let mut size = buffer.len() as u32;
     // SAFETY: process is the suspended child handle; buffer is writable.
-    if unsafe {
+    check(unsafe {
         QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     let actual = PathBuf::from(OsString::from_wide(&buffer[..size as usize]));
     if !super::file_plan::same_local_path(&actual, expected)? {
         return Err(io::Error::new(
@@ -495,20 +596,7 @@ fn owned_handle(handle: HANDLE) -> Option<OwnedHandle> {
 }
 
 fn validate_job(job: BorrowedHandle<'_>) -> io::Result<()> {
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // SAFETY: caller owns the Job and the output buffer matches its class.
-    if unsafe {
-        QueryInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of_val(&limits) as u32,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let limits = crate::job::extended_limits(job)?;
     let flags = limits.BasicLimitInformation.LimitFlags;
     if flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0
         || flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
@@ -553,12 +641,8 @@ fn text(value: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 fn local_path(path: &Path) -> io::Result<Vec<u16>> {
-    let mut parts = path.components();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Prefix(prefix)), Some(Component::RootDir))
-            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
-        _ => return Err(invalid("legacy launch requires absolute local paths")),
-    }
+    let (_, _, parts) = crate::path::disk_root(path)
+        .ok_or_else(|| invalid("legacy launch requires absolute local paths"))?;
     for part in parts {
         let Component::Normal(value) = part else {
             return Err(invalid("unsupported component in legacy launch path"));

@@ -202,44 +202,65 @@ pub(crate) fn create_console(
 
 pub(crate) type Relay = thread::JoinHandle<io::Result<()>>;
 
-pub(crate) fn spawn_input_relay(
-    mut writer: io::PipeWriter,
-    console: HPCON,
-    receiver: mpsc::Receiver<Vec<u8>>,
+pub(crate) struct ConsoleInput {
+    relay: Relay,
     stop: Arc<AtomicBool>,
-) -> Relay {
-    thread::spawn(move || {
-        while !stop.load(Ordering::Acquire) {
-            match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(frame) if !stop.load(Ordering::Acquire) => {
-                    write_frame(&mut writer, console, &frame)?;
-                }
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
-        Ok(())
-    })
+    console: HPCON,
 }
 
-// The relay may be blocked in a synchronous pipe operation. Never wait
-// indefinitely or close the console while a resize can still reference it.
-pub(crate) fn stop_relay(relay: Relay, stop: &AtomicBool) -> io::Result<()> {
-    stop.store(true, Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !relay.is_finished() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("terminal input relay did not stop"));
+impl ConsoleInput {
+    pub(crate) fn spawn(
+        mut writer: io::PipeWriter,
+        console: HPCON,
+        receiver: mpsc::Receiver<Vec<u8>>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let relay = thread::spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                match receiver.recv_timeout(Duration::from_millis(25)) {
+                    Ok(frame) if !stopping.load(Ordering::Acquire) => {
+                        write_frame(&mut writer, console, &frame)?;
+                    }
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            Ok(())
+        });
+        Self {
+            relay,
+            stop,
+            console,
         }
-        unsafe {
-            windows_sys::Win32::System::IO::CancelSynchronousIo(relay.as_raw_handle());
-        }
-        thread::sleep(Duration::from_millis(5));
     }
-    // Pipe cancellation and EOF during teardown are normal. The running loop
-    // separately detects unexpected relay completion before the child exits.
-    let _ = relay.join();
-    Ok(())
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.relay.is_finished()
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    // Never close the console while a resize can still reference it.
+    pub(crate) fn stop(self) -> io::Result<HPCON> {
+        self.request_stop();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !self.relay.is_finished() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("terminal input relay did not stop"));
+            }
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(self.relay.as_raw_handle());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Cancellation and EOF are normal during teardown. Callers check for
+        // unexpected relay completion while the workload is still running.
+        let _ = self.relay.join();
+        Ok(self.console)
+    }
 }
 
 // Keep an active reader while ClosePseudoConsole runs on older Windows.

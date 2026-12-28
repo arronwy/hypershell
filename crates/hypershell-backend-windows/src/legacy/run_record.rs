@@ -2,9 +2,9 @@
 //! to one run. Diagnostic paths never authorize recovery.
 use super::{
     acl::{AclMode, AclUndoEntry, FileIdentity, ACL_BATCH, MAX_TARGETS},
-    journal::{FenceRecord, MAX_RECORD_BYTES},
-    journal_dir::{verify_record_security, TrustedJournalDir},
-    journal_io::{self, JournalOpen},
+    identity,
+    journal::{self, verify_record_security, JournalOpen, TrustedJournalDir},
+    network::RetainedFenceKeys,
 };
 use std::{
     collections::HashSet,
@@ -15,6 +15,72 @@ use std::{
     path::Path,
     ptr::null,
 };
+
+const MAX_RECORD_BYTES: u64 = 384;
+const FENCE_MAGIC: &str = "hypershell-legacy-lease-v1";
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct FenceRecord {
+    pub(crate) lease_id: u128,
+    pub(crate) account: String,
+    pub(crate) sid: String,
+    pub(crate) keys: [u128; 5],
+}
+
+fn fence_word(text: &str) -> io::Result<u128> {
+    if text.len() != 32
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid("invalid Legacy journal key"));
+    }
+    u128::from_str_radix(text, 16).map_err(|_| invalid("invalid Legacy journal key"))
+}
+
+impl FenceRecord {
+    pub(crate) fn encode(&self) -> io::Result<String> {
+        identity::validate_binding(&self.account, &self.sid)?;
+        RetainedFenceKeys::from_journal_words(self.keys)?;
+        if self.lease_id == 0 || self.lease_id != self.keys[0] {
+            return Err(invalid("Legacy lease ID must match the WFP sublayer key"));
+        }
+        let [a, b, c, d, e] = self.keys;
+        Ok(format!(
+            "{FENCE_MAGIC}\n{:032x}\n{}\n{}\n{a:032x}\n{b:032x}\n{c:032x}\n{d:032x}\n{e:032x}\n",
+            self.lease_id, self.account, self.sid
+        ))
+    }
+
+    pub(crate) fn decode(input: &[u8], expected_id: u128) -> io::Result<Self> {
+        let text =
+            std::str::from_utf8(input).map_err(|_| invalid("Legacy journal is not UTF-8"))?;
+        let fields: Vec<_> = text.split('\n').collect();
+        let [magic, id, account, sid, a, b, c, d, e, ""] = fields.as_slice() else {
+            return Err(invalid("invalid Legacy journal framing"));
+        };
+        let id = fence_word(id)?;
+        if *magic != FENCE_MAGIC || id != expected_id || id == 0 {
+            return Err(invalid("Legacy journal header or lease ID mismatch"));
+        }
+        let record = Self {
+            lease_id: id,
+            account: account.to_string(),
+            sid: sid.to_string(),
+            keys: [
+                fence_word(a)?,
+                fence_word(b)?,
+                fence_word(c)?,
+                fence_word(d)?,
+                fence_word(e)?,
+            ],
+        };
+        if record.encode()?.as_bytes() != input {
+            return Err(invalid("noncanonical Legacy journal record"));
+        }
+        Ok(record)
+    }
+}
 
 const MAGIC_V3: &[u8; 8] = b"HSLRUN3\0";
 const SEGMENT_MAGIC: &[u8; 8] = b"HSLACL1\0";
@@ -266,8 +332,8 @@ impl<'a> TrustedRunJournal<'a> {
             .ok_or_else(|| invalid("missing or invalid Legacy recovery manifest"))?;
         let segments =
             u16::try_from(names.len() - 1).map_err(|_| invalid("too many recovery segments"))?;
-        if !names.contains(&journal_io::run_record_name(lease))
-            || !(0..segments).all(|i| names.contains(&journal_io::run_segment_name(lease, i)))
+        if !names.contains(&journal::run_record_name(lease))
+            || !(0..segments).all(|i| names.contains(&journal::run_segment_name(lease, i)))
         {
             return Err(invalid("mismatched Legacy recovery records"));
         }
@@ -304,9 +370,7 @@ impl<'a> TrustedRunJournal<'a> {
     }
 
     fn open(&self, lease: u128, mode: JournalOpen) -> io::Result<File> {
-        let file = journal_io::open_run_record(self.0.as_handle(), lease, mode)?;
-        verify_record_security(&file)?;
-        Ok(file)
+        journal::open_run_record(self.0.as_handle(), lease, mode)
     }
 
     pub(crate) fn write_before_install(&self, record: &RunRecord) -> io::Result<()> {
@@ -316,7 +380,7 @@ impl<'a> TrustedRunJournal<'a> {
         file.sync_all()?;
         for index in 0..record.segment_count()? {
             let bytes = record.encode_segment(index)?;
-            let mut segment = journal_io::open_run_segment(
+            let mut segment = journal::open_run_segment(
                 self.0.as_handle(),
                 record.fence.lease_id,
                 index,
@@ -336,7 +400,7 @@ impl<'a> TrustedRunJournal<'a> {
             .read_to_end(&mut manifest)?;
         RunRecord::decode(&manifest, lease, |index| {
             let file =
-                journal_io::open_run_segment(self.0.as_handle(), lease, index, JournalOpen::Read)?;
+                journal::open_run_segment(self.0.as_handle(), lease, index, JournalOpen::Read)?;
             verify_record_security(&file)?;
             let mut data = Vec::new();
             file.take((MAX_SEGMENT_BYTES + 1) as u64)
@@ -392,6 +456,18 @@ impl<'a> TrustedRunJournal<'a> {
         )
     }
 
+    /// Complete recovery only after the workload is reaped (or never started).
+    /// Keep the durable journal until both the ACLs and the fence are restored.
+    pub(crate) fn cleanup_after_reap(
+        &self,
+        record: &RunRecord,
+        retire_fence: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.restore_files_after_reap(record)?;
+        retire_fence()?;
+        self.remove_after_cleanup(record)
+    }
+
     pub(crate) fn remove_after_cleanup(&self, record: &RunRecord) -> io::Result<()> {
         let lease = record.fence.lease_id;
         let observed = self.read(lease)?;
@@ -399,22 +475,17 @@ impl<'a> TrustedRunJournal<'a> {
             return Err(invalid("refusing to delete a different run record"));
         }
         for index in 0..record.segment_count()? {
-            match journal_io::open_run_segment(
-                self.0.as_handle(),
-                lease,
-                index,
-                JournalOpen::Retire,
-            ) {
+            match journal::open_run_segment(self.0.as_handle(), lease, index, JournalOpen::Retire) {
                 Ok(file) => {
                     verify_record_security(&file)?;
-                    journal_io::retire_record(file)?;
+                    journal::retire_record(file)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
         let file = self.open(lease, JournalOpen::Retire)?;
-        journal_io::retire_record(file)
+        journal::retire_record(file)
     }
 }
 
@@ -742,5 +813,41 @@ mod tests {
         assert!(RunRecord::decode(&manifest, 1, |_| Ok(segment.clone())).is_err());
         record.files[0].replacement[2] = 8;
         assert!(record.encode_manifest().is_err());
+    }
+
+    fn sample_fence() -> FenceRecord {
+        FenceRecord {
+            lease_id: 0x1234,
+            account: "hsqual-test".into(),
+            sid: "S-1-5-21-11-12-13-1001".into(),
+            keys: [0x1234, 2, 3, 4, 5],
+        }
+    }
+
+    #[test]
+    fn journal_rejects_incomplete_or_substituted_records() {
+        let record = sample_fence();
+        let bytes = record.encode().unwrap();
+        assert_eq!(
+            FenceRecord::decode(bytes.as_bytes(), record.lease_id).unwrap(),
+            record
+        );
+        assert!(FenceRecord::decode(bytes.as_bytes(), 99).is_err());
+        assert!(
+            FenceRecord::decode(&bytes.as_bytes()[..bytes.len() - 1], record.lease_id).is_err()
+        );
+        let mut duplicate = sample_fence();
+        duplicate.keys = [record.lease_id, 2, 3, 4, 4];
+        assert!(duplicate.encode().is_err());
+        let mut substituted = sample_fence();
+        substituted.keys[0] = 6;
+        assert!(substituted.encode().is_err());
+        let tampered = record.encode().unwrap().replacen(
+            &format!("\n{:032x}\n{:032x}\n", record.keys[0], record.keys[1]),
+            &format!("\n{:032x}\n{:032x}\n", 6, record.keys[1]),
+            1,
+        );
+        assert_ne!(tampered.as_bytes(), bytes.as_bytes());
+        assert!(FenceRecord::decode(tampered.as_bytes(), record.lease_id).is_err());
     }
 }

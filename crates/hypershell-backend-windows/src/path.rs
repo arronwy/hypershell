@@ -2,8 +2,45 @@ use hypershell_core::execution::ExecutionError;
 use std::{
     ffi::OsStr,
     io,
-    path::{Component, Path, Prefix},
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, Prefix, PrefixComponent},
 };
+
+pub(crate) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub(crate) fn disk_root<'a>(
+    path: &'a Path,
+) -> Option<(u8, PrefixComponent<'a>, std::path::Components<'a>)> {
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let drive = disk_letter(prefix.kind())?;
+    (parts.next() == Some(Component::RootDir)).then_some((drive, prefix, parts))
+}
+
+pub(crate) fn disk_letter(prefix: Prefix<'_>) -> Option<u8> {
+    match prefix {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+pub(crate) fn ordinal_eq(left: &[u16], right: &[u16]) -> bool {
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    // SAFETY: both buffers remain live for the call and path lengths fit in i32.
+    unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            1,
+        ) == CSTR_EQUAL
+    }
+}
 
 pub(crate) fn text(value: &OsStr) -> Result<String, ExecutionError> {
     value
@@ -28,17 +65,8 @@ pub(crate) fn windows_path(
 ) -> Result<String, ExecutionError> {
     let rejected =
         || ExecutionError::Unsupported(format!("{field} requires a local Windows drive path"));
-    let mut parts = path.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return Err(rejected());
-    };
-    let drive = match prefix.kind() {
-        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-        _ => return Err(rejected()),
-    };
-    if parts.next() != Some(Component::RootDir)
-        || (!allow_root && parts.as_path().as_os_str().is_empty())
-    {
+    let (drive, _, parts) = disk_root(path).ok_or_else(rejected)?;
+    if !allow_root && parts.as_path().as_os_str().is_empty() {
         return Err(rejected());
     }
     let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];

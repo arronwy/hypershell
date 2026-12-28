@@ -1,41 +1,33 @@
 //! Disposable worker paths under exact handles. A flushed marker blocks
 //! further admissions after an interrupted transaction; never sweep by name.
 use super::{
-    acl::FileIdentity,
-    journal_dir::{verify_record_security, TrustedJournalDir},
-    journal_io::{open_namespace_record, retire_record, JournalOpen},
+    access::SecurityDescriptor,
+    acl::{has_creation_descriptor, FileIdentity},
+    journal::{
+        file_information, open_namespace_record, open_relative, retire_record,
+        verify_record_security, JournalOpen, RelativeOpen, TrustedJournalDir,
+    },
 };
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Write},
-    mem::{size_of, size_of_val},
+    mem::size_of_val,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::{
-    Wdk::{
-        Foundation::OBJECT_ATTRIBUTES,
-        Storage::FileSystem::{
-            FileNamesInformation, NtCreateFile, NtQueryDirectoryFile, FILE_CREATE,
-            FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-        },
+    Wdk::Storage::FileSystem::{
+        FileNamesInformation, NtQueryDirectoryFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN,
     },
     Win32::{
-        Foundation::{
-            LocalFree, RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-            STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, UNICODE_STRING,
-        },
-        Security::Authorization::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-        },
+        Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE},
         Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
             FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
@@ -84,8 +76,8 @@ impl Namespace {
             ));
         }
         let header = RecoveryHeader {
-            boot: super::boot::current()?,
-            stamp: super::boot::random_marker()?,
+            boot: super::installation::current_boot()?,
+            stamp: super::identity::random_marker()?,
             workspace: checked_text(workspace_path)?,
             workspace_serial: workspace_id.volume_serial,
             workspace_file: workspace_id.file_index,
@@ -419,7 +411,7 @@ pub(crate) fn recover(
     let mut pinned = Vec::new();
     for (leaf, (_, parent, slot, id)) in targets {
         let is_scratch = slot == MAX_RESERVED;
-        match relative(parent, OsStr::new(leaf), null_mut(), false) {
+        match relative(parent, OsStr::new(leaf), None) {
             Ok(file) => {
                 let actual = FileIdentity::inspect(&file)?;
                 if !actual.directory
@@ -431,17 +423,13 @@ pub(crate) fn recover(
                     ));
                 }
                 if !is_scratch || id.is_none() {
-                    let sddl = header.directory_sddl(slot, Some(worker));
-                    with_descriptor(&sddl, |descriptor| {
-                        // SAFETY: with_descriptor owns the native descriptor.
-                        if unsafe { super::acl::has_creation_descriptor(&file, descriptor) }? {
-                            Ok(())
-                        } else {
-                            Err(io::Error::other(
-                                "Legacy recovery directory creation stamp differs",
-                            ))
-                        }
-                    })?;
+                    let descriptor =
+                        SecurityDescriptor::from_sddl(&header.directory_sddl(slot, Some(worker)))?;
+                    if !has_creation_descriptor(&file, &descriptor)? {
+                        return Err(io::Error::other(
+                            "Legacy recovery directory creation stamp differs",
+                        ));
+                    }
                 }
                 // No recursion without a receipt: the worker cannot have
                 // started before all receipts were flushed. Delete only empty.
@@ -543,96 +531,32 @@ fn record_created(
 }
 
 fn create_protected(parent: BorrowedHandle<'_>, name: &OsStr, sddl: &str) -> io::Result<File> {
-    with_descriptor(sddl, |sd| relative(parent, name, sd, true))
-}
-
-fn with_descriptor<T>(
-    sddl: &str,
-    apply: impl FnOnce(*mut core::ffi::c_void) -> io::Result<T>,
-) -> io::Result<T> {
-    let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
-    let mut sd = null_mut();
-    // SAFETY: bounded NUL-terminated descriptor and live out pointer.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let result = apply(sd);
-    unsafe {
-        LocalFree(sd);
-    }
-    result
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+    relative(parent, name, Some(&descriptor))
 }
 
 fn relative(
     parent: BorrowedHandle<'_>,
     name: &OsStr,
-    descriptor: *mut core::ffi::c_void,
-    create: bool,
+    security: Option<&SecurityDescriptor>,
 ) -> io::Result<File> {
-    let mut wide: Vec<u16> = name.encode_wide().collect();
-    if wide.is_empty()
-        || wide.len() > 255
-        || wide == [46]
-        || wide == [46, 46]
-        || wide.iter().any(|c| matches!(c, 0 | 0x2f | 0x3a | 0x5c))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid relative Legacy namespace leaf",
-        ));
-    }
-    let length = (wide.len() * 2) as u16;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: wide.as_mut_ptr(),
+    let (disposition, kind) = if security.is_some() {
+        (FILE_CREATE, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_OPEN, 0)
     };
-    let attrs = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: descriptor.cast(),
-        ..Default::default()
-    };
-    let mut raw = null_mut();
-    let mut status = IO_STATUS_BLOCK::default();
-    // SAFETY: live parent handle, local one-component relative no-follow,
-    // live outputs. Never opens an alias following a workload's reparse.
-    let code = unsafe {
-        NtCreateFile(
-            &mut raw,
-            DELETE | READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            &attrs,
-            &mut status,
-            null(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            if create { FILE_CREATE } else { FILE_OPEN },
-            FILE_OPEN_REPARSE_POINT
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | if create { FILE_DIRECTORY_FILE } else { 0 },
-            null(),
-            0,
-        )
-    };
-    if code < 0 {
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(code) } as i32,
-        ));
-    }
-    if raw.is_null() {
-        return Err(io::Error::other("Legacy namespace returned no handle"));
-    }
-    Ok(unsafe { File::from_raw_handle(raw) })
+    open_relative(
+        parent,
+        name.encode_wide().collect(),
+        RelativeOpen {
+            access: DELETE | READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            sharing: FILE_SHARE_READ | FILE_SHARE_WRITE,
+            disposition,
+            kind,
+            security,
+            attributes: 0,
+        },
+    )
 }
 
 fn scratch_entries(root: &File, left: &mut usize) -> io::Result<Vec<OsString>> {
@@ -701,12 +625,8 @@ fn remove_descendants(root: &File, depth: usize, left: &mut usize) -> io::Result
         return Err(io::Error::other("Legacy scratch depth exceeded"));
     }
     for name in scratch_entries(root, left)? {
-        let file = relative(root.as_handle(), &name, null_mut(), false)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the non-following child handle and output buffer are live.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let file = relative(root.as_handle(), &name, None)?;
+        let info = file_information(&file)?;
         if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
             == FILE_ATTRIBUTE_DIRECTORY
         {
@@ -757,7 +677,7 @@ mod tests {
                 .read(true)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(&root)?;
-            let open = |name| relative(parent.as_handle(), OsStr::new(name), null_mut(), false);
+            let open = |name| relative(parent.as_handle(), OsStr::new(name), None);
             assert!(retire_record(open("reserved")?).is_err());
             assert_eq!(fs::read(reserved.join("keep.txt"))?, b"reserved");
             retire_scratch(open("scratch")?)?;
@@ -774,7 +694,7 @@ mod tests {
     fn stamped_directory_is_recognized_before_receipt() -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-        crate::legacy::account_secret::require_system()?;
+        crate::legacy::identity::require_system()?;
         let root = std::env::temp_dir().join(format!(
             "hypershell-directory-stamp-test-{}",
             std::process::id()
@@ -797,16 +717,14 @@ mod tests {
                 readable_reservations: true,
             };
             let check = |file: &File, sddl: &str| {
-                with_descriptor(sddl, |sd| {
-                    // SAFETY: with_descriptor owns the descriptor.
-                    unsafe { crate::legacy::acl::has_creation_descriptor(file, sd) }
-                })
+                let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+                has_creation_descriptor(file, &descriptor)
             };
             for (slot, worker) in [(0, None), (3, Some("S-1-5-32-545"))] {
                 let sddl = header.directory_sddl(slot, worker);
                 let target = OsStr::new("target");
                 drop(create_protected(parent.as_handle(), target, &sddl)?);
-                let file = relative(parent.as_handle(), target, null_mut(), false)?;
+                let file = relative(parent.as_handle(), target, None)?;
                 let matched = check(&file, &sddl)?;
                 let wrong_slot = check(&file, &header.directory_sddl(slot + 1, worker))?;
                 header.stamp = [3; 16];

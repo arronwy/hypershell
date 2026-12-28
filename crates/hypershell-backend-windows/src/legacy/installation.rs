@@ -1,15 +1,15 @@
-//! Trust bootstrap for the local service. No credentials or launch verbs.
+//! Trust bootstrap for the local service and LocalSystem-only installer.
+//! Neither the provisioning entry point nor its credential stream is available over IPC.
 use super::{
     acl::PlannedAcl,
     identity,
-    journal_dir::{verify_record_security, JournalDirId, TrustedJournalDir},
-    journal_io::{open_installation_record, JournalOpen},
+    journal::{open_installation_record, JournalDirId, JournalOpen, TrustedJournalDir},
     run_guard::LegacyRunLease,
     run_record::TrustedRunJournal,
     token,
 };
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Write},
     os::windows::{
@@ -17,12 +17,20 @@ use std::{
         io::{AsHandle, BorrowedHandle},
     },
     path::{Path, PathBuf},
-    ptr::{null_mut, NonNull},
+    ptr::{null, null_mut, NonNull},
 };
 use windows_sys::{
-    core::GUID,
+    core::{w, GUID},
     Win32::{
-        System::Com::CoTaskMemFree,
+        System::{
+            Com::CoTaskMemFree,
+            Registry::{
+                RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY,
+                HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
+                REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY, REG_OPTION_VOLATILE,
+                RRF_RT_REG_BINARY,
+            },
+        },
         UI::Shell::{
             FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT_PATH,
         },
@@ -151,16 +159,10 @@ impl InstallRecord {
     pub(crate) fn persist(&self, root: &TrustedJournalDir) -> io::Result<()> {
         let content = self.encode()?;
         let mut file = open_installation_record(root.as_handle(), JournalOpen::CreateNew)?;
-        verify_record_security(&file)?;
         file.write_all(&content)?;
         file.sync_all()?;
         drop(file);
-        let mut reopened = open_installation_record(root.as_handle(), JournalOpen::Read)?;
-        verify_record_security(&reopened)?;
-        let mut observed = Vec::new();
-        (&mut reopened)
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut observed)?;
+        let (_reopened, observed) = read_pinned_binding(root)?;
         if observed != content {
             return Err(invalid("installation binding changed after persist"));
         }
@@ -168,21 +170,25 @@ impl InstallRecord {
     }
 }
 
+fn read_pinned_binding(root: &TrustedJournalDir) -> io::Result<(File, Vec<u8>)> {
+    let mut file = open_installation_record(root.as_handle(), JournalOpen::Read)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((file, bytes))
+}
+
 pub(crate) struct InstalledController {
     _root: TrustedJournalDir,
     _exclusive_binding: File,
     records: TrustedJournalDir,
     record_path: PathBuf,
-    worker: String,
-    worker_sid: String,
+    binding: InstallRecord,
     caller: [u8; 28],
-    caller_text: String,
-    installation_id: String,
 }
 
 impl InstalledController {
     pub(crate) fn open() -> io::Result<Self> {
-        Self::open_at(&program_data()?.join("HyperShell").join("Legacy"))
+        Self::open_at(&installation_path()?)
     }
 
     #[cfg(test)]
@@ -194,10 +200,7 @@ impl InstalledController {
         let root = TrustedJournalDir::open_installation_root(path)?;
         // Anchored open denies all sharing; the live handle is an interprocess
         // admission lock as well as keeping the verified install record pinned.
-        let mut file = open_installation_record(root.as_handle(), JournalOpen::Read)?;
-        verify_record_security(&file)?;
-        let mut bytes = Vec::new();
-        (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let (file, bytes) = read_pinned_binding(&root)?;
         let binding = InstallRecord::decode(&bytes)?;
         let record_path = path.join("runs");
         let records = TrustedJournalDir::open(&record_path, binding.runs)?;
@@ -207,11 +210,8 @@ impl InstalledController {
             _exclusive_binding: file,
             records,
             record_path,
-            worker: binding.account,
-            worker_sid: binding.account_sid,
             caller: identity::pinned_sid(&binding.caller_sid)?,
-            caller_text: binding.caller_sid,
-            installation_id: binding.installation_id,
+            binding,
         })
     }
 
@@ -231,7 +231,11 @@ impl InstalledController {
                 "Legacy has an outstanding run requiring recovery",
             ));
         }
-        Ok((&self.records, &self.worker, &self.worker_sid))
+        Ok((
+            &self.records,
+            &self.binding.account,
+            &self.binding.account_sid,
+        ))
     }
     pub(crate) fn verify_status_peer(
         &self,
@@ -241,11 +245,11 @@ impl InstalledController {
     }
 
     pub(crate) fn local_endpoint(&self) -> io::Result<super::local_pipe::LocalPipe> {
-        super::local_pipe::LocalPipe::listen(&self.caller_text)
+        super::local_pipe::LocalPipe::listen(&self.binding.caller_sid)
     }
 
     pub(crate) fn local_worker_endpoint(&self) -> io::Result<super::local_pipe::LocalPipe> {
-        super::local_pipe::LocalPipe::listen_worker(&self.caller_text)
+        super::local_pipe::LocalPipe::listen_worker(&self.binding.caller_sid)
     }
 
     pub(crate) fn install_root(&self) -> &TrustedJournalDir {
@@ -264,7 +268,7 @@ impl InstalledController {
         if !self.run_journal_empty()? {
             return Ok(false);
         }
-        match super::journal_io::open_namespace_record(self._root.as_handle(), JournalOpen::Read) {
+        match super::journal::open_namespace_record(self._root.as_handle(), JournalOpen::Read) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
             Ok(_) => Ok(false),
             Err(error) => Err(error),
@@ -275,7 +279,7 @@ impl InstalledController {
         if self.cleanup_clear()? {
             return Ok(true);
         }
-        super::namespace::from_earlier_boot(&self._root, super::boot::current()?)
+        super::namespace::from_earlier_boot(&self._root, current_boot()?)
     }
 
     pub(crate) fn recover_before_run(
@@ -287,7 +291,7 @@ impl InstalledController {
     }
 
     pub(crate) fn recover_offline(&self) -> io::Result<()> {
-        super::account_secret::require_system()?;
+        identity::require_system()?;
         self.recover_journal()
     }
 
@@ -295,13 +299,13 @@ impl InstalledController {
         if self.cleanup_clear()? {
             return Ok(());
         }
-        let boot = super::boot::current()?;
+        let boot = current_boot()?;
         if !super::namespace::from_earlier_boot(&self._root, boot)? {
             return Err(io::Error::other(
                 "Legacy recovery requires a full Windows restart",
             ));
         }
-        identity::verify_local_account(&self.worker, &self.worker_sid)?;
+        identity::verify_local_account(&self.binding.account, &self.binding.account_sid)?;
         // The exclusive configuration handle rules out another controller.
         // Pin the workspace recorded for this install instance before restoring
         // any file from the durable journal. Recovery never opens the target EXE.
@@ -309,20 +313,22 @@ impl InstalledController {
             &self._root,
             &self.caller,
             boot,
-            &self.installation_id,
+            &self.binding.installation_id,
         )?;
         let journal = TrustedRunJournal::new(&self.records);
         let pending = journal.read_pending(&self.record_path, || {
             super::namespace::require_completed_creation(&self._root)
         })?;
         if let Some(record) = pending {
-            if record.fence.account != self.worker || record.fence.sid != self.worker_sid {
+            if record.fence.account != self.binding.account
+                || record.fence.sid != self.binding.account_sid
+            {
                 return Err(invalid("pending Legacy run belongs to another worker"));
             }
-            journal.restore_files_after_reap(&record)?;
-            super::network::RetainedFenceKeys::from_journal_words(record.fence.keys)?
-                .retire_after_reap()?;
-            journal.remove_after_cleanup(&record)?;
+            journal.cleanup_after_reap(&record, || {
+                super::network::RetainedFenceKeys::from_journal_words(record.fence.keys)?
+                    .retire_after_reap()
+            })?;
         }
         let install_path = self
             .record_path
@@ -332,26 +338,26 @@ impl InstalledController {
             &self._root,
             install_path,
             &self.caller,
-            &self.worker_sid,
+            &self.binding.account_sid,
             boot,
-            &self.installation_id,
+            &self.binding.installation_id,
         )
     }
 
     pub(crate) fn installed_worker(&self) -> (&str, &str) {
-        (&self.worker, &self.worker_sid)
+        (&self.binding.account, &self.binding.account_sid)
     }
 
     pub(crate) fn installed_caller(&self) -> &str {
-        &self.caller_text
+        &self.binding.caller_sid
     }
 
     pub(crate) fn installation_id(&self) -> &str {
-        &self.installation_id
+        &self.binding.installation_id
     }
 
     pub(crate) fn worker_sid(&self) -> &str {
-        &self.worker_sid
+        &self.binding.account_sid
     }
 
     /// Credentials are read by the trusted service, never sent over IPC.
@@ -360,7 +366,11 @@ impl InstalledController {
         peer: &super::local_pipe::AuthenticatedPeer,
     ) -> io::Result<std::os::windows::io::OwnedHandle> {
         self.verify_status_peer(peer)?;
-        super::account_secret::logon_worker(&self._root, &self.worker, &self.worker_sid)
+        identity::logon_worker(
+            &self._root,
+            &self.binding.account,
+            &self.binding.account_sid,
+        )
     }
 
     pub(crate) fn scratch_parent(&self) -> io::Result<&Path> {
@@ -390,6 +400,10 @@ impl InstalledController {
         let (journal, name, sid) = self.authorize_local_peer(peer.token())?;
         LegacyRunLease::arm(journal, name, sid, capability, enforce_network, plan)
     }
+}
+
+fn installation_path() -> io::Result<PathBuf> {
+    Ok(program_data()?.join("HyperShell").join("Legacy"))
 }
 
 pub(crate) fn program_data() -> io::Result<PathBuf> {
@@ -422,6 +436,306 @@ fn default_known_folder(folder: &GUID) -> io::Result<PathBuf> {
         path
     };
     Ok(PathBuf::from(result))
+}
+
+// The volatile registry key retains its marker through service restarts and
+// resume. A new marker requires a new kernel session.
+struct BootKey(HKEY);
+impl Drop for BootKey {
+    fn drop(&mut self) {
+        // SAFETY: this is the non-predefined handle returned by RegCreateKeyExW.
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+fn registry_status(code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+// Only the trusted service uses this function. The parent is the system-owned
+// Control key, not a per-user or installer-controlled registry hive. The
+// service calls it while holding the exclusive installation binding.
+pub(crate) fn current_boot() -> io::Result<[u8; 16]> {
+    identity::require_system()?;
+    let mut raw = null_mut();
+    let mut disposition = 0;
+    // SAFETY: fixed native path; all output pointers refer to live storage.
+    registry_status(unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Control\OpenEulerHyperShellLegacyBoot-v1"),
+            0,
+            null(),
+            REG_OPTION_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            null(),
+            &mut raw,
+            &mut disposition,
+        )
+    })?;
+    let key = BootKey(raw);
+    let mut marker = [0u8; 16];
+    let mut len = marker.len() as u32;
+    if disposition == REG_CREATED_NEW_KEY {
+        marker = identity::random_marker()?;
+        // SAFETY: REG_BINARY stores exactly the live marker bytes.
+        registry_status(unsafe {
+            RegSetValueExW(key.0, w!("Id"), 0, REG_BINARY, marker.as_ptr(), len)
+        })?;
+    } else if disposition == REG_OPENED_EXISTING_KEY {
+        // Never recreate or update an existing key with missing/invalid data:
+        // that could falsely establish that a kernel restart occurred.
+        // SAFETY: live buffers hold the bounded binary value and byte count.
+        registry_status(unsafe {
+            RegGetValueW(
+                key.0,
+                null(),
+                w!("Id"),
+                RRF_RT_REG_BINARY,
+                null_mut(),
+                marker.as_mut_ptr().cast(),
+                &mut len,
+            )
+        })?;
+    } else {
+        return Err(io::Error::other("unexpected Legacy boot key disposition"));
+    }
+    if len != 16 || marker == [0; 16] {
+        return Err(io::Error::other("invalid Legacy boot marker"));
+    }
+    Ok(marker)
+}
+
+struct Secret {
+    ascii: [u8; 53],
+    wide: [u16; 52],
+}
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for item in &mut self.ascii {
+            unsafe { std::ptr::write_volatile(item, 0) };
+        }
+        for item in &mut self.wide {
+            unsafe { std::ptr::write_volatile(item, 0) };
+        }
+    }
+}
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn ascii(value: &OsStr) -> io::Result<&str> {
+    value
+        .to_str()
+        .filter(|text| text.is_ascii())
+        .ok_or_else(|| invalid_input("expected an ASCII account name or SID"))
+}
+
+pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
+    identity::require_system()?;
+    let [verb, rest @ ..] = args else {
+        return Err(invalid_input("missing Legacy provisioning operation"));
+    };
+    match (ascii(verb)?, rest) {
+        ("check-caller", [sid]) => return identity::verify_caller(ascii(sid)?),
+        ("revoke-logon", [account, sid]) => {
+            let sid = ascii(sid)?;
+            identity::verify_local_account(ascii(account)?, sid)?;
+            return set_logon_right(sid, false);
+        }
+        _ => {}
+    }
+    if verb == "recover" && rest.is_empty() {
+        let controller = InstalledController::open()?;
+        controller.recover_offline()?;
+        println!("{}", serde_json::json!({ "cleanup_completed": true }));
+        return Ok(());
+    }
+    if verb == "uninstall-check" && rest.is_empty() {
+        // Holding the install record proves the still-installed service is
+        // not running. Share violations and ambiguous marker state fail closed.
+        let controller = InstalledController::open()?;
+        if !controller.cleanup_clear()? {
+            return Err(io::Error::other(
+                "Legacy recovery is pending; leave its account and records intact",
+            ));
+        }
+        let (account, sid) = controller.installed_worker();
+        let caller = controller.installed_caller();
+        println!(
+            "{}",
+            serde_json::json!({ "account": account, "sid": sid, "caller": caller })
+        );
+        return Ok(());
+    }
+    if verb != "prepare" || !(3..=5).contains(&rest.len()) {
+        return Err(invalid_input("invalid Legacy provisioning arguments"));
+    }
+    let [worker, worker_sid, caller_sid, optional @ ..] = rest else {
+        unreachable!("checked preparation arity");
+    };
+    let worker = ascii(worker)?;
+    let worker_sid = ascii(worker_sid)?;
+    let caller_sid = ascii(caller_sid)?;
+    identity::verify_local_account(worker, worker_sid)?;
+    let path = installation_path()?;
+    let root = TrustedJournalDir::open_installation_root(&path)?;
+    let runs = TrustedJournalDir::open_installation_root(&path.join("runs"))?;
+    let mut allow_domain = false;
+    let mut grant = false;
+    for flag in optional {
+        match ascii(flag)? {
+            "--domain-caller" => allow_domain = true,
+            "--grant-logon" => grant = true,
+            _ => return Err(invalid_input("invalid Legacy provisioning option")),
+        }
+    }
+    let binding = InstallRecord::fresh(
+        worker.into(),
+        worker_sid.into(),
+        caller_sid.into(),
+        runs.identity(),
+    )?;
+    binding.verify_caller(allow_domain)?;
+
+    // The trusted caller closes stdin after this one fixed-size credential;
+    // never log it or put it in arguments, an environment value, or a file.
+    let mut secret = Secret {
+        ascii: [0; 53],
+        wide: [0; 52],
+    };
+    let mut input = io::stdin().lock();
+    input.read_exact(&mut secret.ascii[..52])?;
+    if input.read(&mut secret.ascii[52..])? != 0
+        || !secret.ascii[..52]
+            .iter()
+            .all(|byte| (33..=126).contains(byte))
+    {
+        return Err(invalid_input("invalid framed Legacy setup credential"));
+    }
+    for (word, byte) in secret.wide.iter_mut().zip(secret.ascii.iter().copied()) {
+        *word = u16::from(byte);
+    }
+
+    // Publish the authoritative binding last. CreateNew on both records
+    // refuses an existing installation instead of overwriting it.
+    identity::persist_worker(&root, worker, worker_sid, &secret.wide)?;
+    // Exercise the same DPAPI and interactive logon path as a real job
+    // before publishing installation metadata.
+    if let Err(error) = identity::logon_worker(&root, worker, worker_sid) {
+        if !identity::logon_denied(&error) {
+            return Err(error);
+        }
+        if !grant {
+            eprintln!(
+                "[HS_WORKER_LOGON_DENIED] Worker logon denied (1385). Check deny policy or approve -GrantWorkerInteractiveLogon."
+            );
+            return Err(error);
+        }
+        set_logon_right(worker_sid, true)?;
+        identity::logon_worker(&root, worker, worker_sid).inspect_err(|e| {
+            if identity::logon_denied(e) {
+                eprintln!("[HS_WORKER_LOGON_DENIED] Worker logon still denied (1385). Check SeDenyInteractiveLogonRight and group policy.");
+            }
+        })?;
+    }
+    binding.persist(&root)
+}
+
+// Only invoked by the SYSTEM installer for its verified local worker. Record
+// intent before the LSA call so a killed helper can still be rolled back.
+fn set_logon_right(sid: &str, grant: bool) -> io::Result<()> {
+    let marker = installation_path()?.join("worker-logon-grant");
+    set_logon_right_at(&marker, sid, grant)
+}
+
+pub(super) fn set_logon_right_at(marker: &Path, sid: &str, grant: bool) -> io::Result<()> {
+    use std::{
+        fs,
+        io::Write,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::STATUS_OBJECT_NAME_NOT_FOUND,
+        Security::Authentication::Identity::{
+            LsaAddAccountRights, LsaClose, LsaEnumerateAccountRights, LsaFreeMemory,
+            LsaNtStatusToWinError, LsaOpenPolicy, LsaRemoveAccountRights, LSA_OBJECT_ATTRIBUTES,
+            LSA_UNICODE_STRING, POLICY_CREATE_ACCOUNT, POLICY_LOOKUP_NAMES,
+        },
+    };
+    fn check(status: i32) -> io::Result<()> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(
+                unsafe { LsaNtStatusToWinError(status) } as i32,
+            ))
+        }
+    }
+
+    if !grant && fs::read(marker)? != sid.as_bytes() {
+        return Err(invalid_input("grant receipt does not match worker SID"));
+    }
+    #[repr(align(4))]
+    struct Sid([u8; 28]);
+    let mut binary = Sid(identity::pinned_sid(sid)?);
+    let account = binary.0.as_mut_ptr().cast();
+    let mut name: Vec<_> = "SeInteractiveLogonRight".encode_utf16().collect();
+    let length = (name.len() * 2) as u16;
+    let right = LSA_UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let mut policy = 0;
+    let access = POLICY_LOOKUP_NAMES | if grant { POLICY_CREATE_ACCOUNT } else { 0 };
+    let attr = LSA_OBJECT_ATTRIBUTES {
+        Length: size_of::<LSA_OBJECT_ATTRIBUTES>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: local policy only, aligned SAM SID and counted UTF-16 name live
+    // through each synchronous call. Free the LSA array before closing policy.
+    unsafe {
+        check(LsaOpenPolicy(null(), &attr, access as u32, &mut policy))?;
+        let result = (|| {
+            let mut entries = null_mut();
+            let mut count = 0;
+            let status = LsaEnumerateAccountRights(policy, account, &mut entries, &mut count);
+            let mut present = false;
+            if status != STATUS_OBJECT_NAME_NOT_FOUND {
+                check(status)?;
+                for index in 0..count {
+                    let entry = &*entries.add(index as usize);
+                    if entry.Length == length
+                        && std::slice::from_raw_parts(entry.Buffer, name.len()) == name
+                    {
+                        present = true;
+                    }
+                }
+                if !entries.is_null() {
+                    LsaFreeMemory(entries.cast());
+                }
+            }
+            if grant && !present {
+                let mut receipt = fs::File::create_new(marker)?;
+                receipt.write_all(sid.as_bytes())?;
+                receipt.sync_all()?;
+                check(LsaAddAccountRights(policy, account, &right, 1))?;
+            } else if !grant && present {
+                check(LsaRemoveAccountRights(policy, account, false, &right, 1))?;
+            }
+            Ok(())
+        })();
+        LsaClose(policy);
+        result
+    }
 }
 
 #[cfg(test)]
