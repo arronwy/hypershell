@@ -66,6 +66,20 @@ pub struct CapabilityAssessment {
 /// no_cgroup cannot bypass namespaces, NNP, seccomp, required Landlock,
 /// network, or listener needs.
 pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> CapabilityAssessment {
+    assess_task(
+        probe,
+        policy,
+        hypershell_policy::v1::UserMountMode::Required,
+    )
+}
+
+/// Assess the controls the task actually installs without rewriting raw
+/// namespace observations. The public, profile-free assessment stays strict.
+pub(crate) fn assess_task(
+    probe: &ProbeReport,
+    policy: &CapabilityRequirements,
+    user_mount_mode: hypershell_policy::v1::UserMountMode,
+) -> CapabilityAssessment {
     let mut result = CapabilityAssessment {
         status: Readiness::Ready,
         required_compensations: Vec::new(),
@@ -88,7 +102,7 @@ pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> Capabilit
             "PR_SET_NO_NEW_PRIVS could not be installed",
         ));
     }
-    if !probe.namespace_ok {
+    if user_mount_mode == hypershell_policy::v1::UserMountMode::Required && !probe.namespace_ok {
         result.blockers.push(blocker(
             probe,
             "namespace",

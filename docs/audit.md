@@ -135,7 +135,7 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 
 在 `PolicyApplied` 中，`audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `preparation.details.process_cleanup.session`。
 
-以下操作仅在原过滤器已判定返回 `EPERM` 时才交给监听器。允许规则、其它错误码和终止动作保持原样。
+监听器仅接收主 seccomp 过滤器中下列原本返回 `EPERM` 的拒绝。允许规则、其他错误码和终止动作保持原样。独立监督进程的保护过滤器由内核直接执行。即使 `active=true`，该过滤器拒绝的调用也可能没有 `SyscallDenied` 明细。
 
 | 类别 | 系统调用 |
 |---|---|

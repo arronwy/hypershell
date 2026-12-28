@@ -53,13 +53,13 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 
 SDK 根据平台选择隐式策略。调用方可显式传入 `profile="default"`，使用宿主网络和模板声明的工具目录。
 
-
+Linux 使用[外层挂载视图](policy.md#用户和挂载命名空间)时，可以通过 `read_only` 和 `read_write` 收窄授权。若 `add_*` 实际新增授权，或 `deny` 需要挂载遮蔽，任务会在准备阶段被拒绝。使用默认私有挂载视图时，`filesystem.deny` 通常只允许指定目录及其子树。目标缺失时，Runtime 在准备报告中发出警告并跳过该项。若可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)，也可拒绝普通文件，目标缺失时任务准备失败。
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
 
 ### 追加授权
 
-工具调用需要 profile 之外的路径时，Agent 先自行取得批准（询问用户或由 Auto-Mode 判断），再通过 `filesystem` 的 `add_read_only`、`add_read_write` 传入。SDK 只校验参数形状，Runtime 按原样修改本次任务的策略，不会询问。profile 的 deny 仍然优先，位于追加读写授权内的 profile 只读路径保持只读，规则见 [任务扩展](policy.md#任务扩展)。`Result.expansion` 以 `{"mode", "path"}` 字典的元组记录实际追加、且后端准备后仍保留的授权，没有追加时为 `None`。
+工具调用需要 profile 之外的路径时，Agent 先自行取得批准（询问用户或由 Auto-Mode 判断），再通过 `filesystem` 的 `add_read_only`、`add_read_write` 传入。SDK 只校验参数形状。Runtime 会检查后端是否支持 `filesystem.expansion`，不会代替调用方审批。profile 的 deny 仍然优先，位于追加读写授权内的 profile 只读路径保持只读，规则见 [任务扩展](policy.md#任务扩展)。`Result.expansion` 以 `{"mode", "path"}` 字典的元组记录实际追加、且后端准备后仍保留的授权，没有追加时为 `None`。
 
 ```python
 from hypershell import Sandbox

@@ -89,17 +89,38 @@ fn errno() -> i32 {
     unsafe { *libc::__errno_location() }
 }
 
+const KILL: u64 = 1 << 5;
 const SETGID: u64 = 1 << 6;
 const SETUID: u64 = 1 << 7;
 const NETWORK_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
 const IPC_CAPS: u64 = (1 << 14) | (1 << 15);
-const PROCESS_CAPS: u64 = (1 << 5) | (1 << 19);
+const PROCESS_CAPS: u64 = KILL | (1 << 19);
 const SYS_ADMIN: u64 = 1 << 21;
+
+fn validate_signal_cleanup(
+    controller_uid: u32,
+    uid: u32,
+    effective: u64,
+    mask: u64,
+    syscalls: &crate::syscalls::SyscallPlan,
+) -> Result<(), LaunchError> {
+    // Both fixed-group cleanup and the task subreaper signal descendants.
+    // CAP_KILL belongs to the controller, never to the payload for this purpose.
+    if effective & KILL == 0
+        && (uid != controller_uid || (mask & SETUID != 0 && syscalls.allows_uid_change()))
+    {
+        return Err(unsupported(
+            "cross-UID cleanup with external user/mount and resources requires effective CAP_KILL on the controller",
+        ));
+    }
+    Ok(())
+}
 
 impl Subject {
     pub(crate) fn prepare(
         snapshot: &PolicySnapshot,
         namespace_flags: libc::c_int,
+        syscalls: &crate::syscalls::SyscallPlan,
     ) -> Result<Self, LaunchError> {
         let document = snapshot.declaration();
         let (controller_uid, controller_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -148,6 +169,25 @@ impl Subject {
             if switched { 0 } else { permitted },
             namespace_flags,
         )?;
+        if document.isolation.user_mount_mode == hypershell_policy::v1::UserMountMode::External {
+            if capabilities.mask & !effective != 0
+                || capabilities.mask & !permitted != 0
+                || (uid != 0 && capabilities.mask != 0)
+            {
+                return Err(unsupported(
+                    "external user/mount mode can only retain existing effective root capabilities",
+                ));
+            }
+            if document.resources.mode == hypershell_policy::v1::ResourceMode::External {
+                validate_signal_cleanup(
+                    controller_uid,
+                    uid,
+                    effective,
+                    capabilities.mask,
+                    syscalls,
+                )?;
+            }
+        }
         Ok(Self {
             uid,
             gid,
@@ -354,28 +394,19 @@ fn prepare_capabilities(
         baseline: mask_names(baseline),
         job_drop: drop.into_iter().collect(),
         requested,
-        scope: "task_user_namespace",
+        scope: if document.isolation.user_mount_mode
+            == hypershell_policy::v1::UserMountMode::External
+        {
+            "external_user_namespace"
+        } else {
+            "task_user_namespace"
+        },
         mask,
     })
 }
 
-/// Reduce the task's namespace-local installation authority to exactly K.
-/// Executable mounts are NOSUID; ambient K then survives the first normal exec.
-pub(crate) unsafe fn install_capabilities(mask: u64) -> Result<(), i32> {
+unsafe fn trim_bounding_set(mask: u64) -> Result<(), i32> {
     unsafe {
-        // SECBIT_NOROOT and SECBIT_NO_SETUID_FIXUP, each permanently locked.
-        if libc::syscall(libc::SYS_prctl, libc::PR_SET_SECUREBITS, 15, 0, 0, 0) < 0
-            || libc::syscall(
-                libc::SYS_prctl,
-                libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_CLEAR_ALL,
-                0,
-                0,
-                0,
-            ) < 0
-        {
-            return Err(errno());
-        }
         for bit in 0..=64 {
             let bounded = libc::syscall(libc::SYS_prctl, libc::PR_CAPBSET_READ, bit, 0, 0, 0);
             if bounded < 0 {
@@ -397,6 +428,72 @@ pub(crate) unsafe fn install_capabilities(mask: u64) -> Result<(), i32> {
                 return Err(errno());
             }
         }
+    }
+    Ok(())
+}
+
+/// Called after setting no_new_privs in the payload only. Keep normal UID
+/// transitions: a service that drops root must lose its effective privileges.
+pub(crate) unsafe fn restrict_external_capabilities(mask: u64) -> Result<(), i32> {
+    unsafe {
+        let sets = capget()?;
+        let effective = combine(sets.map(|set| set.effective));
+        if mask & !effective != 0 || mask & !combine(sets.map(|set| set.permitted)) != 0 {
+            return Err(libc::EPERM);
+        }
+        if libc::syscall(
+            libc::SYS_prctl,
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        ) < 0
+        {
+            return Err(errno());
+        }
+        // Unprivileged callers cannot trim the bounding set. NNP, empty
+        // inheritable/ambient sets and the reduced permitted set prevent gains.
+        const SETPCAP: u64 = 1 << 8;
+        if effective & SETPCAP != 0 {
+            trim_bounding_set(mask)?;
+        }
+        let mut target = capability_data(mask);
+        for part in &mut target {
+            part.inheritable = 0;
+        }
+        if libc::syscall(libc::SYS_capset, &header(), target.as_ptr()) < 0 {
+            return Err(errno());
+        }
+        let actual = capget()?;
+        if combine(actual.map(|set| set.effective)) != mask
+            || combine(actual.map(|set| set.permitted)) != mask
+            || combine(actual.map(|set| set.inheritable)) != 0
+        {
+            return Err(libc::EPERM);
+        }
+    }
+    Ok(())
+}
+
+/// Reduce the task's namespace-local installation authority to exactly K.
+/// Executable mounts are NOSUID; ambient K then survives the first normal exec.
+pub(crate) unsafe fn install_capabilities(mask: u64) -> Result<(), i32> {
+    unsafe {
+        // SECBIT_NOROOT and SECBIT_NO_SETUID_FIXUP, each permanently locked.
+        if libc::syscall(libc::SYS_prctl, libc::PR_SET_SECUREBITS, 15, 0, 0, 0) < 0
+            || libc::syscall(
+                libc::SYS_prctl,
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                0,
+                0,
+                0,
+            ) < 0
+        {
+            return Err(errno());
+        }
+        trim_bounding_set(mask)?;
         let target = capability_data(mask);
         if libc::syscall(libc::SYS_capset, &header(), target.as_ptr()) < 0 {
             return Err(errno());
@@ -524,6 +621,38 @@ fn linux_capability_number(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_cleanup_checks_controller_and_effective_uid_changes() {
+        use crate::syscalls::{Action, Preset, SyscallPlan};
+        use hypershell_policy::v1::LinuxSyscallPolicy;
+
+        let base = SyscallPlan::new(Preset::AgentDefault, Action::Errno, BTreeSet::new());
+        let check = |plan: &SyscallPlan, effective, uid, mask| {
+            validate_signal_cleanup(0, uid, effective, mask, plan)
+        };
+        // A different dedicated UID is already a cross-UID target before exec.
+        assert!(check(&base, SETUID | SETGID, 1000, 0).is_err());
+        assert!(check(&base, KILL | SETUID | SETGID, 1000, 0).is_ok());
+        assert!(check(&base, SETUID, 0, SETUID).is_ok());
+        for name in ["setuid", "setreuid", "setresuid", "setfsuid", "setgid"] {
+            let mut plan = base.clone();
+            plan.set_linux_policy(&LinuxSyscallPolicy {
+                allow_from_default: vec![name.into()],
+            })
+            .unwrap();
+            let changes_uid = !matches!(name, "setfsuid" | "setgid");
+            assert_eq!(
+                check(&plan, SETUID, 0, SETUID).is_err(),
+                changes_uid,
+                "{name}"
+            );
+            assert!(check(&plan, KILL | SETUID, 0, SETUID).is_ok());
+            assert!(check(&plan, SETUID, 0, 0).is_ok());
+            plan.apply_job_additional_deny(&[name.into()].into());
+            assert!(check(&plan, SETUID, 0, SETUID).is_ok());
+        }
+    }
 
     #[test]
     fn uapi_numbers_cover_exactly_the_declared_capability_names() {

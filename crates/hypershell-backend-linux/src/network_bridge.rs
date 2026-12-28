@@ -394,8 +394,9 @@ fn getsockopt_int(fd: RawFd, level: libc::c_int, option: libc::c_int) -> io::Res
     Ok(value)
 }
 
-/// Run in the fresh child after `CLONE_NEWNET`.  This path allocates nothing.
-pub(super) unsafe fn install_sandbox_listener(control_fd: RawFd) -> Result<(), i32> {
+/// Only in a fresh network namespace, before dropping setup capabilities.
+/// Both the disposable probe and the launcher own the returned descriptor.
+pub(crate) unsafe fn open_sandbox_listener() -> Result<RawFd, i32> {
     unsafe { ensure_loopback()? };
     let listener =
         unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -426,6 +427,12 @@ pub(super) unsafe fn install_sandbox_listener(control_fd: RawFd) -> Result<(), i
         return Err(error);
     }
 
+    Ok(listener)
+}
+
+/// Run in the fresh child after `CLONE_NEWNET`. This path allocates nothing.
+pub(super) unsafe fn install_sandbox_listener(control_fd: RawFd) -> Result<(), i32> {
+    let listener = unsafe { open_sandbox_listener()? };
     let sent = unsafe { send_listener_descriptor(control_fd, listener) };
     unsafe {
         libc::close(listener);

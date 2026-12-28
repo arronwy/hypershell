@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use hypershell_policy::v1::LinuxSyscallPolicy;
+use hypershell_policy::v1::{LinuxSyscallPolicy, ParameterException};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -237,6 +237,11 @@ pub(crate) fn for_task(
             "syscalls.notify is deferred",
         ));
     }
+    document
+        .syscalls
+        .linux
+        .validate_user_mount(document.isolation.user_mount_mode)
+        .map_err(crate::enforcement::LaunchError::Unsupported)?;
     let mut plan = SyscallPlan::new(
         document.syscalls.preset,
         document.syscalls.action,
@@ -284,6 +289,17 @@ impl SyscallPlan {
             .is_some_and(|p| p.allow_from_default.iter().any(|n| n == name))
     }
 
+    fn parameter_grants(&self) -> impl Iterator<Item = (&str, ParameterException)> {
+        self.linux_policy
+            .iter()
+            .flat_map(LinuxSyscallPolicy::parameter_grants)
+            .filter(|(_, grant)| !self.job_additional_deny.contains(grant.syscall()))
+    }
+
+    pub(crate) fn parameter_allowed(&self, exception: ParameterException) -> bool {
+        self.parameter_grants().any(|(_, grant)| grant == exception)
+    }
+
     pub(crate) fn session_allowed(&self, name: &str, interactive: bool) -> bool {
         (self.lifted(name) || (interactive && name == "setpgid"))
             && !self.additional_deny.contains(name)
@@ -292,6 +308,16 @@ impl SyscallPlan {
 
     pub fn apply_job_additional_deny(&mut self, names: &BTreeSet<String>) {
         self.job_additional_deny.extend(names.iter().cloned());
+    }
+
+    /// Only real and saved UIDs determine the target's signal permissions.
+    /// setfsuid and group changes cannot move it out of the controller's reach.
+    pub(crate) fn allows_uid_change(&self) -> bool {
+        ["setuid", "setreuid", "setresuid"].into_iter().any(|name| {
+            self.lifted(name)
+                && !self.additional_deny.contains(name)
+                && !self.job_additional_deny.contains(name)
+        })
     }
 
     pub fn validate_for_linux(&self) -> Result<(), &'static str> {
@@ -389,6 +415,12 @@ impl SyscallPlan {
             hash.update(condition.as_str().as_bytes());
             hash.update(b"\0");
         }
+        // Preserve existing digests when no parameter grant is active.
+        for (name, _) in self.parameter_grants() {
+            hash.update(b"parameter-exception:");
+            hash.update(name.as_bytes());
+            hash.update(b"\0");
+        }
         hash.finalize().to_hex().to_string()
     }
 
@@ -466,8 +498,16 @@ impl SyscallPlan {
             }
             rules.extend(names.iter().filter_map(|name| {
                 abi.number(name).map(|number| {
-                    json!({"name": name, "number": number, "source": "backend",
-                    "action": action_name(self.action), "condition": condition})
+                    let mut rule = json!({"name": name, "number": number, "source": "backend",
+                    "action": action_name(self.action), "condition": condition});
+                    let grants = self
+                        .parameter_grants()
+                        .filter_map(|(alias, grant)| (grant.syscall() == *name).then_some(alias))
+                        .collect::<Vec<_>>();
+                    if !grants.is_empty() {
+                        rule["except"] = json!(grants);
+                    }
+                    rule
                 })
             }));
         }

@@ -14,7 +14,7 @@ const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 
 pub(super) struct ChildFds<'a> {
-    pub supervisor: Option<(RawFd, &'a mut [libc::sock_filter])>,
+    pub supervisor: Option<(RawFd, &'a mut super::seccomp::SupervisorGuard)>,
     pub error_write: RawFd,
     pub ready_write: RawFd,
     pub go_read: RawFd,
@@ -325,6 +325,13 @@ pub(super) unsafe fn run(
                         }
                         if let Err(error) = super::seccomp::bind_supervisor(guard, owner) {
                             fail(fds.error_write, Stage::Seccomp, error);
+                        }
+                    }
+                    // Drop outer capabilities in the payload, after the trusted
+                    // subreaper split and before executing any workload code.
+                    if let Some(namespace) = view.namespace {
+                        if let Err(error) = namespace.restrict_external_payload() {
+                            fail(fds.error_write, Stage::Capabilities, error);
                         }
                     }
                 }

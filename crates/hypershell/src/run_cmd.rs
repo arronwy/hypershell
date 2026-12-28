@@ -512,7 +512,13 @@ fn run_inner(
         None
     };
     #[cfg(target_os = "linux")]
-    let runtime = crate::platform::runtime_with_observer(&snapshot, audit.denial_observer())?;
+    let runtime = if snapshot.declaration().audit.enabled {
+        crate::platform::runtime_with_observer(&snapshot, audit.denial_observer())?
+    } else {
+        // Only the audit log consumes this policy-specific observation.
+        // Backend selection and plan compilation still check the actual job.
+        crate::platform::runtime()?
+    };
     #[cfg(not(target_os = "linux"))]
     let runtime = crate::platform::runtime_for(&snapshot)?;
     let (runtime, _, observation) = runtime;
@@ -571,7 +577,18 @@ fn run_job(
         prepared.discard().map_err(io::Error::other)?;
         return Err(error);
     }
-    for warning in job.snapshot.fs().missing_deny_warnings() {
+    let namespace_warning = prepared
+        .enforcement_report()
+        .details
+        .pointer("/user_mount_setup/warning")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    for warning in job
+        .snapshot
+        .fs()
+        .missing_deny_warnings()
+        .chain(namespace_warning)
+    {
         if let Err(error) = writeln!(error_output, "hypershell: WARNING: {warning}") {
             prepared.discard().map_err(io::Error::other)?;
             return Err(error);

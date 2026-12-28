@@ -5,6 +5,7 @@
 
 use super::LaunchError;
 use crate::capabilities::NetMode;
+use hypershell_policy::v1::ParameterException;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::syscalls::{Abi, Action, SyscallPlan};
@@ -146,29 +147,70 @@ pub(super) fn compile(
     }
 }
 
-// The supervisor PID only exists after clone. Build its short signal guard
-// in the parent, then bind the four argument comparisons in the child's copy.
-pub(super) fn supervisor_guard(action: Action) -> Result<Vec<libc::sock_filter>, LaunchError> {
-    let mut guard = vec![instruction(LOAD, 0, 0, 0), instruction(RETURN, 0, 0, ALLOW)];
-    protect_process(&mut guard, i32::MAX as u32, deny_action(action))?;
-    Ok(guard)
+// The supervisor PID only exists after clone. Prepare every comparison in
+// the parent, and bind just the PID constants in the fork child's private copy.
+pub(super) struct SupervisorGuard {
+    filter: Vec<libc::sock_filter>,
+    pid_comparisons: usize,
 }
 
-pub(super) fn bind_supervisor(guard: &mut [libc::sock_filter], pid: i32) -> Result<(), i32> {
+pub(super) fn supervisor_guard(
+    policy: &hypershell_policy::v1::Syscalls,
+) -> Result<SupervisorGuard, LaunchError> {
+    let mut guard = vec![instruction(LOAD, 0, 0, 0), instruction(RETURN, 0, 0, ALLOW)];
+    let placeholder = i32::MAX as u32;
+    protect_process(&mut guard, placeholder, deny_action(policy.action))?;
+    guard.pop();
+    let first = guard.len();
+    let mut pid_comparisons = 4;
+    for (_, grant) in policy.linux.parameter_grants() {
+        match grant {
+            ParameterException::SchedSetSchedulerOther => {
+                argument_rule(
+                    &mut guard,
+                    libc::SYS_sched_setscheduler,
+                    0,
+                    EQUAL,
+                    placeholder,
+                );
+            }
+            ParameterException::FcntlSetOwn => restrict_setown_target(&mut guard, placeholder),
+            ParameterException::CloneNewUser
+            | ParameterException::CloneNewPid
+            | ParameterException::CloneNewNet
+            | ParameterException::IoctlFioAsync => continue,
+        }
+        pid_comparisons += 1;
+    }
+    encode_ordinary_action(&mut guard[first..], deny_action(policy.action));
+    guard.push(instruction(RETURN, 0, 0, ALLOW));
+    Ok(SupervisorGuard {
+        filter: guard,
+        pid_comparisons,
+    })
+}
+
+fn bind_guard_pid(guard: &mut SupervisorGuard, pid: i32) -> Result<(), i32> {
     let mut bound = 0;
     for op in guard
+        .filter
         .iter_mut()
         .filter(|op| op.code == EQUAL && op.k == i32::MAX as u32)
     {
         op.k = pid as u32;
         bound += 1;
     }
-    if bound != 4 || pid <= 1 {
+    if bound != guard.pid_comparisons || pid <= 1 {
         return Err(libc::EINVAL);
     }
+    Ok(())
+}
+
+pub(super) fn bind_supervisor(guard: &mut SupervisorGuard, pid: i32) -> Result<(), i32> {
+    bind_guard_pid(guard, pid)?;
     let program = libc::sock_fprog {
-        len: guard.len() as u16,
-        filter: guard.as_mut_ptr(),
+        len: guard.filter.len() as u16,
+        filter: guard.filter.as_mut_ptr(),
     };
     if unsafe {
         libc::syscall(
@@ -289,7 +331,23 @@ fn build_with_plan(
             libc::O_TRUNC as u32,
         );
     }
-    argument_rule(&mut program, libc::SYS_clone, 0, HAS_BITS, CLONE_NAMESPACES);
+    let mut denied_namespaces = CLONE_NAMESPACES;
+    for (grant, flag) in [
+        (ParameterException::CloneNewUser, libc::CLONE_NEWUSER),
+        (ParameterException::CloneNewPid, libc::CLONE_NEWPID),
+        (ParameterException::CloneNewNet, libc::CLONE_NEWNET),
+    ] {
+        if plan.parameter_allowed(grant) {
+            denied_namespaces &= !(flag as u32);
+        }
+    }
+    argument_rule(
+        &mut program,
+        libc::SYS_clone,
+        0,
+        HAS_BITS,
+        denied_namespaces,
+    );
     // Kernel pid_t/int/unsigned-int parameters discard the high 32 bits.
     // Comparing the complete u64 would let a caller choose a different high
     // word while the kernel still receives -1 or the forbidden ioctl number.
@@ -319,7 +377,25 @@ fn build_with_plan(
         libc::SYS_sched_setaffinity,
         libc::SYS_sched_setattr,
     ] {
-        argument_allowlist(&mut program, number, 0, &[0]);
+        if number == libc::SYS_sched_setscheduler
+            && plan.parameter_allowed(ParameterException::SchedSetSchedulerOther)
+        {
+            // Keep the original pid=0 behavior. A positive numeric TID may
+            // belong to another task: cBPF cannot establish group membership.
+            argument_rule(&mut program, number, 0, EQUAL, runtime_pid);
+            program.extend([
+                instruction(EQUAL, 0, 6, number as u32),
+                instruction(LOAD, 0, 0, 16), // pid
+                instruction(EQUAL, 4, 0, 0),
+                instruction(HAS_BITS, 2, 0, 1 << 31),
+                instruction(LOAD, 0, 0, 24), // policy
+                instruction(EQUAL, 1, 0, libc::SCHED_OTHER as u32),
+                instruction(RETURN, 0, 0, DENY),
+                instruction(LOAD, 0, 0, 0),
+            ]);
+        } else {
+            argument_allowlist(&mut program, number, 0, &[0]);
+        }
     }
     // Linux UAPI PRIO_PROCESS is 0; libc exposes it as u32 on GNU and i32
     // on musl. Keep a fixed u32 for the BPF argument encoding.
@@ -339,7 +415,14 @@ fn build_with_plan(
     // necessary rather than trusting mutable userspace target structures.
     for command in [8, 10, 15] {
         // F_SETOWN, F_SETSIG, F_SETOWN_EX (stable native Linux UAPI values).
-        argument_rule(&mut program, libc::SYS_fcntl, 1, EQUAL, command);
+        if command == libc::F_SETOWN as u32
+            && plan.parameter_allowed(ParameterException::FcntlSetOwn)
+        {
+            restrict_async_fd(&mut program, libc::SYS_fcntl, command);
+            restrict_setown_target(&mut program, runtime_pid);
+        } else {
+            argument_rule(&mut program, libc::SYS_fcntl, 1, EQUAL, command);
+        }
     }
     // Stdio may already have an external async owner. Keep normal F_SETFL
     // (e.g. O_NONBLOCK), while preventing activation of inherited ownership.
@@ -354,7 +437,11 @@ fn build_with_plan(
     ]);
     for request in [0x5412, 0x541c, 0x5452, 0x8901, 0x8902] {
         // TIOCSTI, TIOCLINUX, FIOASYNC, FIOSETOWN, SIOCSPGRP.
-        argument_rule(&mut program, libc::SYS_ioctl, 1, EQUAL, request);
+        if request == 0x5452 && plan.parameter_allowed(ParameterException::IoctlFioAsync) {
+            restrict_async_fd(&mut program, libc::SYS_ioctl, request);
+        } else {
+            argument_rule(&mut program, libc::SYS_ioctl, 1, EQUAL, request);
+        }
     }
     if net == NetMode::None {
         // Default-deny every external address family, including families not
@@ -580,6 +667,37 @@ fn argument_rule(
     ]);
 }
 
+// An explicit asynchronous channel grant applies only to non-stdio FDs.
+// It does not attest to the provenance of a descriptor or to the recipient.
+fn restrict_async_fd(program: &mut Vec<libc::sock_filter>, nr: libc::c_long, command: u32) {
+    program.extend([
+        instruction(EQUAL, 0, 6, nr as u32),
+        instruction(LOAD, 0, 0, 24),
+        instruction(EQUAL, 0, 4, command),
+        instruction(LOAD, 0, 0, 16),
+        instruction(AT_LEAST, 0, 1, 3),
+        instruction(HAS_BITS, 0, 1, 1 << 31),
+        instruction(RETURN, 0, 0, DENY),
+        instruction(LOAD, 0, 0, 0),
+    ]);
+}
+
+// Only a positive process ID, never a group, the runtime or the supervisor.
+// The main filter and the post-fork guard each protect their own target.
+fn restrict_setown_target(program: &mut Vec<libc::sock_filter>, protected_pid: u32) {
+    program.extend([
+        instruction(EQUAL, 0, 7, libc::SYS_fcntl as u32),
+        instruction(LOAD, 0, 0, 24),
+        instruction(EQUAL, 0, 5, libc::F_SETOWN as u32),
+        instruction(LOAD, 0, 0, 32),
+        instruction(EQUAL, 2, 0, protected_pid),
+        instruction(EQUAL, 1, 0, 0),
+        instruction(HAS_BITS, 0, 1, 1 << 31),
+        instruction(RETURN, 0, 0, DENY),
+        instruction(LOAD, 0, 0, 0),
+    ]);
+}
+
 // Compare only the native int low word, exactly as the socket syscalls do.
 // A match resumes the full program instead of granting an early ALLOW, so
 // later independent rules remain effective.
@@ -772,6 +890,183 @@ mod tests {
             for number in [libc::SYS_setuid, libc::SYS_setfsuid, libc::SYS_setfsgid] {
                 assert_eq!(action(&compile(&plan), number, [0; 6]), deny);
             }
+        }
+    }
+
+    fn external_plan(grants: &[&str], kind: Action) -> SyscallPlan {
+        let mut plan = SyscallPlan::new(Preset::AgentDefault, kind, Default::default());
+        plan.set_linux_policy(&hypershell_policy::v1::LinuxSyscallPolicy {
+            allow_from_default: grants.iter().map(|grant| (*grant).to_owned()).collect(),
+        })
+        .unwrap();
+        plan
+    }
+
+    fn external_filter(plan: &SyscallPlan) -> Vec<libc::sock_filter> {
+        build_with_plan(
+            NetMode::Host,
+            UnixMode::Host,
+            false,
+            4242,
+            4243,
+            false,
+            plan,
+        )
+    }
+
+    #[test]
+    fn external_grants_change_only_the_named_case_and_job_deny_wins() {
+        let cases = [
+            ("chroot", "chroot", libc::SYS_chroot, 0, 0, 0),
+            ("unshare", "unshare", libc::SYS_unshare, 0, 0, 0),
+            (
+                "clone_newuser",
+                "clone",
+                libc::SYS_clone,
+                libc::CLONE_NEWUSER as u64,
+                0,
+                0,
+            ),
+            (
+                "clone_newpid",
+                "clone",
+                libc::SYS_clone,
+                libc::CLONE_NEWPID as u64,
+                0,
+                0,
+            ),
+            (
+                "clone_newnet",
+                "clone",
+                libc::SYS_clone,
+                libc::CLONE_NEWNET as u64,
+                0,
+                0,
+            ),
+            (
+                "sched_setscheduler_other",
+                "sched_setscheduler",
+                libc::SYS_sched_setscheduler,
+                5555,
+                0,
+                0,
+            ),
+            ("ioctl_fioasync", "ioctl", libc::SYS_ioctl, 3, 0x5452, 0),
+            ("fcntl_setown", "fcntl", libc::SYS_fcntl, 3, 8, 5555),
+        ];
+        for (kind, deny) in [(Action::Errno, DENY), (Action::KillProcess, KILL)] {
+            let baseline = external_plan(&[], kind);
+            for (grant, syscall, nr, a, b, c) in cases {
+                let mut plan = external_plan(&[grant], kind);
+                assert_ne!(
+                    baseline.effective_digest(false),
+                    plan.effective_digest(false)
+                );
+                let program = external_filter(&plan);
+                for (other, _, number, x, y, z) in cases {
+                    assert_eq!(
+                        action(&program, number, [x, y, z, 0, 0, 0]),
+                        if other == grant { ALLOW } else { deny },
+                        "{grant} vs {other}"
+                    );
+                }
+                if grant != syscall {
+                    let report = plan.report_for_stdio(false);
+                    assert!(report["rules"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["name"] == syscall && r["except"][0] == grant));
+                }
+                plan.apply_job_additional_deny(&[syscall.to_owned()].into());
+                let denied = external_filter(&plan);
+                assert_eq!(action(&denied, nr, [a, b, c, 0, 0, 0]), deny, "{grant}");
+            }
+        }
+    }
+
+    #[test]
+    fn external_clone_grants_keep_other_namespaces_and_compatibility_guarded() {
+        let plan = external_plan(
+            &["clone_newnet", "clone_newpid", "clone_newuser"],
+            Action::Errno,
+        );
+        let program = external_filter(&plan);
+        let allowed = (libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u64;
+        for mask in [0, allowed] {
+            let flags = mask | libc::SIGCHLD as u64;
+            assert_eq!(
+                action(&program, libc::SYS_clone, [flags, 0, 0, 0, 0, 0]),
+                ALLOW
+            );
+            for bit in [0x80, 0x20000, 0x2000000, 0x4000000, 0x8000000] {
+                assert_eq!(
+                    action(&program, libc::SYS_clone, [flags | bit, 0, 0, 0, 0, 0]),
+                    DENY
+                );
+            }
+        }
+        assert_eq!(action(&program, libc::SYS_clone3, [0; 6]), NO_SYSCALL);
+        for nr in [libc::SYS_setns, libc::SYS_mount, libc::SYS_unshare] {
+            assert_eq!(action(&program, nr, [0; 6]), DENY);
+        }
+    }
+
+    #[test]
+    fn external_async_and_scheduling_grants_keep_argument_and_pid_guards() {
+        let grants = ["fcntl_setown", "ioctl_fioasync", "sched_setscheduler_other"];
+        for (kind, deny) in [(Action::Errno, DENY), (Action::KillProcess, KILL)] {
+            let program = external_filter(&external_plan(&grants, kind));
+            let mut guard = supervisor_guard(&hypershell_policy::v1::Syscalls {
+                preset: Preset::AgentDefault,
+                action: kind,
+                additional_deny: vec![],
+                notify: vec![],
+                linux: hypershell_policy::v1::LinuxSyscallPolicy {
+                    allow_from_default: grants.map(str::to_owned).into(),
+                },
+                sockets: None,
+            })
+            .unwrap();
+            bind_guard_pid(&mut guard, 4343).unwrap();
+            for high in [0, 0xffff_ffff_0000_0000_u64] {
+                let call = |nr, a: u64, b: u64, c: u64| {
+                    let args = [high | a, high | b, high | c, 0, 0, 0];
+                    let result = action(&program, nr, args);
+                    if result == ALLOW {
+                        action(&guard.filter, nr, args)
+                    } else {
+                        result
+                    }
+                };
+                let owner = |fd, pid| call(libc::SYS_fcntl, fd, 8, pid);
+                let sched = |tid, policy| call(libc::SYS_sched_setscheduler, tid, policy, 0);
+                for fd in [0, 1, 2, 0x8000_0000, 0xffff_ffff] {
+                    assert_eq!(owner(fd, 5555), deny);
+                    assert_eq!(call(libc::SYS_ioctl, fd, 0x5452, 1), deny);
+                }
+                assert_eq!(owner(3, 5555), ALLOW);
+                assert_eq!(call(libc::SYS_ioctl, 3, 0x5452, 1), ALLOW);
+                for cmd in [10, 15] {
+                    assert_eq!(call(libc::SYS_fcntl, 3, cmd, 5555), deny);
+                }
+                for request in [0x5412, 0x541c, 0x8901, 0x8902] {
+                    assert_eq!(call(libc::SYS_ioctl, 3, request, 0), deny);
+                }
+                assert_eq!(call(libc::SYS_fcntl, 3, 4, libc::O_ASYNC as u64), deny);
+                assert_eq!(owner(3, 0), deny);
+                for pid in [4242, 4343, 0xffff_ffff] {
+                    assert_eq!(owner(3, pid), deny);
+                    assert_eq!(sched(pid, 0), deny);
+                    assert_eq!(call(libc::SYS_kill, pid, 0, 0), deny);
+                }
+                assert_eq!(sched(0, 3), ALLOW);
+                assert_eq!(sched(5555, 0), ALLOW);
+                assert_eq!(sched(5555, 3), deny);
+                assert_eq!(call(libc::SYS_sched_setparam, 5555, 0, 0), deny);
+                assert_eq!(call(libc::SYS_prlimit64, 5555, 0, 0), deny);
+            }
+            assert_eq!(bind_guard_pid(&mut guard, 4444), Err(libc::EINVAL));
         }
     }
 

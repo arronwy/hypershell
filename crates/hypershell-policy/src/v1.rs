@@ -105,6 +105,8 @@ pub enum DevicesDefault {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Isolation {
+    #[serde(skip_serializing_if = "UserMountMode::is_required")]
+    pub user_mount_mode: UserMountMode,
     pub process_view: String,
     pub ipc_scope: String,
     pub hostname_scope: String,
@@ -938,8 +940,17 @@ impl PolicyDocumentV1 {
         let process_backend = local_process_backend(&runtime.backend);
         let filesystem = read_filesystem(&scope, &mut v, &runtime.backend);
         let isolation = read_isolation(&scope, &mut v, &runtime.backend);
+        if isolation.user_mount_mode == UserMountMode::External {
+            validate_external_user_mount(&mut v, &runtime, &isolation, &filesystem);
+        }
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
+        if let Err(message) = syscalls
+            .linux
+            .validate_user_mount(isolation.user_mount_mode)
+        {
+            v.error("syscalls.allow_from_default".into(), message);
+        }
         let network = read_network(&scope, &mut v, &runtime.backend);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);
@@ -1487,6 +1498,7 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Isolati
             &format!("Unix views cannot be enforced by {backend}"),
         );
         return Isolation {
+            user_mount_mode: UserMountMode::Required,
             process_view: "inherit".into(),
             ipc_scope: "inherit".into(),
             hostname_scope: "inherit".into(),
@@ -1496,8 +1508,28 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Isolati
     let t = root.child(
         v,
         "isolation",
-        &["process_view", "ipc_scope", "hostname_scope", "hostname"],
+        &[
+            "user_mount_mode",
+            "process_view",
+            "ipc_scope",
+            "hostname_scope",
+            "hostname",
+        ],
     );
+    if backend != "linux.process" {
+        t.prohibit(
+            v,
+            "user_mount_mode",
+            "requires runtime.backend = linux.process",
+        );
+    }
+    let user_mount_mode = if t.has("user_mount_mode")
+        && t.choice(v, "user_mount_mode", &["required", "external"], "required") == "external"
+    {
+        UserMountMode::External
+    } else {
+        UserMountMode::Required
+    };
     let scopes = ["private", "inherit"];
     let process_view = t.choice(v, "process_view", &scopes, "private");
     let ipc_scope = t.choice(v, "ipc_scope", &scopes, "private");
@@ -1516,10 +1548,60 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Isolati
         })
     };
     Isolation {
+        user_mount_mode,
         process_view,
         ipc_scope,
         hostname_scope,
         hostname,
+    }
+}
+
+// Only check requirements expressed by the declaration. The caller owns the
+// outer namespace setup, which cannot be established from the profile.
+fn validate_external_user_mount(
+    v: &mut Validator,
+    runtime: &Runtime,
+    isolation: &Isolation,
+    filesystem: &Filesystem,
+) {
+    if runtime.required_controls.iter().any(|c| c == "isolation") {
+        v.error(
+            "runtime.required_controls".into(),
+            "mandatory isolation conflicts with external user_mount_mode",
+        );
+    }
+    for (field, scope) in [
+        ("process_view", &isolation.process_view),
+        ("ipc_scope", &isolation.ipc_scope),
+        ("hostname_scope", &isolation.hostname_scope),
+    ] {
+        if scope == "private" {
+            v.error(
+                format!("isolation.{field}"),
+                "external user_mount_mode requires inherit",
+            );
+        }
+    }
+    if filesystem.devices_default != DevicesDefault::All {
+        v.error(
+            "filesystem.devices_default".into(),
+            "external user_mount_mode requires all because it inherits the device view",
+        );
+    }
+    if !filesystem.deny.is_empty() {
+        v.error(
+            "filesystem.deny".into(),
+            "path masking requires a private mount namespace",
+        );
+    }
+    // Landlock cannot subtract write access inherited from the root grant.
+    if filesystem.read_write.iter().any(|p| p == "/")
+        && (!filesystem.read_only.is_empty() || !filesystem.read_only_if_exists.is_empty())
+    {
+        v.error(
+            "filesystem.read_write".into(),
+            "external user_mount_mode cannot protect read-only paths beneath a writable root",
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-//! Mandatory Linux filesystem boundary, independent of Landlock.
+//! Private mount construction or pinned Landlock grants in an external view.
 //!
 //! Parent preparation pins and validates every mount source.
 //! The fork child builds a detached, empty tmpfs, attaches those
@@ -24,6 +24,7 @@ use std::{
 mod alias;
 mod deny;
 mod devices;
+mod external;
 use alias::{Alias, RequestedAlias};
 use deny::DenyMounts;
 use devices::DevicePlan;
@@ -102,7 +103,8 @@ pub(crate) struct NamespacePlan {
     controller_gid: u32,
     task_groups: Vec<u32>,
     cap_mask: u64,
-    staging: Staging,
+    // Only private plans allocate a staging directory. External plans cannot mount.
+    staging: Option<Staging>,
     grants: Vec<Grant>,
     deny_mounts: DenyMounts,
     devices: DevicePlan,
@@ -396,6 +398,15 @@ impl NamespacePlan {
         aliases: Vec<Alias>,
         root_access: bool,
     ) -> Result<Self, LaunchError> {
+        Self::build_plan(grants, aliases, root_access, Some(Staging::new()?))
+    }
+
+    fn build_plan(
+        grants: Vec<Grant>,
+        aliases: Vec<Alias>,
+        root_access: bool,
+        staging: Option<Staging>,
+    ) -> Result<Self, LaunchError> {
         crate::kernel_compat::initialize();
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
@@ -416,7 +427,7 @@ impl NamespacePlan {
                     .iter()
                     .map(|alias| (&alias.path, alias.readonly_mount.then_some(alias.directory))),
             );
-        for (path, directory) in scaffold_paths {
+        for (path, directory) in scaffold_paths.filter(|_| staging.is_some()) {
             if root_access && !reserved_tree(path) {
                 continue;
             }
@@ -444,7 +455,7 @@ impl NamespacePlan {
             controller_gid: gid,
             task_groups: Vec::new(),
             cap_mask: 0,
-            staging: Staging::new()?,
+            staging,
             grants,
             deny_mounts: DenyMounts::default(),
             devices: DevicePlan::default(),
@@ -499,6 +510,9 @@ impl NamespacePlan {
     }
 
     pub(super) fn devices_report(&self) -> serde_json::Value {
+        if self.staging.is_none() {
+            return serde_json::json!({"mode":"all", "owner":"external", "private_procfs":false});
+        }
         let mut report = self.devices.report();
         if let Some(report) = report.as_object_mut() {
             if self.inherited_procfs {
@@ -562,9 +576,9 @@ impl NamespacePlan {
         &mut self,
         subject: &crate::identity::Subject,
     ) -> Result<(), LaunchError> {
-        if subject.switched {
+        if let Some(staging) = self.staging.as_ref().filter(|_| subject.switched) {
             crate::identity::set_resource_owner(
-                self.staging.directory.as_raw_fd(),
+                staging.directory.as_raw_fd(),
                 subject.uid,
                 subject.gid,
             )?;
@@ -581,7 +595,7 @@ impl NamespacePlan {
     }
 
     pub(crate) fn needs_controller_mapping(&self) -> bool {
-        (self.controller_uid, self.controller_gid) != (self.uid, self.gid)
+        self.staging.is_some() && (self.controller_uid, self.controller_gid) != (self.uid, self.gid)
     }
 
     pub(crate) fn write_controller_maps(&self, proc_dir: RawFd) -> io::Result<()> {
@@ -612,7 +626,19 @@ impl NamespacePlan {
     }
 
     pub(crate) unsafe fn install_capabilities(&self) -> Result<(), i32> {
+        if self.staging.is_none() {
+            // The reserved subreaper is forked later. It needs its original
+            // signal authority for adopted children of other UIDs.
+            return Ok(());
+        }
         unsafe { crate::identity::install_capabilities(self.cap_mask) }
+    }
+
+    pub(super) unsafe fn restrict_external_payload(&self) -> Result<(), i32> {
+        if self.staging.is_none() {
+            unsafe { crate::identity::restrict_external_capabilities(self.cap_mask) }?;
+        }
+        Ok(())
     }
 
     /// Mount the private read-only procfs from the workload branch, after
@@ -719,6 +745,9 @@ impl NamespacePlan {
     /// pathname even if its host entry is renamed. A directory grant instead
     /// exposes live directory entries, including the target of nested mounts.
     pub(super) fn pins_script_path(&self, script: &CStr) -> bool {
+        if self.staging.is_none() {
+            return false;
+        }
         let script = Path::new(std::ffi::OsStr::from_bytes(script.to_bytes()));
         let exact_mount = |script: &Path| {
             self.grants.iter().any(|grant| {
@@ -814,6 +843,9 @@ impl NamespacePlan {
         controller_mapping: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
         unsafe {
+            let Some(staging) = &self.staging else {
+                return self.enter_external(ingress);
+            };
             if self.grants.len() > MAX_MOUNTS {
                 return Err(libc::E2BIG);
             }
@@ -941,7 +973,7 @@ impl NamespacePlan {
             // directory that still lives in a detached fsmount. The mount is
             // private, so the parent still sees the original empty directory.
             let attached = cvt(libc::open(
-                self.staging.path.as_ptr(),
+                staging.path.as_ptr(),
                 libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             ) as libc::c_long)? as RawFd;
             let mut attached_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -949,9 +981,7 @@ impl NamespacePlan {
                 return Err(errno());
             }
             let attached_stat = attached_stat.assume_init();
-            if attached_stat.st_dev != self.staging.device
-                || attached_stat.st_ino != self.staging.inode
-            {
+            if attached_stat.st_dev != staging.device || attached_stat.st_ino != staging.inode {
                 return Err(libc::EXDEV);
             }
             cvt(libc::syscall(
@@ -1010,7 +1040,7 @@ impl NamespacePlan {
                     libc::close(tree);
                 }
             }
-            let mask_source = self.staging.name.as_c_str();
+            let mask_source = staging.name.as_c_str();
             let needs_mask_file =
                 self.devices.needs_mask_file() || self.deny_mounts.needs_mask_file();
             if needs_mask_file {
@@ -1154,8 +1184,8 @@ impl NamespacePlan {
                 libc::close(alias.source.as_raw_fd());
             }
             self.devices.close_sources();
-            libc::close(self.staging.directory.as_raw_fd());
-            libc::close(self.staging.parent.as_raw_fd());
+            libc::close(staging.directory.as_raw_fd());
+            libc::close(staging.parent.as_raw_fd());
             Ok(())
         }
     }
@@ -1623,16 +1653,27 @@ impl Staging {
                 device: stat.st_dev,
                 inode: stat.st_ino,
             };
-            if stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o7777 != 0o700 {
-                return Err(invalid(
-                    "namespace staging must be owned by the current user with mode 0700",
-                ));
-            }
+            Self::check_permissions(stat.st_uid, stat.st_mode)?;
             return Ok(staging);
         }
         Err(invalid(
             "cannot reserve private namespace staging directory",
         ))
+    }
+
+    fn check_permissions(owner: libc::uid_t, mode: libc::mode_t) -> Result<(), LaunchError> {
+        if owner != unsafe { libc::geteuid() } {
+            return Err(invalid(
+                "namespace staging must be owned by the current user",
+            ));
+        }
+        // A setgid parent can add S_ISGID even when mkdirat requests 0700.
+        if mode & 0o7777 != 0o700 {
+            return Err(LaunchError::Unsupported(
+                "namespace staging requires mode 0700",
+            ));
+        }
+        Ok(())
     }
 }
 impl Drop for Staging {
@@ -1668,13 +1709,36 @@ impl Drop for Staging {
 /// Install the real empty-root workflow in a disposable child. Feature failure
 /// returns its errno; infrastructure failure (fork, timeout, report, reap) is IO.
 pub(crate) fn probe() -> io::Result<Result<(), i32>> {
+    probe_with_staging(Staging::new())
+}
+
+fn probe_with_staging(staging: Result<Staging, LaunchError>) -> io::Result<Result<(), i32>> {
+    // A usable staging directory is needed only for private mount views.
+    let staging = match staging {
+        Ok(staging) => staging,
+        Err(LaunchError::Unsupported(_)) => return Ok(Err(libc::EACCES)),
+        Err(LaunchError::Io(error)) => match error.raw_os_error() {
+            Some(
+                errno @ (libc::EROFS
+                | libc::EACCES
+                | libc::EPERM
+                | libc::ENOENT
+                | libc::ELOOP
+                | libc::ENOTDIR
+                | libc::EDQUOT
+                | libc::ENOSPC),
+            ) => return Ok(Err(errno)),
+            _ => return Err(error),
+        },
+        Err(error) => return Err(io::Error::other(error)),
+    };
     // A real file mount exercises open_tree/openat2/move_mount as well as root
     // construction; an empty plan would miss missing or filtered mount APIs.
     let source = super::landlock::open_path(Path::new("/dev/null"))?;
     if !is_device(&stat_fd(source.as_raw_fd())?, 1, 3) {
         return Ok(Err(libc::ENODEV));
     }
-    let plan = NamespacePlan::from_grants(
+    let plan = NamespacePlan::build_plan(
         vec![Grant {
             path: PathBuf::from("/dev/null"),
             host_path: CString::new("/dev/null").unwrap(),
@@ -1689,6 +1753,7 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
         }],
         Vec::new(),
         false,
+        Some(staging),
     )
     .map_err(io::Error::other)?;
     probe_attempt(|| unsafe { plan.install().and_then(|()| plan.install_capabilities()) })
@@ -1875,6 +1940,30 @@ mod tests {
         filesystem,
         policy::{CompileContext, PolicyCompiler},
     };
+
+    #[test]
+    fn private_staging_failure_does_not_hide_other_controls() {
+        let failed = |errno| probe_with_staging(Err(io::Error::from_raw_os_error(errno).into()));
+        for errno in [libc::EROFS, libc::EACCES, libc::ENOENT, libc::ELOOP] {
+            assert_eq!(failed(errno).unwrap(), Err(errno));
+        }
+        // A process-wide resource failure is still a probe infrastructure error.
+        assert_eq!(
+            failed(libc::EMFILE).unwrap_err().raw_os_error(),
+            Some(libc::EMFILE)
+        );
+    }
+
+    #[test]
+    fn unsupported_staging_permissions_only_disable_private_mounts() {
+        let uid = unsafe { libc::geteuid() };
+        Staging::check_permissions(uid, 0o700).unwrap();
+        let error = Staging::check_permissions(uid, 0o2700).unwrap_err();
+        assert_eq!(probe_with_staging(Err(error)).unwrap(), Err(libc::EACCES));
+        // An unexpected owner is still fatal, even on a setgid filesystem.
+        let error = Staging::check_permissions(uid ^ 1, 0o2700).unwrap_err();
+        assert!(probe_with_staging(Err(error)).is_err());
+    }
 
     #[test]
     fn root_screening_rejects_uninspectable_and_unbindable_mounts() {
