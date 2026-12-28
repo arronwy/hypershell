@@ -627,6 +627,19 @@ mod tests {
     }
 
     #[test]
+    fn program_data_acl_allows_siblings_but_preserves_parent_protection() {
+        let scope = AclScope::ProgramDataScratchParent;
+        assert!(check_sddl("O:SYD:(A;OICI;FA;;;SY)(A;;0x116;;;BU)", scope).is_ok());
+        for description in [
+            "O:SYD:(A;OICI;FA;;;SY)(A;;0x40;;;BU)", // FILE_DELETE_CHILD
+            "O:SYD:(A;OICI;FA;;;SY)(A;;WD;;;BU)",   // WRITE_DAC
+            "O:SYD:(A;;FA;;;SY)",                  // missing inheritable SYSTEM ACE
+        ] {
+            assert!(check_sddl(description, scope).is_err(), "{description}");
+        }
+    }
+
+    #[test]
     fn record_descriptor_allows_trusted_inheritance_but_not_untrusted_owner_or_acl() {
         for description in [
             "O:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)",

@@ -53,6 +53,16 @@ pub(crate) struct Launch<'a> {
     pub private_desktop: &'a OsStr,
 }
 
+pub(crate) const PRIVATE_DIRECTORIES: &[&str] = &[
+    "APPDATA",
+    "HOME",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+];
+
 /// Build the initial environment without inheriting the controller's home or secrets.
 /// The trusted caller must already have provisioned and verified the private directory.
 pub(crate) fn private_environment(
@@ -62,17 +72,11 @@ pub(crate) fn private_environment(
     let system = environment_path(system_root)?;
     let private = environment_path(private_root)?;
     let mut values = vec![("SystemRoot".into(), system)];
-    for key in [
-        "APPDATA",
-        "HOME",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "USERPROFILE",
-    ] {
-        values.push((key.into(), private.to_owned()));
-    }
+    values.extend(
+        PRIVATE_DIRECTORIES
+            .iter()
+            .map(|&key| (key.into(), private.clone())),
+    );
     Ok(values)
 }
 
@@ -133,25 +137,21 @@ pub(crate) fn add_command_environment(
         return Ok(());
     };
 
-    let workspace = git_path(workspace)?;
-    // Hook paths are resolved beneath this pinned executable, which has no
-    // children. This also works when invoking native Git directly from Windows.
-    let hooks = git_path(&git_root.join(r"cmd\git.exe"))?;
-    values.extend([
-        ("GIT_CONFIG_COUNT".into(), "4".into()),
-        ("GIT_CONFIG_KEY_0".into(), "safe.directory".into()),
-        // The empty entry resets any safe.directory values from lower scopes.
-        ("GIT_CONFIG_VALUE_0".into(), "".into()),
-        ("GIT_CONFIG_KEY_1".into(), "safe.directory".into()),
-        ("GIT_CONFIG_VALUE_1".into(), workspace),
-        ("GIT_CONFIG_KEY_2".into(), "core.hooksPath".into()),
-        ("GIT_CONFIG_VALUE_2".into(), hooks),
-        // The fsmonitor hook uses its own command rather than core.hooksPath.
-        ("GIT_CONFIG_KEY_3".into(), "core.fsmonitor".into()),
-        ("GIT_CONFIG_VALUE_3".into(), "false".into()),
-        // Preserve command config when MSYS launches the native Git image.
-        ("MSYS2_ENV_CONV_EXCL".into(), "GIT_CONFIG_VALUE_".into()),
-    ]);
+    // Reset inherited safe.directory values. Pin the hook path beneath the
+    // Git executable and disable the independent fsmonitor hook.
+    let config = [
+        ("safe.directory", OsString::new()),
+        ("safe.directory", git_path(workspace)?),
+        ("core.hooksPath", git_path(&git_root.join(r"cmd\git.exe"))?),
+        ("core.fsmonitor", "false".into()),
+    ];
+    values.push(("GIT_CONFIG_COUNT".into(), config.len().to_string().into()));
+    for (index, (key, value)) in config.into_iter().enumerate() {
+        values.push((format!("GIT_CONFIG_KEY_{index}").into(), key.into()));
+        values.push((format!("GIT_CONFIG_VALUE_{index}").into(), value));
+    }
+    // Preserve command config when MSYS launches the native Git image.
+    values.push(("MSYS2_ENV_CONV_EXCL".into(), "GIT_CONFIG_VALUE_".into()));
     Ok(())
 }
 
@@ -882,8 +882,7 @@ mod tests {
         let workspace = Path::new(r"C:\workspace");
         let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
         pairs.push(("PATH".into(), OsString::new()));
-        add_command_environment(&mut pairs, system, &program, workspace, Some(git), true)
-            .unwrap();
+        add_command_environment(&mut pairs, system, &program, workspace, Some(git), true).unwrap();
         assert!(pairs.contains(&("PATH".into(), OsString::new())));
         assert!(pairs.contains(&("GIT_CONFIG_COUNT".into(), "4".into())));
     }

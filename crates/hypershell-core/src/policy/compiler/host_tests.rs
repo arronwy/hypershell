@@ -60,7 +60,11 @@ fn profile_sources_share_final_grants_and_job_filtered_path() {
         kept.as_path(),
     ])
     .unwrap();
-    let mut table: toml::Table = DEFAULT_PROFILE_SOURCE.parse().unwrap();
+    let source = BUILTIN_PROFILES
+        .iter()
+        .find_map(|&(name, source)| (name == DEFAULT_PROFILE).then_some(source))
+        .unwrap();
+    let mut table: toml::Table = source.parse().unwrap();
     table["identity"]["inherit_environment"] = toml::Value::Array(vec!["PATH".into()]);
     table["identity"]["environment"]
         .as_table_mut()

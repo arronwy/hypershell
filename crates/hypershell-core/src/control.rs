@@ -794,13 +794,9 @@ mod tests {
     use super::*;
 
     fn registry() -> Registry {
-        let mut compiler = PolicyCompiler::new(None);
-        compiler
-            .register_builtin(DEFAULT_PROFILE, crate::policy::DEFAULT_PROFILE_SOURCE)
-            .unwrap();
         Registry {
             instance_id: "test-instance".into(),
-            compiler,
+            compiler: PolicyCompiler::with_builtin_profiles(None).unwrap(),
             policies: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }

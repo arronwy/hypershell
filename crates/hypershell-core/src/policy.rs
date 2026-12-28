@@ -20,64 +20,68 @@ pub const DEFAULT_PROFILE: &str = "python-code";
 pub const DEFAULT_PROFILE: &str = "macos-tool-execution";
 #[cfg(windows)]
 pub const DEFAULT_PROFILE: &str = "windows-tool-execution";
-#[cfg(target_os = "linux")]
-pub const DEFAULT_PROFILE_SOURCE: &str = include_str!("../../../profiles/python-code.toml");
-#[cfg(target_os = "macos")]
-pub const DEFAULT_PROFILE_SOURCE: &str =
-    include_str!("../../../profiles/macos/tool-execution.toml");
-#[cfg(windows)]
-pub const DEFAULT_PROFILE_SOURCE: &str =
-    include_str!("../../../profiles/windows/tool-execution.toml");
-
-#[cfg(target_os = "linux")]
-pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/default.toml");
-#[cfg(target_os = "macos")]
-pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/macos/default.toml");
-#[cfg(windows)]
-pub const DEFAULT_SELECTOR_SOURCE: &str = include_str!("../../../profiles/windows/default.toml");
-
-#[cfg(target_os = "linux")]
 pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+    #[cfg(target_os = "linux")]
+    ("default", include_str!("../../../profiles/default.toml")),
+    #[cfg(target_os = "macos")]
+    (
+        "default",
+        include_str!("../../../profiles/macos/default.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        "default",
+        include_str!("../../../profiles/windows/default.toml"),
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/python-code.toml"),
+    ),
+    #[cfg(target_os = "macos")]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/macos/tool-execution.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/windows/tool-execution.toml"),
+    ),
+    #[cfg(target_os = "linux")]
     (
         "agent-base",
         include_str!("../../../profiles/agent-base.toml"),
     ),
+    #[cfg(target_os = "linux")]
     ("hermes", include_str!("../../../profiles/hermes.toml")),
+    #[cfg(target_os = "linux")]
     ("openclaw", include_str!("../../../profiles/openclaw.toml")),
+    #[cfg(target_os = "linux")]
     (
         "linux-network-proxy",
         include_str!("../../../profiles/linux-network-proxy.toml"),
     ),
+    #[cfg(target_os = "linux")]
     (
         "jiuwenswarm",
         include_str!("../../../profiles/jiuwenswarm.toml"),
     ),
-];
-
-#[cfg(windows)]
-pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
+    #[cfg(windows)]
     (
         "windows-network-host",
         include_str!("../../../profiles/windows/network-host.toml"),
     ),
+    #[cfg(windows)]
     (
         "windows-network-proxy",
         include_str!("../../../profiles/windows/network-proxy.toml"),
     ),
+    #[cfg(windows)]
     (
         "windows-legacy",
         include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
     ),
-];
-
-#[cfg(target_os = "macos")]
-pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
-    ("default", DEFAULT_SELECTOR_SOURCE),
-    (DEFAULT_PROFILE, DEFAULT_PROFILE_SOURCE),
 ];
 
 /// Validate a profile registry name using the exact rules the compiler applies
@@ -514,6 +518,15 @@ impl PolicyCompiler {
             next_generation: 1,
             environment: std::env::vars_os().collect(),
         }
+    }
+
+    /// Load the bundled profiles for a native CLI or serve runtime.
+    pub fn with_builtin_profiles(user_dir: Option<PathBuf>) -> Result<Self, PolicyError> {
+        let mut compiler = Self::new(user_dir);
+        for &(name, source) in BUILTIN_PROFILES {
+            compiler.register_builtin(name, source)?;
+        }
+        Ok(compiler)
     }
 
     pub fn register_builtin(&mut self, name: &str, source: &str) -> Result<(), PolicyError> {

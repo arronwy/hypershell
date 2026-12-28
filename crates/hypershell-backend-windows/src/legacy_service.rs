@@ -103,7 +103,7 @@ fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
     let result = {
         let coordinator = crate::legacy_trial::TrialCoordinator::new(&installed);
         // Borrow the pipes so even a failed worker holds its endpoint until all workers exit.
-        std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for pipe in std::iter::once(&mut first).chain(&mut peers) {
                 let worker = std::thread::Builder::new().spawn_scoped(scope, || {
@@ -122,8 +122,12 @@ fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
                     .expect("Legacy worker panic handled in worker")?;
             }
             Ok(())
-        })
+        });
+        let stopping = publish(status, SERVICE_STOP_PENDING, NO_ERROR);
+        let cleanup = coordinator.shutdown();
+        result.and(stopping).and(cleanup)
     };
+    #[cfg(not(feature = "legacy-dev-trial"))]
     publish(status, SERVICE_STOP_PENDING, NO_ERROR)?;
     result
 }

@@ -61,13 +61,12 @@ pub(crate) struct Namespace {
     marker: File,
     marker_text: Vec<u8>,
     reservations: Vec<File>,
-    scratch: Option<(PathBuf, File)>,
+    scratch: TaskScratch,
 }
 
 impl Namespace {
     pub(crate) fn begin(
         root: &TrustedJournalDir,
-        install_path: &Path,
         workspace: BorrowedHandle<'_>,
         workspace_path: &Path,
         workspace_id: FileIdentity,
@@ -77,7 +76,7 @@ impl Namespace {
         installation_id: &str,
     ) -> io::Result<Self> {
         crate::legacy_identity::pinned_sid(worker)?;
-        let scratch_parent = scratch_parent(root, install_path, scratch)?;
+        let scratch_parent = pin_scratch_parent(root, scratch_parent_path(scratch)?)?;
         let scratch_name = scratch_name(scratch)?;
         if reserved.len() > MAX_RESERVED {
             return Err(io::Error::other(
@@ -124,33 +123,24 @@ impl Namespace {
         marker.write_all(&marker_text)?;
         marker.sync_all()?;
 
-        let mut reservations = Vec::new();
-        let setup = (|| -> io::Result<(PathBuf, File)> {
-            for (slot, name) in reserved.iter().enumerate() {
-                let leaf = reserved_leaf(name)?;
-                let directory = create_protected(
-                    workspace,
-                    OsStr::new(leaf),
-                    &header.directory_sddl(slot, Some(worker)),
-                )?;
-                record_created(&mut marker, &mut marker_text, name, &directory)?;
-                reservations.push(directory);
-            }
+        // A failed create or receipt leaves the marker for trusted recovery.
+        let mut create = |parent, path: &Path, leaf: &str, slot| {
             let directory = create_protected(
-                scratch_parent.handle(),
-                OsStr::new(scratch_name),
-                &header.directory_sddl(MAX_RESERVED, Some(worker)),
+                parent,
+                OsStr::new(leaf),
+                &header.directory_sddl(slot, Some(worker)),
             )?;
-            record_created(&mut marker, &mut marker_text, scratch, &directory)?;
-            Ok((scratch.to_owned(), directory))
-        })();
-        let scratch = match setup {
-            Ok(scratch) => Some(scratch),
-            Err(error) => {
-                // Don't clear the marker on an uncertain create/persistence
-                // failure; preserve identities for trusted recovery.
-                return Err(error);
-            }
+            record_created(&mut marker, &mut marker_text, path, &directory)?;
+            Ok::<_, io::Error>(directory)
+        };
+        let reservations = reserved
+            .iter()
+            .enumerate()
+            .map(|(slot, path)| create(workspace, path, reserved_leaf(path)?, slot))
+            .collect::<io::Result<_>>()?;
+        let scratch = TaskScratch {
+            path: scratch.to_owned(),
+            directory: create(scratch_parent.handle(), scratch, scratch_name, MAX_RESERVED)?,
         };
         Ok(Self {
             marker,
@@ -161,10 +151,6 @@ impl Namespace {
     }
 
     pub(crate) fn task_scratch(&self, leaf: &OsStr, logon: &str) -> io::Result<TaskScratch> {
-        let (root, handle) = self
-            .scratch
-            .as_ref()
-            .ok_or_else(|| io::Error::other("missing Legacy scratch"))?;
         // The protected child grants access to exactly one logon session.
         // The worker account cannot delete or replace this directory through
         // the parent because the shared scratch ACL omits DELETE_CHILD.
@@ -173,26 +159,18 @@ impl Namespace {
         let acl = format!(
             "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{logon})(A;OICIIO;0x10000;;;{logon})"
         );
-        let directory = create_protected(handle.as_handle(), leaf, &acl)?;
+        let directory = create_protected(self.scratch.directory.as_handle(), leaf, &acl)?;
         Ok(TaskScratch {
-            path: root.join(leaf),
+            path: self.scratch.path.join(leaf),
             directory,
         })
     }
 
     /// Caller may only invoke this once the same Job is confirmed empty and
     /// filesystem ACLs restored. A failed cleanup leaves the admission marker.
-    pub(crate) fn finish(mut self, root: &TrustedJournalDir) -> io::Result<()> {
-        let (_, scratch) = self
-            .scratch
-            .take()
-            .ok_or_else(|| io::Error::other("missing Legacy scratch"))?;
-        let mut left = MAX_OBJECTS;
-        remove_descendants(&scratch, 0, &mut left)
-            .map_err(|error| io::Error::other(format!("Legacy scratch contents: {error}")))?;
-        retire_record(scratch)
-            .map_err(|error| io::Error::other(format!("Legacy scratch directory: {error}")))?;
-        for directory in self.reservations.drain(..).rev() {
+    pub(crate) fn finish(self, root: &TrustedJournalDir) -> io::Result<()> {
+        self.scratch.finish()?;
+        for directory in self.reservations.into_iter().rev() {
             // No recurse: these are protected reserved names; a surprise
             // entry blocks cleanup rather than losing a caller's file.
             retire_record(directory).map_err(|error| {
@@ -214,9 +192,7 @@ impl TaskScratch {
     }
 
     pub(crate) fn finish(self) -> io::Result<()> {
-        let mut left = MAX_OBJECTS;
-        remove_descendants(&self.directory, 0, &mut left)?;
-        retire_record(self.directory)
+        retire_scratch(self.directory)
     }
 }
 
@@ -381,20 +357,27 @@ pub(crate) fn recover(
             path.parent().unwrap_or(Path::new("")),
             Path::new(&header.workspace),
         )? || targets
-            .insert(leaf, (path, workspace.handle(), false, slot, None))
+            .insert(leaf, (path, workspace.handle(), slot, None))
             .is_some()
         {
             return Err(io::Error::other("invalid Legacy reserved recovery path"));
         }
     }
     let scratch = Path::new(&header.scratch);
-    let scratch_parent = scratch_parent(root, install_path, scratch)?;
+    let parent = scratch_parent_path(scratch)?;
+    // Only recovery can use the older installation-root location. Both
+    // paths feed the same stamped identity and bounded cleanup checks.
+    let pinned_parent = if same_local_path(parent, install_path)? {
+        None
+    } else {
+        Some(pin_scratch_parent(root, parent)?)
+    };
+    let scratch_parent = pinned_parent
+        .as_ref()
+        .map_or_else(|| root.as_handle(), |p| p.handle());
     let leaf = scratch_name(scratch)?;
     if targets
-        .insert(
-            leaf,
-            (scratch, scratch_parent.handle(), true, MAX_RESERVED, None),
-        )
+        .insert(leaf, (scratch, scratch_parent, MAX_RESERVED, None))
         .is_some()
     {
         return Err(io::Error::other("invalid Legacy scratch recovery path"));
@@ -416,7 +399,7 @@ pub(crate) fn recover(
             return Err(io::Error::other("invalid Legacy namespace receipt"));
         };
         let leaf = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-        let (expected, _, _, _, id) = targets
+        let (expected, _, _, id) = targets
             .get_mut(leaf)
             .ok_or_else(|| io::Error::other("unexpected Legacy namespace receipt"))?;
         if *expected != path || id.is_some() || index == 0 || serial != root.volume_serial() {
@@ -434,7 +417,8 @@ pub(crate) fn recover(
     // Validate all handles before touching any target. For a missing recorded
     // target, also verify it did not move elsewhere on the pinned volume.
     let mut pinned = Vec::new();
-    for (leaf, (path, parent, is_scratch, slot, id)) in targets {
+    for (leaf, (_, parent, slot, id)) in targets {
+        let is_scratch = slot == MAX_RESERVED;
         match relative(parent, OsStr::new(leaf), null_mut(), false) {
             Ok(file) => {
                 let actual = FileIdentity::inspect(&file)?;
@@ -462,7 +446,7 @@ pub(crate) fn recover(
                 }
                 // No recursion without a receipt: the worker cannot have
                 // started before all receipts were flushed. Delete only empty.
-                pinned.push((path, file, is_scratch && id.is_some()));
+                pinned.push((file, is_scratch && id.is_some()));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(id) = id {
@@ -477,52 +461,34 @@ pub(crate) fn recover(
         }
     }
 
-    for (_, file, is_scratch) in pinned {
-        if is_scratch {
-            remove_descendants(&file, 0, &mut { MAX_OBJECTS })?;
+    for (file, recurse) in pinned {
+        if recurse {
+            retire_scratch(file)?;
+        } else {
+            // Reservations and creations without a receipt must be empty.
+            retire_record(file)?;
         }
-        // Protected reservations are deleted only if empty.
-        retire_record(file)?;
     }
     retire_marker(root, marker, &bytes)
 }
 
-enum ScratchParent<'a> {
-    Installation(&'a TrustedJournalDir),
-    ProgramData(crate::legacy_file_plan::PinnedObject),
-}
-
-impl ScratchParent<'_> {
-    fn handle(&self) -> BorrowedHandle<'_> {
-        match self {
-            Self::Installation(root) => root.as_handle(),
-            Self::ProgramData(parent) => parent.handle(),
-        }
-    }
-}
-
-fn scratch_parent<'a>(
-    root: &'a TrustedJournalDir,
-    install: &Path,
-    scratch: &Path,
-) -> io::Result<ScratchParent<'a>> {
-    use crate::legacy_file_plan::same_local_path;
-
-    let parent = scratch
-        .parent()
-        .ok_or_else(|| io::Error::other("missing scratch parent"))?;
-    // Recover markers created by previous installations without broadening
-    // the set of directories recovery may use.
-    if same_local_path(parent, install)? {
-        return Ok(ScratchParent::Installation(root));
-    }
+fn pin_scratch_parent(
+    root: &TrustedJournalDir,
+    parent: &Path,
+) -> io::Result<crate::legacy_file_plan::PinnedObject> {
     let pinned = crate::legacy_file_plan::pin_program_data_scratch_parent()?;
-    if !same_local_path(parent, &pinned.object.path)?
+    if !crate::legacy_file_plan::same_local_path(parent, &pinned.object.path)?
         || root.volume_serial() != pinned.object.identity.volume_serial
     {
         return Err(io::Error::other("invalid Legacy scratch parent or volume"));
     }
-    Ok(ScratchParent::ProgramData(pinned))
+    Ok(pinned)
+}
+
+fn scratch_parent_path(scratch: &Path) -> io::Result<&Path> {
+    scratch
+        .parent()
+        .ok_or_else(|| io::Error::other("missing scratch parent"))
 }
 
 fn scratch_name(scratch: &Path) -> io::Result<&str> {
@@ -723,6 +689,14 @@ fn scratch_entries(root: &File, left: &mut usize) -> io::Result<Vec<OsString>> {
     }
 }
 
+fn retire_scratch(directory: File) -> io::Result<()> {
+    let mut left = MAX_OBJECTS;
+    remove_descendants(&directory, 0, &mut left)
+        .map_err(|error| io::Error::other(format!("Legacy scratch contents: {error}")))?;
+    retire_record(directory)
+        .map_err(|error| io::Error::other(format!("Legacy scratch directory: {error}")))
+}
+
 fn remove_descendants(root: &File, depth: usize, left: &mut usize) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(io::Error::other("Legacy scratch depth exceeded"));
@@ -758,6 +732,42 @@ mod tests {
         let scratch = install.join("hypershell-test");
         assert_eq!(scratch_name(&scratch).unwrap(), "hypershell-test");
         assert!(scratch_name(Path::new("C:/ProgramData/unrelated-directory")).is_err());
+    }
+
+    #[test]
+    fn scratch_retirement_preserves_shared_file_and_empty_only_reservations() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-scratch-retirement-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let result = (|| -> io::Result<()> {
+            let scratch = root.join("scratch");
+            let reserved = root.join("reserved");
+            let original = root.join("original.txt");
+            fs::create_dir_all(scratch.join("task"))?;
+            fs::create_dir(&reserved)?;
+            fs::write(&original, b"original")?;
+            fs::hard_link(&original, scratch.join("task/linked.txt"))?;
+            fs::write(reserved.join("keep.txt"), b"reserved")?;
+
+            let parent = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)?;
+            let open = |name| relative(parent.as_handle(), OsStr::new(name), null_mut(), false);
+            assert!(retire_record(open("reserved")?).is_err());
+            assert_eq!(fs::read(reserved.join("keep.txt"))?, b"reserved");
+            retire_scratch(open("scratch")?)?;
+            assert!(!scratch.exists());
+            assert_eq!(fs::read(&original)?, b"original");
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
     }
 
     #[test]

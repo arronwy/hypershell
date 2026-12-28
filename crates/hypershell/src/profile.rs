@@ -197,12 +197,7 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
         #[cfg(windows)]
         uid: 0,
     };
-    let mut compiler = PolicyCompiler::new(user_directory());
-    for (name, source) in BUILTINS {
-        compiler
-            .register_builtin(name, source)
-            .map_err(Error::from)?;
-    }
+    let compiler = PolicyCompiler::with_builtin_profiles(user_directory())?;
     Ok((compiler, context))
 }
 

@@ -2,6 +2,7 @@
 //! A successful plan is not enforcement: the provisioner must protect against
 //! namespace/ACL races while applying and verifying the plan before launch.
 
+use crate::legacy_acl::FileIdentity;
 use hypershell_core::{
     execution::ExecutionError,
     policy::{v1::WINDOWS_LEGACY_BACKEND, PolicySnapshot},
@@ -20,11 +21,9 @@ use std::{
 use windows_sys::Win32::{
     Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Storage::FileSystem::{
-        FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FILE_TYPE_DISK,
+        FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationW,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE,
     },
     System::WindowsProgramming::DRIVE_FIXED,
 };
@@ -32,18 +31,10 @@ use windows_sys::Win32::{
 const MAX_OBJECTS: usize = 16_384;
 const MAX_PATH_COMPONENTS: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FileIdentity {
-    pub(crate) volume_serial: u32,
-    pub(crate) file_index: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedObject {
     pub(crate) path: PathBuf,
     pub(crate) identity: FileIdentity,
-    pub(crate) directory: bool,
     pub(crate) links: u32,
 }
 
@@ -59,45 +50,7 @@ pub(crate) struct LegacyFilePlan {
     /// For revalidation only: a snapshot is not a substitute for protected
     /// parent directories, handle-based mutation or serialization.
     pub(crate) workspace_objects: Vec<VerifiedObject>,
-    pub(crate) junctions: Vec<(PathBuf, PathBuf)>,
     pub(crate) writable_roots: Vec<PathBuf>,
-}
-
-pub(crate) fn plan(snapshot: &PolicySnapshot) -> Result<LegacyFilePlan, ExecutionError> {
-    if snapshot.declaration().runtime.backend != WINDOWS_LEGACY_BACKEND {
-        return Err(ExecutionError::Unsupported(
-            "Legacy file plan requires an explicit windows.legacy policy".into(),
-        ));
-    }
-    let policy = snapshot.fs();
-    if !policy.deny().is_empty() || !policy.missing_denies().is_empty() {
-        return Err(refused(
-            "installed Legacy does not support explicit deny rules",
-            snapshot.workspace_root(),
-        ));
-    }
-    let mut readonly = policy.readonly().to_vec();
-    let mut absent = policy.missing_readonly_if_exists().to_vec();
-    // A snapshot can observe a prior lease's empty reservations before
-    // admission or restart recovery removes them. Recheck only paths that
-    // were compiled from the optional list, never a required read-only grant.
-    for path in policy.active_readonly_if_exists() {
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                readonly.retain(|item| item != path);
-                absent.push(path.clone());
-            }
-            Err(error) => return Err(inspect_failed(path, error)),
-            Ok(_) => {}
-        }
-    }
-    plan_paths(
-        snapshot.workspace_root(),
-        snapshot.job_scratch_root(),
-        policy.writable(),
-        &readonly,
-        &absent,
-    )
 }
 
 fn refused(message: &str, path: &Path) -> ExecutionError {
@@ -249,26 +202,15 @@ fn inspect_handle_with_links(
     path: &Path,
     allow_image_links: bool,
 ) -> Result<VerifiedObject, ExecutionError> {
-    let raw = handle.as_raw_handle();
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: handle is open; destination is a writable native struct.
-    if unsafe { GetFileType(raw) } != FILE_TYPE_DISK {
-        return Err(refused("not a regular disk object", path));
-    }
-    if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
-        return Err(inspect_failed(path, io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(refused("reparse point is not qualified", path));
-    }
-    let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-    if directory {
+    let (identity, links) =
+        FileIdentity::observe(handle).map_err(|error| inspect_failed(path, error))?;
+    if identity.directory {
         let mut case: FILE_CASE_SENSITIVE_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: the native call receives a live directory handle and a
         // suitably sized writable output buffer.
         if unsafe {
             GetFileInformationByHandleEx(
-                raw,
+                handle.as_raw_handle(),
                 FileCaseSensitiveInfo,
                 (&mut case as *mut FILE_CASE_SENSITIVE_INFO).cast(),
                 std::mem::size_of_val(&case) as u32,
@@ -285,21 +227,13 @@ fn inspect_handle_with_links(
         }
     }
 
-    if !directory && (info.nNumberOfLinks == 0 || (info.nNumberOfLinks > 1 && !allow_image_links)) {
+    if !identity.directory && (links == 0 || (links > 1 && !allow_image_links)) {
         return Err(refused("file has multiple or unknown hard links", path));
-    }
-    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if file_index == 0 {
-        return Err(refused("file identity unavailable", path));
     }
     Ok(VerifiedObject {
         path: path.to_path_buf(),
-        identity: FileIdentity {
-            volume_serial: info.dwVolumeSerialNumber,
-            file_index,
-        },
-        directory,
-        links: info.nNumberOfLinks,
+        identity,
+        links,
     })
 }
 
@@ -314,7 +248,7 @@ fn checked_existing(
     let mut object = None;
     for ancestor in ancestors.into_iter().rev().filter(|p| p.has_root()) {
         let inspected = inspect(ancestor, ancestor == path && allow_image_links)?;
-        if ancestor != path && !inspected.directory {
+        if ancestor != path && !inspected.identity.directory {
             return Err(refused("non-directory ancestor", ancestor));
         }
         object = Some(inspected);
@@ -350,10 +284,9 @@ impl PinnedObject {
         self._chain.last().expect("pinned object").as_handle()
     }
 
-    #[cfg(feature = "legacy-dev-trial")]
     fn verify_anchor(&self, root: &Path, depth: usize, identity: FileIdentity) -> io::Result<()> {
         let anchor = inspect_handle(&self._chain[depth], root).map_err(io::Error::other)?;
-        if anchor.directory && anchor.identity == identity {
+        if anchor.identity == identity {
             return Ok(());
         }
         Err(io::Error::new(
@@ -363,15 +296,11 @@ impl PinnedObject {
     }
 
     /// Ownership can change while the directory is pinned in the admission queue.
-    pub(crate) fn verify_workspace_owner(
-        &self,
-        caller: &[u8; 28],
-    ) -> io::Result<crate::legacy_acl::FileIdentity> {
+    pub(crate) fn verify_workspace_owner(&self, caller: &[u8; 28]) -> io::Result<FileIdentity> {
         let file = self._chain.last().expect("pinned object");
-        let identity = crate::legacy_acl::FileIdentity::inspect(file)?;
+        let identity = FileIdentity::inspect(file)?;
         if !identity.directory
-            || identity.volume_serial != self.object.identity.volume_serial
-            || identity.file_index != self.object.identity.file_index
+            || identity != self.object.identity
             || crate::legacy_acl::workspace_owner(file)? != caller
         {
             return Err(io::Error::new(
@@ -399,7 +328,7 @@ pub(crate) fn local_path_within(path: &Path, parent: &Path) -> io::Result<bool> 
 }
 
 pub(crate) fn pin_trusted_image(path: &Path) -> io::Result<PinnedObject> {
-    pin_with_final_access(path, false, None, None, true, 1).map_err(io::Error::other)
+    pin_with_final_access(path, false, None, None, true, false).map_err(io::Error::other)
 }
 
 fn pin_with_final_access(
@@ -408,7 +337,7 @@ fn pin_with_final_access(
     acl_rights: Option<u32>,
     workspace_root_depth: Option<usize>,
     trusted_install: bool,
-    allowed_links: u32,
+    allow_links: bool,
 ) -> Result<PinnedObject, ExecutionError> {
     let key = local(path)?;
     if key.parts.is_empty() {
@@ -428,7 +357,7 @@ fn pin_with_final_access(
         .open(&prefix)
         .map_err(|e| inspect_failed(&prefix, e))?;
     let root = inspect_handle(&drive, &prefix)?;
-    if !root.directory {
+    if !root.identity.directory {
         return Err(refused("invalid volume root handle", &prefix));
     }
     if trusted_install {
@@ -465,9 +394,9 @@ fn pin_with_final_access(
         // Trusted installations can use servicing hard links. Ordinary
         // workspace images still require a separately validated alias group.
         let allow_image_links =
-            !expect_dir && (trusted_install || (allowed_links > 1 && index + 1 == key.parts.len()));
+            !expect_dir && (trusted_install || (allow_links && index + 1 == key.parts.len()));
         object = inspect_handle_with_links(&handle, &prefix, allow_image_links)?;
-        if object.directory != expect_dir
+        if object.identity.directory != expect_dir
             || object.identity.volume_serial != root.identity.volume_serial
         {
             return Err(refused(
@@ -501,7 +430,7 @@ pub(crate) fn pin_program_data_scratch_parent() -> io::Result<PinnedObject> {
         Some(FILE_TRAVERSE | READ_CONTROL),
         None,
         false,
-        1,
+        false,
     )
     .map_err(io::Error::other)?;
     // ProgramData may permit unprivileged creation of siblings. The parent
@@ -523,7 +452,7 @@ pub(crate) fn pin_job_workspace(path: &Path, caller: &[u8; 28]) -> io::Result<Pi
         Some(FILE_TRAVERSE | READ_CONTROL),
         None,
         false,
-        1,
+        false,
     )
     .map_err(io::Error::other)?;
     pin.verify_workspace_owner(caller)?;
@@ -572,19 +501,21 @@ pub(crate) fn resolve_job_image_alias(path: &Path) -> io::Result<Option<PathBuf>
     ))
 }
 
-/// Pin a caller-selected executable. Relative paths, reparse points and
-/// unexpected hard links are refused except in the verified OS system directory.
+#[cfg(test)]
 pub(crate) fn pin_job_image(path: &Path) -> io::Result<PinnedObject> {
+    pin_scoped_image(path, None)
+}
+
+/// Pin the executable, accepting non-system hard links only for worker output.
+pub(crate) fn pin_scoped_image(
+    path: &Path,
+    workspace_worker: Option<(&PinnedObject, &[u8; 28])>,
+) -> io::Result<PinnedObject> {
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
     let key = local(path).map_err(io::Error::other)?;
-    if key.parts.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Legacy refused a volume-root executable",
-        ));
-    }
     if !path
         .extension()
-        .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
         return Err(io::Error::new(
@@ -595,63 +526,41 @@ pub(crate) fn pin_job_image(path: &Path) -> io::Result<PinnedObject> {
     if is_system_image(&key) {
         return pin_trusted_image(path);
     }
-    pin_with_final_access(path, false, None, None, false, 1).map_err(io::Error::other)
-}
-
-#[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn pin_worker_output_image(
-    path: &Path,
-    workspace: &PinnedObject,
-    worker: &[u8; 28],
-) -> io::Result<Option<PinnedObject>> {
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
-
-    if !path
-        .extension()
-        .is_some_and(|value| value.eq_ignore_ascii_case("exe"))
-        || !local_path_within(path, &workspace.object.path)?
-    {
-        return Ok(None);
+    let error = match pin_with_final_access(path, false, None, None, false, false) {
+        Ok(image) => return Ok(image),
+        Err(error) => error,
+    };
+    let Some((workspace, worker)) = workspace_worker else {
+        return Err(io::Error::other(error));
+    };
+    let root = &workspace.object;
+    let root_key = local(&root.path).map_err(io::Error::other)?;
+    if !key.within(&root_key) {
+        return Err(io::Error::other(error));
     }
-    let image = inspect(path, true).map_err(io::Error::other)?;
-    if image.directory || image.links <= 1 {
-        return Ok(None);
-    }
-    let root_depth = local(&workspace.object.path)
-        .map_err(io::Error::other)?
-        .parts
-        .len();
-    let pin = pin_with_final_access(
-        path,
-        false,
-        Some(READ_CONTROL),
-        Some(root_depth),
-        false,
-        image.links,
-    )
-    .map_err(io::Error::other)?;
-    pin.verify_anchor(&workspace.object.path, root_depth, workspace.object.identity)?;
-    if pin.object != image
-        || crate::legacy_acl::workspace_owner(pin._chain.last().expect("pinned worker image"))?
+    let depth = root_key.parts.len();
+    let image = pin_with_final_access(path, false, Some(READ_CONTROL), Some(depth), false, true)
+        .map_err(io::Error::other)?;
+    image.verify_anchor(&root.path, depth, root.identity)?;
+    if image.object.links <= 1
+        || crate::legacy_acl::workspace_owner(image._chain.last().expect("pinned worker image"))?
             != worker
     {
-        return Ok(None);
+        return Err(io::Error::other(error));
     }
-    Ok(Some(pin))
+    Ok(image)
 }
 
 /// Open a single scoped ACL target relative to a held native ancestor chain.
 #[cfg(feature = "legacy-dev-trial")]
 pub(crate) fn open_scoped_acl_target(
-    path: &Path,
-    directory: bool,
-    root: &Path,
-    root_id: FileIdentity,
-    rights: u32,
     expected: &VerifiedObject,
+    root: &VerifiedObject,
+    rights: u32,
 ) -> io::Result<(File, Vec<File>)> {
+    let path = &expected.path;
     let child = local(path).map_err(io::Error::other)?;
-    let root_key = local(root).map_err(io::Error::other)?;
+    let root_key = local(&root.path).map_err(io::Error::other)?;
     if root_key.parts.is_empty() || !child.within(&root_key) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -660,22 +569,22 @@ pub(crate) fn open_scoped_acl_target(
     }
     let mut pinned = pin_with_final_access(
         path,
-        directory,
+        expected.identity.directory,
         Some(rights),
         Some(root_key.parts.len()),
         false,
-        expected.links,
+        expected.links > 1,
     )
     .map_err(io::Error::other)?;
     if pinned.object.identity != expected.identity
-        || (!pinned.object.directory && pinned.object.links != expected.links)
+        || (!pinned.object.identity.directory && pinned.object.links != expected.links)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Legacy ACL target identity or link count changed after inspection",
         ));
     }
-    pinned.verify_anchor(root, root_key.parts.len(), root_id)?;
+    pinned.verify_anchor(&root.path, root_key.parts.len(), root.identity)?;
     let target = pinned._chain.pop().expect("pinned target");
     Ok((target, pinned._chain))
 }
@@ -735,61 +644,73 @@ fn read_junction_target(link: &File) -> io::Result<PathBuf> {
         .collect::<Vec<_>>();
     let prefix = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
     let target = target.strip_prefix(&prefix).ok_or_else(invalid)?;
-    let path = PathBuf::from(std::ffi::OsString::from_wide(target));
-    local(&path).map_err(io::Error::other)?;
-    Ok(path)
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(target)))
 }
 
-#[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn verify_workspace_junction(
+fn check_junction(
     path: &Path,
-    target: &Path,
-    root: &PinnedObject,
-    worker: &[u8; 28],
-) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
-
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Legacy junction changed or is not worker-owned",
-        )
-    };
-    let parent = path.parent().ok_or_else(invalid)?;
+    root: &VerifiedObject,
+    root_key: &LocalPath,
+    protected: &[LocalPath],
+    worker: Option<&[u8; 28]>,
+) -> Result<(), ExecutionError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| refused("missing junction parent", path))?;
+    if !local(parent)?.within(root_key) {
+        return Err(refused("junction path is outside its admitted root", path));
+    }
+    let parent_pin = pin_with_final_access(parent, true, None, None, false, false)?;
+    parent_pin
+        .verify_anchor(&root.path, root_key.parts.len(), root.identity)
+        .map_err(|error| inspect_failed(path, error))?;
     let leaf = path
         .file_name()
-        .ok_or_else(invalid)?
-        .encode_wide()
-        .collect::<Vec<_>>();
-    let key = local(parent).map_err(io::Error::other)?;
-    let parent_pin =
-        pin_with_final_access(parent, true, None, None, false, 1).map_err(io::Error::other)?;
-    let root_key = local(&root.object.path).map_err(io::Error::other)?;
-    if !key.within(&root_key) {
-        return Err(invalid());
-    }
-    parent_pin.verify_anchor(
-        &root.object.path,
-        root_key.parts.len(),
-        root.object.identity,
-    )?;
-    let link = crate::legacy_journal_io::open_component(
-        parent_pin.handle(),
-        &leaf,
+        .ok_or_else(|| refused("missing junction name", path))?;
+    let link = crate::legacy_journal_io::pin_component(
+        parent_pin._chain.last().expect("pinned parent").as_handle(),
+        &leaf.encode_wide().collect::<Vec<_>>(),
         true,
-        Some(READ_CONTROL),
-    )?;
-    if !same_local_path(target, &read_junction_target(&link)?)?
-        || crate::legacy_acl::workspace_owner(&link)? != worker
+        worker.is_some(),
+    )
+    .map_err(|error| inspect_failed(path, error))?;
+    if let Some(worker) = worker {
+        if crate::legacy_acl::workspace_owner(&link).map_err(|error| inspect_failed(path, error))?
+            != worker
+        {
+            return Err(refused("Legacy junction is not worker-owned", path));
+        }
+    }
+    let target = read_junction_target(&link).map_err(|error| inspect_failed(path, error))?;
+    let source_key = local(path)?;
+    let target_key = local(&target)?;
+    if !target_key.within(root_key)
+        || !checked_existing(&target, &target_key, false)?
+            .identity
+            .directory
     {
-        return Err(invalid());
+        return Err(refused(
+            "junction target is outside its admitted root",
+            path,
+        ));
+    }
+    for protection in protected {
+        if source_key.within(protection)
+            || protection.within(&source_key)
+            || target_key.within(protection)
+            || protection.within(&target_key)
+        {
+            return Err(refused("Legacy junction overlaps a protected path", path));
+        }
     }
     Ok(())
 }
 
 fn walk_workspace(
     root: VerifiedObject,
-    junctions: &mut Vec<(PathBuf, PathBuf)>,
+    junctions: &mut usize,
+    protected: &[LocalPath],
+    worker: Option<&[u8; 28]>,
 ) -> Result<Vec<VerifiedObject>, ExecutionError> {
     use std::os::windows::fs::MetadataExt;
 
@@ -797,38 +718,22 @@ fn walk_workspace(
     let mut objects = vec![root];
     let mut i = 0;
     while i < objects.len() {
-        if objects[i].directory {
+        if objects[i].identity.directory {
             let entries = fs::read_dir(&objects[i].path)
                 .map_err(|error| inspect_failed(&objects[i].path, error))?;
             for entry in entries {
                 let path = entry
                     .map_err(|error| inspect_failed(&objects[i].path, error))?
                     .path();
-                if objects.len() + junctions.len() >= MAX_OBJECTS {
+                if objects.len() + *junctions >= MAX_OBJECTS {
                     return Err(refused("workspace exceeds bounded inspection", &path));
                 }
                 local(&path)?;
                 let metadata =
                     fs::symlink_metadata(&path).map_err(|error| inspect_failed(&path, error))?;
                 if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    let link = OpenOptions::new()
-                        .access_mode(FILE_READ_ATTRIBUTES)
-                        .share_mode(FILE_SHARE_READ)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-                        .open(&path)
-                        .map_err(|error| inspect_failed(&path, error))?;
-                    let target = read_junction_target(&link)
-                        .map_err(|error| inspect_failed(&path, error))?;
-                    let target_key = local(&target)?;
-                    if !target_key.within(&root_key)
-                        || !checked_existing(&target, &target_key, false)?.directory
-                    {
-                        return Err(refused(
-                            "junction target is outside its admitted root",
-                            &path,
-                        ));
-                    }
-                    junctions.push((path, target));
+                    check_junction(&path, &objects[0], &root_key, protected, worker)?;
+                    *junctions += 1;
                 } else {
                     objects.push(inspect(&path, true)?);
                 }
@@ -839,34 +744,43 @@ fn walk_workspace(
     let mut aliases = std::collections::HashMap::new();
     for object in objects
         .iter()
-        .filter(|object| !object.directory && object.links > 1)
+        .filter(|object| !object.identity.directory && object.links > 1)
     {
-        *aliases
-            .entry((object.identity.volume_serial, object.identity.file_index))
-            .or_insert(0u32) += 1;
+        *aliases.entry(object.identity).or_insert(0u32) += 1;
     }
     for object in objects
         .iter()
-        .filter(|object| !object.directory && object.links > 1)
+        .filter(|object| !object.identity.directory && object.links > 1)
     {
-        if aliases[&(object.identity.volume_serial, object.identity.file_index)] != object.links {
+        if aliases[&object.identity] != object.links {
             return Err(refused(
                 "file has multiple or unknown hard links outside the admitted root",
                 &object.path,
             ));
         }
     }
-    objects.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(objects)
 }
 
-fn plan_paths(
-    workspace: &Path,
-    scratch: &Path,
-    writable: &[PathBuf],
-    readonly: &[PathBuf],
-    optional_absent: &[PathBuf],
+pub(crate) fn plan(
+    snapshot: &PolicySnapshot,
+    worker: Option<&[u8; 28]>,
 ) -> Result<LegacyFilePlan, ExecutionError> {
+    if snapshot.declaration().runtime.backend != WINDOWS_LEGACY_BACKEND {
+        return Err(ExecutionError::Unsupported(
+            "Legacy file plan requires an explicit windows.legacy policy".into(),
+        ));
+    }
+    let policy = snapshot.fs();
+    if !policy.deny().is_empty() || !policy.missing_denies().is_empty() {
+        return Err(refused(
+            "installed Legacy does not support explicit deny rules",
+            snapshot.workspace_root(),
+        ));
+    }
+    let workspace = snapshot.workspace_root();
+    let scratch = snapshot.job_scratch_root();
+    let writable = policy.writable();
     let work_key = local(workspace)?;
     let scratch_key = local(scratch)?;
     if work_key.parts.is_empty()
@@ -886,7 +800,7 @@ fn plan_paths(
         .parent()
         .ok_or_else(|| refused("missing scratch parent", scratch))?;
     let scratch_parent = checked_existing(scratch_root, &local(scratch_root)?, false)?;
-    if !root.directory || !scratch_parent.directory {
+    if !root.identity.directory || !scratch_parent.identity.directory {
         return Err(refused(
             "expected workspace and scratch parent directories",
             workspace,
@@ -908,8 +822,43 @@ fn plan_paths(
         ));
     }
     let mut writable_roots = vec![workspace.to_path_buf()];
-    let mut junctions = Vec::new();
-    let mut objects = walk_workspace(root, &mut junctions)?;
+    let inside_work = |path: &Path| {
+        let key = local(path)?;
+        if !key.within(&work_key) || key.same(&work_key) {
+            return Err(refused(
+                "protected path must be a proper workspace descendant",
+                path,
+            ));
+        }
+        Ok(key)
+    };
+    let mut read_only = Vec::new();
+    let mut absent_optional = policy.missing_readonly_if_exists().to_vec();
+    let mut protected = Vec::new();
+    for path in policy.readonly() {
+        let key = inside_work(path)?;
+        match checked_existing(path, &key, false) {
+            Ok(_) => read_only.push(path.clone()),
+            // A queued request or recovery may have observed an optional
+            // reservation that has since disappeared. Required grants fail.
+            Err(ExecutionError::Io(error))
+                if error.kind() == io::ErrorKind::NotFound
+                    && policy.active_readonly_if_exists().contains(path) =>
+            {
+                absent_optional.push(path.clone());
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        protected.push(key);
+    }
+    for path in &absent_optional {
+        protected.push(inside_work(path)?);
+        require_absent(path)?;
+    }
+    absent_optional.sort_unstable();
+    let mut junctions = 0;
+    let mut objects = walk_workspace(root, &mut junctions, &protected, worker)?;
     for path in writable {
         let key = local(path)?;
         if key.same(&work_key) || key.same(&scratch_key) {
@@ -923,46 +872,26 @@ fn plan_paths(
         }
         require_ntfs(path, &key)?;
         let external = checked_existing(path, &key, false)?;
-        if !external.directory {
+        if !external.identity.directory {
             return Err(refused("external writable root must be a directory", path));
         }
         writable_roots.push(path.to_path_buf());
-        objects.extend(walk_workspace(external, &mut junctions)?);
+        objects.extend(walk_workspace(
+            external,
+            &mut junctions,
+            &protected,
+            worker,
+        )?);
     }
     objects.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     objects.dedup_by(|a, b| a.path == b.path);
 
-    let inside_work = |path: &Path| {
-        let key = local(path)?;
-        if !key.within(&work_key) || key.same(&work_key) {
-            return Err(refused(
-                "protected path must be a proper workspace descendant",
-                path,
-            ));
-        }
-        Ok(key)
-    };
-    for path in readonly {
-        checked_existing(path, &inside_work(path)?, false)?;
-    }
-    for path in optional_absent {
-        inside_work(path)?;
-        require_absent(path)?;
-    }
-    let sorted = |paths: &[PathBuf]| {
-        let mut paths = paths.to_vec();
-        paths.sort_unstable();
-        paths
-    };
-    let read_only = sorted(readonly);
-    let absent_optional = sorted(optional_absent);
     Ok(LegacyFilePlan {
         create_scratch: scratch.to_path_buf(),
         workspace: workspace.to_path_buf(),
         read_only,
         absent_optional,
         workspace_objects: objects,
-        junctions,
         writable_roots,
     })
 }
@@ -1025,11 +954,11 @@ mod tests {
         fs::write(&image, b"fixture").unwrap();
         fs::hard_link(&image, &alias).unwrap();
         let root = inspect(&workspace, false).unwrap();
-        let planned = walk_workspace(root.clone(), &mut Vec::new()).unwrap();
+        let planned = walk_workspace(root.clone(), &mut 0, &[], None).unwrap();
         assert_eq!(planned.iter().filter(|item| item.links == 2).count(), 2);
         let outside = temp.0.join("outside.exe");
         fs::hard_link(&image, &outside).unwrap();
-        let error = walk_workspace(root, &mut Vec::new()).unwrap_err();
+        let error = walk_workspace(root, &mut 0, &[], None).unwrap_err();
         assert!(error.to_string().contains("outside the admitted root"));
     }
 
@@ -1061,12 +990,12 @@ mod tests {
             )
             .unwrap();
         fs::remove_dir_all(&protected).unwrap();
-        let repaired = plan(&optional).unwrap();
+        let repaired = plan(&optional, None).unwrap();
         assert!(repaired
             .absent_optional
             .iter()
             .any(|path| same_local_path(path, &protected).unwrap()));
-        assert!(plan(&required).is_err());
+        assert!(plan(&required, None).is_err());
     }
 
     #[test]
@@ -1085,7 +1014,7 @@ mod tests {
             Some(FILE_TRAVERSE | windows_sys::Win32::Storage::FileSystem::READ_CONTROL),
             None,
             false,
-            1,
+            false,
         )
         .unwrap();
         assert!(pin.verify_workspace_owner(&[0; 28]).is_err());
@@ -1111,7 +1040,7 @@ mod tests {
     fn explicit_job_preserves_readonly_and_never_creates_scratch() {
         let root = TestDir::new();
         let snapshot = policy(&root.0, None);
-        let plan = plan(&snapshot).unwrap();
+        let plan = plan(&snapshot, None).unwrap();
         let workspace = snapshot.workspace_root();
         assert_eq!(plan.workspace, workspace);
         assert_eq!(plan.read_only, [workspace.join(".agents")]);
@@ -1145,7 +1074,7 @@ mod tests {
         let snapshot = PolicyCompiler::new(None)
             .compile_source("windows-legacy", &source, &context, None)
             .unwrap();
-        let plan = plan(&snapshot).unwrap();
+        let plan = plan(&snapshot, None).unwrap();
         assert!(plan.read_only.is_empty());
         assert!(plan.absent_optional.is_empty());
         assert_eq!(plan.workspace, workspace);
@@ -1156,7 +1085,7 @@ mod tests {
         let root = TestDir::new();
         fs::create_dir_all(root.0.join("workspace").join("deny")).unwrap();
         for rule in ["${WORKSPACE}/deny", "${WORKSPACE}/absent"] {
-            assert!(plan(&policy(&root.0, Some(rule)))
+            assert!(plan(&policy(&root.0, Some(rule)), None)
                 .unwrap_err()
                 .to_string()
                 .contains("does not support explicit deny rules"));
@@ -1173,7 +1102,7 @@ mod tests {
         fs::hard_link(&outside, &shell_lookalike).unwrap();
         assert!(inspect_job_object(&shell_lookalike).is_err());
         assert!(pin_job_image(&shell_lookalike).is_err());
-        assert!(plan(&snapshot)
+        assert!(plan(&snapshot, None)
             .unwrap_err()
             .to_string()
             .contains("hard links"));
@@ -1186,7 +1115,7 @@ mod tests {
             let path = system.join(relative);
             let observed = inspect_job_object(&path).unwrap();
             let pinned = pin_job_image(&path).unwrap();
-            assert!(!observed.directory);
+            assert!(!observed.identity.directory);
             assert_eq!(observed.identity, pinned.object.identity);
         }
     }

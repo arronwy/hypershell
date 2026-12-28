@@ -110,11 +110,10 @@ create those directories as the caller before launching. Other jobs retain
 the private scratch defaults. These settings do not grant additional file
 access or bypass the broker's workspace and ACL checks.
 
-npm, pnpm, pip and Cargo use per-task scratch caches by default. To share
-a persistent cache, add a separate writable cache directory to the trusted
-profile and set the tool's cache variable in `[identity.environment]`.
-External writable roots remain subject to the broker's caller ownership,
-same-volume and ACL checks.
+Cache locations are managed by the tool, project or caller. To share a
+cache, set the tool's cache variable in `[identity.environment]` and place
+the cache within an authorized writable directory. External writable roots
+remain subject to caller ownership, same-volume and ACL checks.
 
 ### Wall time
 
@@ -160,6 +159,12 @@ Legacy token and Job Object as Git.
 Legacy recompiles policies in the service. Optional paths containing
 `${HOST_HOME}` are skipped and required paths containing it fail compilation.
 A profile must supply concrete paths for any caller-owned tooling it needs.
+
+Legacy creates new temporary directories directly under the trusted
+ProgramData directory. Each job receives its own directory scoped to its
+worker logon session. Recovery also recognizes the older installation-root
+location. The broker retires protected workspace reservations only when
+empty and never follows reparse points when removing scratch contents.
 
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
 The script refuses an unrecognized service or pending recovery. After a
@@ -273,10 +278,28 @@ installer; its passing probes are not a substitute for the common suite.
 
 ## Workspace admission
 
-The preview accepts up to four simultaneous run connections. Each workspace
-authorization covers the planned objects under the selected writable roots.
-The broker grants new workspace authorizations in FIFO order. Compatible jobs
-may join the active authorization while other workspaces wait.
+The broker manages one workspace authorization at a time. Multiple agents can
+share the same authorized workspace through compatible broker jobs. Host
+applications, Git processes running outside the broker, and synchronization
+tools must leave the workspace alone until the authorization is retired.
+
+The preview accepts up to four simultaneous run connections. The broker grants
+new authorizations in FIFO order. Compatible jobs can join a running lease.
+After the last successful job's process tree and private scratch are cleaned
+up, the broker keeps the workspace authorization for later compatible jobs.
+Authorization covering additional writable roots is retired once active jobs
+drain.
+
+A different workspace, an incompatible policy, a failed or cancelled job, or
+orderly broker shutdown triggers retirement after active jobs drain. If
+cleanup cannot be confirmed, the broker preserves the recovery records and
+blocks further admission.
+
+The SDK reports `execution["shared_workspace_cleanup_pending"]` on Legacy job
+results. When true, the job has finished and the workspace is still under
+broker authorization. Before modifying it outside the broker, switch to
+another workspace or stop the broker cleanly and confirm the authorization
+has been retired. The CLI process exit code reports the job outcome.
 
 Each waiter has **572 seconds** to obtain admission, including when the
 selected profile has `wall_time = "unlimited"`. For example, if an agent

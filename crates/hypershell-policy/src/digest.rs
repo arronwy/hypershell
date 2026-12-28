@@ -110,23 +110,39 @@ mod tests {
     fn exec_rules_preserve_archived_profile_digests_and_hash_rules() {
         for (source, baseline_digest) in [
             (
-                include_str!("../tests/fixtures/linux-archived.toml"),
+                include_str!("../../../profiles/python-code.toml"),
                 "919554d80b700ec3954f66de3eb66349c52b632e71a98d3b42b6e02941c3d537",
             ),
             (
-                include_str!("../tests/fixtures/macos-archived.toml"),
+                include_str!("../../../profiles/macos/tool-execution.toml"),
                 "f9f005d50b25fadedd28821f10e87f5b57e65a5cc9a4b43f0c1797ad74da8816",
             ),
             (
-                include_str!("../tests/fixtures/windows-archived.toml"),
+                include_str!("../../../profiles/windows/tool-execution.toml"),
                 "94a297373d0823a9f5511bce8197d88034c87d4ff658c29c7de6e6ef489da09d",
             ),
         ] {
-            let legacy = PolicyDocumentV1::parse(source).unwrap();
+            let mut table: toml::Table = source.parse().unwrap();
+            table.remove("exec_rules");
+            if table["runtime"]["backend"].as_str() == Some("windows.mxc") {
+                let current_without_rules =
+                    PolicyDocumentV1::parse(&toml::to_string(&table).unwrap()).unwrap();
+                assert_ne!(
+                    document_hash(&current_without_rules).unwrap(),
+                    baseline_digest
+                );
+                // Reconstruct the archived policy only for legacy digest compatibility.
+                // The current Windows default deliberately omits this grant.
+                table["filesystem"]["read_only_if_exists"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, toml::Value::String("${WORKSPACE}/.git".into()));
+            }
+            let source = toml::to_string(&table).unwrap();
+            let legacy = PolicyDocumentV1::parse(&source).unwrap();
             assert_eq!(document_hash(&legacy).unwrap(), baseline_digest);
 
-            if legacy.runtime.backend == "macos.seatbelt" {
-                let mut table: toml::Table = source.parse().unwrap();
+            if table["runtime"]["backend"].as_str() == Some("macos.seatbelt") {
                 table["filesystem"].as_table_mut().unwrap().insert(
                     "read_write_files_if_exists".into(),
                     toml::Value::Array(vec![toml::Value::String("${WORKSPACE}/.git/HEAD".into())]),
