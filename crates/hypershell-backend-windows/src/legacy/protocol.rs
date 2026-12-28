@@ -38,7 +38,8 @@ pub(crate) struct RunV2 {
     pub(crate) workspace: String,
     pub(crate) document_hash: String,
     pub(crate) stdin_length: u32,
-    #[serde(default, skip_serializing_if = "is_false")]
+    // Mixed releases must reject interactive runs before either side waits for an ACK.
+    #[serde(rename = "interactive_v2", default, skip_serializing_if = "is_false")]
     pub(crate) interactive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) terminal_size: Option<[i16; 2]>,

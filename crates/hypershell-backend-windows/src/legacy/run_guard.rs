@@ -527,12 +527,15 @@ impl Drop for LegacyRunGuard<'_> {
 
 /// Own the pseudoconsole in the privileged broker, but launch the workload
 /// only with the restricted worker token and the existing per-task Job.
-pub(crate) fn capture_terminal_job(
+pub(super) fn capture_terminal_job(
     job: &Job,
-    token: BorrowedHandle<'_>,
-    launch: Launch<'_>,
+    (console, mut reader, writer): (
+        windows_sys::Win32::System::Console::HPCON,
+        io::PipeReader,
+        io::PipeWriter,
+    ),
+    start_child: impl FnOnce(windows_sys::Win32::System::Console::HPCON) -> io::Result<StartedProcess>,
     limits: CaptureLimits,
-    terminal_size: Option<[i16; 2]>,
     connection: &super::local_pipe::LocalPipe,
     verify: impl Fn(&super::local_pipe::AuthenticatedPeer) -> io::Result<()>,
     stopped: impl Fn() -> bool,
@@ -543,8 +546,6 @@ pub(crate) fn capture_terminal_job(
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     };
-    *reaped = true; // no process has joined this new Job
-    let (console, mut reader, writer) = terminal::create_console(terminal_size)?;
 
     let pending_output = Arc::new(terminal::PendingOutput::default());
     let exceeded = Arc::new(AtomicBool::new(false));
@@ -570,7 +571,7 @@ pub(crate) fn capture_terminal_job(
     });
     let start = Instant::now();
     *reaped = false;
-    let child = match launch::start_terminal(token, job.as_handle(), launch, console) {
+    let child = match start_child(console) {
         Ok(child) => child,
         Err(error) => {
             let _ = reap_job(job, reaped);
@@ -581,7 +582,8 @@ pub(crate) fn capture_terminal_job(
             return Err(error);
         }
     };
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+    use super::local_pipe::INPUT_WINDOW;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
     let input_worker = terminal::ConsoleInput::spawn(writer, console, rx);
 
     let mut sent = 0u64;
@@ -596,7 +598,10 @@ pub(crate) fn capture_terminal_job(
     };
     let captured: io::Result<CapturedExit> = (|| {
         connection.trial_started(child.id())?;
-        let mut pending = None;
+        // Keep reading control frames even when the console writer blocks.
+        // The client waits for an ACK before sending another window.
+        let mut pending = std::collections::VecDeque::new();
+        let mut received = 0;
         loop {
             let cancelled = stopped() || !connection.connected();
             let mut sent_output = false;
@@ -611,24 +616,31 @@ pub(crate) fn capture_terminal_job(
                     "Legacy terminal relay stopped before workload exit",
                 ));
             }
-            if pending.is_none() {
-                match connection.terminal_input(&verify) {
-                    Ok(frame) => pending = frame,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::Interrupted || peer_closed(&error) =>
-                    {
-                        return Ok(CapturedExit::Cancelled);
+            match connection.terminal_input(&verify) {
+                Ok(Some(frame)) => {
+                    if received == INPUT_WINDOW {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Legacy input window exceeded",
+                        ));
                     }
-                    Err(error) => return Err(error),
+                    received += 1;
+                    pending.push_back(frame);
                 }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted || peer_closed(&error) => {
+                    return Ok(CapturedExit::Cancelled);
+                }
+                Err(error) => return Err(error),
             }
-            if let Some(frame) = pending.take() {
+            if let Some(frame) = pending.pop_front() {
                 match tx.try_send(frame) {
+                    Ok(()) if received == INPUT_WINDOW && pending.is_empty() => {
+                        connection.acknowledge_input()?;
+                        received = 0;
+                    }
                     Ok(()) => {}
-                    // Leave subsequent messages in the pipe until the input
-                    // relay can make progress. The loop still checks job
-                    // exit, wall time, cancellation and drains output.
-                    Err(mpsc::TrySendError::Full(frame)) => pending = Some(frame),
+                    Err(mpsc::TrySendError::Full(frame)) => pending.push_front(frame),
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         return Err(io::Error::other("Legacy terminal input relay stopped"));
                     }

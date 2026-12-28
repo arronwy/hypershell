@@ -710,21 +710,27 @@ impl<'a> RunCoordinator<'a> {
                     Some(network) => ingress.open_static(program, &logon, network)?,
                     None => None,
                 };
-                reaped = false;
                 let launch = receipt.launch(&environment, OsStr::new(&desktop.selector));
                 if request.interactive {
                     return super::run_guard::capture_terminal_job(
                         &job,
-                        token.as_handle(),
-                        launch,
+                        crate::terminal::create_console(request.terminal_size)?,
+                        |console| {
+                            launch::start_terminal(
+                                token.as_handle(),
+                                job.as_handle(),
+                                launch,
+                                console,
+                            )
+                        },
                         limits,
-                        request.terminal_size,
                         connection,
                         |sender| self.installed.verify_status_peer(sender),
                         &stopped,
                         &mut reaped,
                     );
                 }
+                reaped = false;
                 super::run_guard::capture_job(
                     &job,
                     token.as_handle(),

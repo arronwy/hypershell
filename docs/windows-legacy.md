@@ -93,7 +93,10 @@ The installation records only the worker, caller and journal identity.
 A later job may use a different executable or a caller-supplied profile
 without changing the installation. Approve installation only for a caller
 trusted to select host networking and an unlimited wall time. Use the
-matching CLI and broker release together. To migrate an older preview, remove it with the matching installer
+matching CLI and broker release together. Interactive runs require matching
+input flow control. The client waits for acknowledgement after each 32 input
+frames and can still send cancellation while the console is blocked.
+Older releases reject the new interactive request before launch. To migrate an older preview, remove it with the matching installer
 before installing this release. Its protected installation records use an older
 format.
 

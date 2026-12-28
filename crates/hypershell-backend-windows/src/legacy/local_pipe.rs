@@ -37,6 +37,8 @@ use windows_sys::Win32::{
 
 const PIPE: &str = r"\\.\pipe\HyperShell.Legacy.Auth.v2";
 const STATUS: &[u8; 8] = b"HSLSTA2\0";
+const INPUT_ACK: &[u8; 8] = b"HSLACK1\0";
+pub(super) const INPUT_WINDOW: usize = 32;
 const CANCEL: &[u8; 8] = b"HSLCAN2\0";
 
 fn validate_cancel(frame: &[u8]) -> io::Result<bool> {
@@ -270,6 +272,10 @@ impl LocalPipe {
             write_wait(raw, chunk, started, budget)?;
         }
         Ok(())
+    }
+
+    pub(super) fn acknowledge_input(&self) -> io::Result<()> {
+        self.write_trial_frame(INPUT_ACK, Instant::now(), Duration::from_secs(1))
     }
 
     pub(crate) fn terminal_input(
@@ -545,6 +551,7 @@ pub(crate) fn call_trial(
     let receive_start = Instant::now();
     let mut cancel_budget = None;
     let mut pending = None;
+    let sent = std::cell::Cell::new(0);
     let mut read = |data: &mut [u8], budget: Duration, live: bool| -> io::Result<()> {
         let mut offset = 0;
         while offset < data.len() {
@@ -553,14 +560,17 @@ pub(crate) fn call_trial(
                 write_wait(raw, CANCEL, receive_start, until)?;
                 cancel_budget = Some(until);
             }
-            if live && cancel_budget.is_none() {
+            if live && cancel_budget.is_none() && sent.get() < INPUT_WINDOW {
                 if let Some(receiver) = terminal_input {
                     if pending.is_none() {
                         pending = receiver.try_recv().ok();
                     }
                     if let Some(frame) = &pending {
                         match write_pipe(raw, frame) {
-                            Ok(written) if written == frame.len() => pending = None,
+                            Ok(written) if written == frame.len() => {
+                                sent.set(sent.get() + 1);
+                                pending = None;
+                            }
                             Ok(0) => {}
                             Ok(_) => {
                                 return Err(io::Error::other(
@@ -623,6 +633,11 @@ pub(crate) fn call_trial(
             // Only a verified start notice can lift the admission deadline.
             budget = after_start(receive_start.elapsed(), limits.wall);
             started(child);
+        } else if content.as_slice() == INPUT_ACK {
+            if sent.get() != INPUT_WINDOW {
+                return Err(invalid("unexpected Legacy input acknowledgement"));
+            }
+            sent.set(0);
         } else if content.starts_with(b"HSLSTO1\0") || content.starts_with(b"HSLSTE1\0") {
             if observed_pid.is_none() || content.len() <= 16 {
                 return Err(invalid("invalid Legacy output notice"));
@@ -836,12 +851,8 @@ mod request_tests {
         assert_eq!(bounded_reply(secs(595), secs(590)), secs(595));
     }
 
-    #[test]
-    fn terminal_input_authenticates_and_accepts_current_cancel() -> io::Result<()> {
-        use super::super::token::logon_sid_text;
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-        let name = format!("{}-terminal", test_name());
+    fn terminal_pair(suffix: &str) -> io::Result<(LocalPipe, OwnedHandle)> {
+        let name = format!("{}-{suffix}", test_name());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: the private test pipe uses the process default descriptor.
         let raw = unsafe {
@@ -864,6 +875,83 @@ mod request_tests {
         }
         let server = LocalPipe(unsafe { OwnedHandle::from_raw_handle(raw) });
         let client = connect(&name)?;
+        Ok((server, client))
+    }
+
+    #[test]
+    fn full_terminal_input_still_cancels_and_reaps_the_job() -> io::Result<()> {
+        use super::super::{
+            launch::StartedProcess,
+            run_guard::{capture_terminal_job, CaptureLimits, CapturedExit},
+        };
+        use std::{
+            io::{Read, Write},
+            process::{Command, Stdio},
+        };
+
+        let (server, client) = terminal_pair("backpressure")?;
+        let job = crate::job::Job::new()?;
+        let root = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut child = Command::new(root.join(r"System32\cmd.exe"))
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        job.assign(&child)?;
+        writeln!(child.stdin.as_mut().unwrap(), "cmd.exe /d /q")?;
+        let start = Instant::now();
+        while job.active_processes()? < 2 {
+            pause(start, Duration::from_secs(5))?;
+        }
+
+        // An unread pipe makes backpressure deterministic regardless of ConPTY buffering.
+        let (_unread, writer) = io::pipe()?;
+        let (console, output, _input) = crate::terminal::create_console(None)?;
+        // The first window fits in the pipe. Only that window may be acknowledged.
+        for _ in 0..INPUT_WINDOW {
+            write_message(client.as_raw_handle(), &[1, 1, 0, b'a'])?;
+        }
+        let mut frame = vec![b'x'; 1027];
+        frame[..3].copy_from_slice(&[1, 0, 4]);
+        for _ in 0..INPUT_WINDOW {
+            write_message(client.as_raw_handle(), &frame)?;
+        }
+        write_message(client.as_raw_handle(), CANCEL)?;
+        let mut reaped = false;
+        let start = Instant::now();
+        let result = capture_terminal_job(
+            &job,
+            (console, output, writer),
+            |_| StartedProcess::from_test_child(&child),
+            CaptureLimits {
+                wall: Some(Duration::from_secs(10)),
+                stdout: 0,
+                stderr: 0,
+                combined: 0,
+            },
+            &server,
+            |_| Ok(()),
+            || false,
+            &mut reaped,
+        )?;
+        assert_eq!(result.status, CapturedExit::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(reaped);
+        assert_eq!(job.active_processes()?, 0);
+        child.wait()?;
+        let mut notices = [0; 4 + 12 + 4 + 8];
+        assert_eq!(peek_available(client.as_raw_handle())?, notices.len());
+        std::fs::File::from(client).read_exact(&mut notices)?;
+        assert_eq!(&notices[20..], INPUT_ACK);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_input_authenticates_and_accepts_current_cancel() -> io::Result<()> {
+        use super::super::token::logon_sid_text;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let (server, client) = terminal_pair("terminal")?;
         let mut raw_token = null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
             return Err(io::Error::last_os_error());
