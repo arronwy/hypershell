@@ -339,6 +339,56 @@ fn trusted_user_profiles_resolve_from_xdg_and_home_config() {
 }
 
 #[test]
+fn relative_home_does_not_turn_cwd_into_user_profile_registry() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.root.join(".config/hypershell/profiles")).unwrap();
+    fixture.write(".config/hypershell/profiles/local.toml", &source("local"));
+    for home in [".", ""] {
+        let result = fixture
+            .command(&["profile", "validate", "local", "--json"])
+            .arg("--workspace")
+            .arg(fixture.root.join("workspace"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(126),
+            "relative HOME {home:?} must not resolve a profile from the working directory: {result:?}"
+        );
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unknown profile"));
+
+        let listed = fixture
+            .command(&["profile", "list", "--json"])
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        let entries = json(&listed);
+        assert!(!entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "local"));
+
+        let initialized = fixture
+            .command(&["profile", "init", "untracked"])
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(!initialized.status.success());
+        assert!(!fixture
+            .root
+            .join(".config/hypershell/profiles/untracked.toml")
+            .exists());
+    }
+}
+
+#[test]
 fn user_registry_symlinks_cannot_promote_project_files_to_trusted_profiles() {
     let fixture = Fixture::new();
     let project = fixture.write("project-base.toml", &source("local"));
