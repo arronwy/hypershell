@@ -14,5 +14,4 @@ build/
 *.swp
 output/
 /crates/hypershell-backend-windows/target/
-/tests/windows/account-native/target/
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache

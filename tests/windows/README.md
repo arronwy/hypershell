@@ -214,8 +214,17 @@ lines. The runner retains failed fixtures for inspection.
 
 ### Product guard qualification (disposable Windows VM)
 
-The Windows account-native test binary includes the ignored test
-`guard_acceptance::product_guard_start_and_cleanup`. Run it only as SYSTEM in
+The Windows backend library includes the ignored test
+`legacy::qualification::guard_acceptance::product_guard_start_and_cleanup`.
+Build the test executable with the following command.
+
+```powershell
+cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib --no-run
+```
+
+Run the printed test executable with
+`--ignored --exact legacy::qualification::guard_acceptance::product_guard_start_and_cleanup --test-threads=1`
+only as SYSTEM in
 a disposable workgroup VM, with `HYPERSHELL_TEST_PRODUCT_GUARD_ROOT` pointing
 to a freshly provisioned local NTFS fixture. Use a protected SYSTEM-owned
 `journal` directory with inheritable full control for SYSTEM and Builtin
