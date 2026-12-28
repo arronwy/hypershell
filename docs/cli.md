@@ -61,7 +61,7 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 
 `run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 将基础事件和适用的拒绝明细写入同一份 `hypershell_log.jsonl`，同一次运行共享序号。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
 
-> **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
+> **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答，定时信号可能使调用返回 `EINTR`。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
 
 | 情况 | 退出码 |
 |---|---|
