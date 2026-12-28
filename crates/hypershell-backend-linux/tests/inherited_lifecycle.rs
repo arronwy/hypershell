@@ -3,10 +3,7 @@
 #[path = "support/inherited.rs"]
 mod support;
 
-use hypershell_core::{
-    backend::TaskSignal,
-    execution::{ExecutionBackend, TerminationReason},
-};
+use hypershell_core::{backend::TaskSignal, execution::TerminationReason};
 use std::{
     fs,
     path::Path,

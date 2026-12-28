@@ -96,7 +96,7 @@
 
   <!-- Band 4: backends -->
   <rect x="24" y="740" width="1452" height="120" rx="10" fill="#F8F3FD" stroke="#8A5DB5"/>
-  <text x="40" y="762" class="bl">执行后端 ExecutionBackend</text>
+  <text x="40" y="762" class="bl">执行后端 Backend</text>
   <rect x="130" y="778" width="420" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
   <text x="146" y="802" class="bt">ExecBackend</text>
   <text x="146" y="823" class="bd">clone3(INTO_CGROUP|PIDFD) + execve</text>
@@ -144,7 +144,7 @@
 
   <!-- core -> backends -->
   <line x1="750" y1="700" x2="750" y2="738" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
-  <text x="763" y="724" class="note">ExecutionBackend 执行</text>
+  <text x="763" y="724" class="note">Runtime 执行</text>
 
   <!-- backends -> enforcement -->
   <line x1="750" y1="860" x2="750" y2="888" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>

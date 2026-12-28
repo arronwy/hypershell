@@ -3,8 +3,7 @@
 use crate::{
     capabilities::{self, NetMode, ProbeReport},
     enforcement::{
-        CgroupResourceLimits, LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec,
-        Launcher, Stage,
+        CgroupResourceLimits, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
     },
 };
 use hypershell_core::{
@@ -369,7 +368,6 @@ impl PreparedTask for LinuxTask {
     }
 
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
-        let control = Arc::new(LaunchControl::for_task(control));
         let ingress = self.plan.ingress.clone();
         let network_audit_handle = self
             .plan

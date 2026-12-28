@@ -2,9 +2,10 @@
 
 use hypershell_backend_linux::{
     capabilities,
-    enforcement::{LaunchControl, LaunchPlan, LaunchReason, LaunchSpec, Launcher},
+    enforcement::{LaunchPlan, LaunchReason, LaunchSpec, Launcher},
 };
 use hypershell_core::policy::{CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration};
+use hypershell_core::{backend::TaskControl, execution::DEFAULT_MAX_OUTPUT_BYTES};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration};
 
 #[test]
@@ -111,7 +112,11 @@ fi"#;
             plan.enforcement_report().unwrap().filesystem_deny["masked"],
             serde_json::json!(deny)
         );
-        let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None));
+        let control = Arc::new(TaskControl::new(
+            Some(Duration::from_secs(5)),
+            DEFAULT_MAX_OUTPUT_BYTES as usize,
+            false,
+        ));
         let result = launcher.execute_controlled(plan, control).unwrap();
         assert_eq!(
             result.reason,

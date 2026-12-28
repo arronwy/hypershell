@@ -4,7 +4,7 @@ use crate::{
     audit::{Audit, AuditMode},
     platform, profile, run_diagnostics,
 };
-use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
+use hypershell_core::execution::{ExecutionError, JobSpec, TerminationReason};
 use std::{
     ffi::{OsStr, OsString},
     io::IsTerminal,

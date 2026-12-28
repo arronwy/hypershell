@@ -3,7 +3,10 @@ use super::{
     input::stdin_file, internal_fd, launcher::pipe, resource_budget::ResourceBudget,
     terminal::TerminalLease, TerminalIo,
 };
-use hypershell_core::backend::{CapturedStream, OutputStream, TaskControl};
+use hypershell_core::{
+    backend::{CapturedStream, OutputStream, TaskControl},
+    unix_capture::{drain, nonblocking},
+};
 use std::{
     fs::File,
     io,
@@ -67,7 +70,7 @@ impl OutputCapture {
             let (out_read, out_write) = pipe()?;
             let (err_read, err_write) = pipe()?;
             for fd in [&out_read, &err_read] {
-                super::capture::nonblocking(fd.as_raw_fd())?;
+                nonblocking(fd.as_raw_fd())?;
             }
             capture.input = Some(match stdin {
                 Some(data) => stdin_file(data)?,
@@ -147,20 +150,16 @@ impl OutputCapture {
         let mut consumed = 0;
         if let Some(fd) = &self.out_read {
             let remaining = self.remaining(self.stdout.len(), self.stdout_limit);
-            consumed +=
-                super::capture::drain(fd.as_raw_fd(), remaining, &mut self.exceeded, |bytes| {
-                    self.stdout.append(task, OutputStream::Stdout, bytes)
-                })?;
+            consumed += drain(fd.as_raw_fd(), remaining, &mut self.exceeded, |bytes| {
+                self.stdout.append(task, OutputStream::Stdout, bytes)
+            })?;
         }
         if !self.exceeded {
             if let Some(fd) = &self.err_read {
                 let remaining = self.remaining(self.stderr.len(), self.stderr_limit);
-                consumed += super::capture::drain(
-                    fd.as_raw_fd(),
-                    remaining,
-                    &mut self.exceeded,
-                    |bytes| self.stderr.append(task, OutputStream::Stderr, bytes),
-                )?;
+                consumed += drain(fd.as_raw_fd(), remaining, &mut self.exceeded, |bytes| {
+                    self.stderr.append(task, OutputStream::Stderr, bytes)
+                })?;
             }
         }
         Ok(consumed)

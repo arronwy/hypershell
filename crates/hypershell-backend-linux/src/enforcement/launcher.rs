@@ -4,11 +4,15 @@
 //! creation. The child branch immediately enters `child::run` and never unwinds.
 
 use super::{
-    capture::nonblocking,
     child::{self, ChildFds, ChildView},
     output::OutputCapture,
     reaper::{self, ProcessTree},
-    LaunchControl, LaunchError, LaunchOutcome, LaunchPlan, LaunchReason, LaunchStopReason, Stage,
+    LaunchError, LaunchOutcome, LaunchPlan, LaunchReason, Stage,
+};
+use hypershell_core::{
+    backend::{TaskControl, TaskSignal, TaskStop},
+    execution::DEFAULT_MAX_OUTPUT_BYTES,
+    unix_capture::{nonblocking, Readiness},
 };
 use std::{
     io::{self, Read},
@@ -30,7 +34,7 @@ struct Command {
     plan: LaunchPlan,
     response: mpsc::SyncSender<Result<LaunchOutcome, LaunchError>>,
     cancelled: Arc<AtomicBool>,
-    control: Arc<LaunchControl>,
+    control: Option<Arc<TaskControl>>,
     enqueued: Instant,
     #[cfg(test)]
     observer: Option<mpsc::Sender<libc::pid_t>>,
@@ -84,13 +88,21 @@ impl Launcher {
     }
 
     pub fn execute(&self, plan: LaunchPlan) -> Result<LaunchOutcome, LaunchError> {
-        self.execute_controlled(plan, Arc::new(LaunchControl::inherited()))
+        self.enqueue(plan, None)
     }
 
     pub fn execute_controlled(
         &self,
         plan: LaunchPlan,
-        control: Arc<LaunchControl>,
+        control: Arc<TaskControl>,
+    ) -> Result<LaunchOutcome, LaunchError> {
+        self.enqueue(plan, Some(control))
+    }
+
+    fn enqueue(
+        &self,
+        plan: LaunchPlan,
+        control: Option<Arc<TaskControl>>,
     ) -> Result<LaunchOutcome, LaunchError> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(LaunchError::WorkerStopped);
@@ -148,35 +160,46 @@ fn run_plan(
     plan: &mut LaunchPlan,
     stopping: &AtomicBool,
     cancelled: &AtomicBool,
-    control: &LaunchControl,
+    control: &Option<Arc<TaskControl>>,
     #[cfg(test)] observer: Option<&mpsc::Sender<libc::pid_t>>,
     #[cfg(test)] heap_violation: bool,
 ) -> Result<LaunchOutcome, LaunchError> {
-    if effective_timeout(plan, control)
-        .is_some_and(|timeout| Instant::now().checked_add(timeout).is_none())
-    {
+    let timeout = effective_timeout(plan, control.as_deref());
+    if timeout.is_some_and(|timeout| Instant::now().checked_add(timeout).is_none()) {
         return Err(LaunchError::InvalidPlan(
             "execution timeout overflows clock".into(),
         ));
     }
-    let limit = control.output_limit(plan.snapshot.limits())?;
+    let policy_limit = plan.snapshot.limits().max_output_bytes();
+    let limit = match (
+        control.as_ref().map(|task| task.output_limit() as u64),
+        policy_limit,
+    ) {
+        (Some(requested), Some(policy)) => requested.min(policy),
+        (requested, policy) => requested.or(policy).unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
+    };
+    usize::try_from(limit)
+        .map_err(|_| LaunchError::InvalidPlan("output budget exceeds address space".into()))?;
     let stdin = plan.stdin.clone();
-    if let (Some(lease), Some(task)) = (&plan.terminal, &control.task) {
+    if let (Some(lease), Some(task)) = (&plan.terminal, control) {
         task.attach_terminal(Arc::new(lease.terminal.clone()));
     }
     let mut output = OutputCapture::new(
-        control.capture || plan.resource_budget.is_some() || plan.terminal.is_some(),
-        limit as u64,
+        control.is_some() || plan.resource_budget.is_some() || plan.terminal.is_some(),
+        limit,
         plan.resource_budget,
         plan.terminal.as_mut(),
         stdin.as_deref(),
-        control.task.clone(),
+        control.clone(),
     )?;
+    let mut started_at = None;
     let mut result = run_plan_inner(
         plan,
         stopping,
         cancelled,
-        control,
+        control.as_deref(),
+        timeout,
+        &mut started_at,
         &mut output,
         #[cfg(test)]
         observer,
@@ -228,7 +251,7 @@ fn run_plan(
         }
         outcome.stdout = output.stdout.take_local();
         outcome.stderr = output.stderr.take_local();
-        outcome.elapsed = control.elapsed().unwrap_or_default();
+        outcome.elapsed = started_at.map_or(Duration::ZERO, |at| at.elapsed());
     }
     result
 }
@@ -237,7 +260,9 @@ fn run_plan_inner(
     plan: &LaunchPlan,
     stopping: &AtomicBool,
     cancelled: &AtomicBool,
-    control: &LaunchControl,
+    control: Option<&TaskControl>,
+    timeout: Option<Duration>,
+    started_at: &mut Option<Instant>,
     output: &mut OutputCapture,
     #[cfg(test)] observer: Option<&mpsc::Sender<libc::pid_t>>,
     #[cfg(test)] heap_violation: bool,
@@ -250,7 +275,7 @@ fn run_plan_inner(
             "namespace/seccomp enforcement has not been compiled",
         ));
     }
-    if let Some(reason) = control.stop_reason() {
+    if let Some(reason) = control.and_then(TaskControl::stop_reason) {
         return Ok(unspawned_outcome(plan, stop_reason(reason)));
     }
     if interrupted(stopping, cancelled) {
@@ -431,7 +456,6 @@ fn run_plan_inner(
         return finish_setup(&mut child, plan, used_clone3, Stage::Protocol, libc::EIO);
     }
     let setup_deadline = Instant::now() + plan.setup_timeout.min(MAX_SETUP_TIME);
-    let timeout = effective_timeout(plan, control);
     let mut error_buffer = [0_u8; 8];
     let mut error_used = 0;
     let mut ready = false;
@@ -447,7 +471,7 @@ fn run_plan_inner(
     let mut _proxy_bridge = None;
     let mut _ingress_guard = None;
     loop {
-        if let Some(reason) = control.stop_reason() {
+        if let Some(reason) = control.and_then(TaskControl::stop_reason) {
             child.kill_and_wait()?;
             return Ok(outcome(&child, plan, used_clone3, stop_reason(reason)));
         }
@@ -660,11 +684,14 @@ fn run_plan_inner(
     }
     // CLOEXEC EOF is accepted only after the Ready/Go handshake and a complete
     // empty failure stream. Program exit status remains independently observed.
-    control.mark_started(child.payload.unwrap_or(child.pid) as u32);
+    *started_at = Some(Instant::now());
+    if let Some(control) = control {
+        control.mark_started(child.payload.unwrap_or(child.pid) as u32);
+    }
     if plan.enforcement_ready && (plan.terminal.is_none() || plan.separate_groups) {
         child.fast_cgroup = plan.managed_cgroup.as_ref();
     }
-    let mut readiness = super::capture::Readiness::new(
+    let mut readiness = Readiness::new(
         output
             .parent_fds()
             .chain(child.pidfd.iter().map(AsRawFd::as_raw_fd)),
@@ -675,7 +702,12 @@ fn run_plan_inner(
             return Ok(outcome(&child, plan, used_clone3, LaunchReason::Killed));
         }
         output.pump()?;
-        for signal in control.take_signals() {
+        for signal in control.into_iter().flat_map(TaskControl::take_signals) {
+            let signal = match signal {
+                TaskSignal::Interrupt => libc::SIGINT,
+                TaskSignal::Terminate => libc::SIGTERM,
+                TaskSignal::WindowChanged => libc::SIGWINCH,
+            };
             let foreground = plan
                 .terminal
                 .as_ref()
@@ -688,7 +720,7 @@ fn run_plan_inner(
                 .ok_or_else(|| io::Error::other("missing process-tree identity"))?
                 .signal(signal, foreground)?;
         }
-        if let Some(reason) = control.stop_reason() {
+        if let Some(reason) = control.and_then(TaskControl::stop_reason) {
             child.kill_and_wait()?;
             return Ok(outcome(&child, plan, used_clone3, stop_reason(reason)));
         }
@@ -736,19 +768,25 @@ fn interrupted(stopping: &AtomicBool, cancelled: &AtomicBool) -> bool {
     stopping.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire)
 }
 
-fn stop_reason(reason: LaunchStopReason) -> LaunchReason {
+fn stop_reason(reason: TaskStop) -> LaunchReason {
     match reason {
-        LaunchStopReason::Killed => LaunchReason::Killed,
-        LaunchStopReason::Revoked => LaunchReason::Revoked,
+        TaskStop::Killed => LaunchReason::Killed,
+        TaskStop::Revoked => LaunchReason::Revoked,
     }
 }
 
-fn effective_timeout(plan: &LaunchPlan, control: &LaunchControl) -> Option<Duration> {
-    let timeout = control.timeout(plan.snapshot.limits());
-    match plan.resource_budget.and_then(|budget| budget.wall_time()) {
-        Some(policy) => Some(timeout.map_or(policy, |timeout| timeout.min(policy))),
-        None => timeout,
-    }
+fn effective_timeout(plan: &LaunchPlan, control: Option<&TaskControl>) -> Option<Duration> {
+    [
+        control.and_then(TaskControl::timeout),
+        plan.snapshot
+            .limits()
+            .timeout_ms()
+            .map(Duration::from_millis),
+        plan.resource_budget.and_then(|budget| budget.wall_time()),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 fn check_reaping_contract() -> Result<(), LaunchError> {
@@ -1433,6 +1471,31 @@ mod tests {
         "/../../tests/support/time.rs"
     ));
     use super::*;
+
+    #[test]
+    fn task_control_retains_pending_signals_and_first_stop_across_start() {
+        let control = TaskControl::new(None, DEFAULT_MAX_OUTPUT_BYTES as usize, false);
+        assert_eq!(control.started_pid(), None);
+        control.request_signal(TaskSignal::Interrupt);
+        control.request_signal(TaskSignal::Interrupt);
+        control.request_signal(TaskSignal::Terminate);
+        control.request_signal(TaskSignal::WindowChanged);
+        control.request_stop(TaskStop::Revoked);
+        control.request_stop(TaskStop::Killed);
+        control.mark_started(123);
+        assert_eq!(control.started_pid(), Some(123));
+        assert_eq!(control.stop_reason(), Some(TaskStop::Revoked));
+        assert_eq!(
+            control.take_signals().collect::<Vec<_>>(),
+            [
+                TaskSignal::Interrupt,
+                TaskSignal::Terminate,
+                TaskSignal::WindowChanged
+            ]
+        );
+        assert_eq!(control.take_signals().count(), 0);
+    }
+
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
@@ -1566,7 +1629,14 @@ mod tests {
         );
         plan.terminal = Some(terminal.claim().unwrap());
         let result = launcher
-            .execute_controlled(plan, Arc::new(LaunchControl::default()))
+            .execute_controlled(
+                plan,
+                Arc::new(TaskControl::new(
+                    None,
+                    DEFAULT_MAX_OUTPUT_BYTES as usize,
+                    false,
+                )),
+            )
             .unwrap();
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
         assert_eq!(result.stdout, b"outerr");
@@ -1677,7 +1747,14 @@ mod tests {
                 plan.close_range_errno = Some(libc::ENOSYS);
                 let result = Launcher::new()
                     .unwrap()
-                    .execute_controlled(plan, Arc::new(LaunchControl::new(None, None)))
+                    .execute_controlled(
+                        plan,
+                        Arc::new(TaskControl::new(
+                            None,
+                            DEFAULT_MAX_OUTPUT_BYTES as usize,
+                            false,
+                        )),
+                    )
                     .unwrap();
                 assert_eq!(result.reason, LaunchReason::Exited { code: 0 }, "{result:?}");
                 assert_eq!(result.stdout, b"FD_CLEANUP_OK\n");
@@ -1870,7 +1947,7 @@ mod tests {
                 plan,
                 response,
                 cancelled: Arc::clone(&cancelled),
-                control: Arc::new(LaunchControl::inherited()),
+                control: None,
                 enqueued: Instant::now(),
                 observer: Some(observer),
                 heap_violation: false,
@@ -1957,7 +2034,7 @@ mod tests {
                 plan: super::super::plan::test_plan("/bin/true", &[]),
                 response,
                 cancelled: Arc::new(AtomicBool::new(false)),
-                control: Arc::new(LaunchControl::inherited()),
+                control: None,
                 enqueued: Instant::now(),
                 observer: None,
                 heap_violation: true,

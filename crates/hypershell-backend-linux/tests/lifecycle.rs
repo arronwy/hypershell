@@ -3,9 +3,7 @@
 use hypershell_backend_linux::{capabilities, LinuxBackend};
 use hypershell_core::{
     backend::{BackendRegistry, TaskSignal},
-    execution::{
-        ExecutionBackend, ExecutionError, JobHandle, JobSpec, JobState, Runtime, TerminationReason,
-    },
+    execution::{ExecutionError, JobHandle, JobSpec, JobState, Runtime, TerminationReason},
     policy::{CompileContext, PolicyCompiler, PolicySnapshot},
 };
 use std::{

@@ -1,5 +1,5 @@
 use super::launcher::{close_inherited_fds, ChildGuard};
-use crate::capture::{drain, nonblocking, Readiness};
+use hypershell_core::unix_capture::{drain, nonblocking, Readiness};
 use std::{
     io,
     os::{

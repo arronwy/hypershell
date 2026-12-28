@@ -495,14 +495,6 @@ impl JobHandle {
     }
 }
 
-pub trait ExecutionBackend: Send + Sync {
-    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError>;
-    fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError>;
-    /// This is a waiting budget. Expiry does not change the job deadline.
-    fn wait(&self, job: &JobHandle, timeout: Duration) -> Result<JobResult, ExecutionError>;
-    fn terminate(&self, job_id: JobId, reason: TerminationReason) -> Result<(), ExecutionError>;
-}
-
 pub struct Runtime {
     owner: u64,
     backends: BackendRegistry,
@@ -511,6 +503,12 @@ pub struct Runtime {
     failed_jobs: Arc<Mutex<Vec<JobId>>>,
     collector_failed: AtomicBool,
 }
+
+// Runtime is shared between callers and must retain its thread-safety guarantees.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Runtime>();
+};
 
 struct Admission<'a> {
     backend: &'a dyn Backend,
@@ -857,14 +855,12 @@ impl Runtime {
             interactive_stdio: job.interactive_stdio,
         })
     }
-}
 
-impl ExecutionBackend for Runtime {
-    fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
+    pub fn prepare(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
         self.prepare_job(job, PreparationPurpose::Execution)
     }
 
-    fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError> {
+    pub fn execute(&self, job: PreparedJob) -> Result<JobHandle, ExecutionError> {
         if job.owner != self.owner {
             return Err(ExecutionError::WrongBackend);
         }
@@ -912,11 +908,16 @@ impl ExecutionBackend for Runtime {
         Ok(JobHandle { shared })
     }
 
-    fn wait(&self, job: &JobHandle, timeout: Duration) -> Result<JobResult, ExecutionError> {
+    /// This is a waiting budget. Expiry does not change the job deadline.
+    pub fn wait(&self, job: &JobHandle, timeout: Duration) -> Result<JobResult, ExecutionError> {
         self.wait_inner(job, Some(timeout))
     }
 
-    fn terminate(&self, job_id: JobId, reason: TerminationReason) -> Result<(), ExecutionError> {
+    pub fn terminate(
+        &self,
+        job_id: JobId,
+        reason: TerminationReason,
+    ) -> Result<(), ExecutionError> {
         let reason = match reason {
             TerminationReason::Killed => TaskStop::Killed,
             TerminationReason::Revoked => TaskStop::Revoked,

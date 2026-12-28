@@ -9,10 +9,7 @@ use hypershell_core::{
         Backend, BackendDescriptor, BackendProbe, BackendRegistry, Boundary, ControlSupport,
         PreparationReport, PreparedTask, TaskControl, TaskOutcome,
     },
-    execution::{
-        CleanupScope, ExecutionBackend, ExecutionError, JobSpec, PythonJob, Runtime,
-        TerminationReason,
-    },
+    execution::{CleanupScope, ExecutionError, JobSpec, PythonJob, Runtime, TerminationReason},
 };
 use std::{
     fs,
@@ -705,6 +702,17 @@ fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
     assert!(snapshot.fs().writable().contains(&context.workspace));
 }
 
+fn narrow_filesystem(writable: Option<&Path>) -> JobRestrictions {
+    JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: Some(Vec::new()),
+            read_write: writable.map(|path| vec![path.display().to_string()]),
+            ..JobFilesystemRestrictions::default()
+        }),
+        ..JobRestrictions::default()
+    }
+}
+
 #[test]
 fn job_narrowing_preserves_profile_readonly_carveouts() {
     let fixture = Fixture::new();
@@ -717,13 +725,7 @@ fn job_narrowing_preserves_profile_readonly_carveouts() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(None),
         )
         .unwrap();
     assert!(snapshot.fs().readonly().contains(&protected));
@@ -742,14 +744,7 @@ fn job_narrowing_cannot_promote_profile_readonly_path() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    read_write: Some(vec![protected.display().to_string()]),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(Some(&protected)),
         )
         .unwrap_err();
     assert!(
@@ -772,14 +767,7 @@ fn job_narrowing_ignores_excluded_git_worktree_optional_path() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    read_write: Some(vec![src.display().to_string()]),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(Some(&src)),
         )
         .unwrap();
     assert!(snapshot.fs().writable().contains(&src));
@@ -801,13 +789,7 @@ fn job_narrowing_only_readonly_ignores_excluded_git_worktree_optional_path() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(None),
         )
         .unwrap();
     assert!(snapshot.fs().writable().contains(&context.workspace));
@@ -832,14 +814,7 @@ fn job_narrowing_ignores_excluded_optional_path_outside_final_writable() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    read_write: Some(vec![src.display().to_string()]),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(Some(&src)),
         )
         .unwrap();
     assert!(snapshot.fs().writable().contains(&src));
@@ -868,13 +843,7 @@ fn job_narrowing_does_not_inspect_denied_dangling_optional_path() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(None),
         )
         .unwrap();
     assert!(!snapshot.fs().readonly().contains(&dangling));
@@ -892,19 +861,7 @@ fn job_narrowing_restores_symlink_alias_carveout() {
         Fixture::source().replace("read_only = []", "read_only = [\"${AGENT_ROOT}/link\"]");
     let declaration = PolicyDeclaration::parse(&source).unwrap();
     let snapshot = PolicyCompiler::new(None)
-        .prepare(
-            "alias",
-            &declaration,
-            &context,
-            0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
-        )
+        .prepare("alias", &declaration, &context, 0, &narrow_filesystem(None))
         .unwrap();
     assert!(snapshot.fs().readonly().contains(&link));
     assert!(snapshot.fs().writable().contains(&context.workspace));
@@ -927,13 +884,7 @@ fn job_narrowing_skips_symlink_alias_outside_writable_carveout() {
             &declaration,
             &context,
             0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
+            &narrow_filesystem(None),
         )
         .unwrap();
     assert!(!snapshot.fs().readonly().contains(&link));
@@ -946,21 +897,11 @@ fn narrowed_profile_readonly_can_be_upgraded_by_explicit_add_read_write() {
     let context = fixture.context();
     let protected = context.workspace.join("limited");
     let declaration = Fixture::filesystem_declaration(&[&protected], &[], &[]);
+    let mut restrictions = narrow_filesystem(None);
+    restrictions.filesystem.as_mut().unwrap().add_read_write =
+        vec![protected.display().to_string()];
     let snapshot = PolicyCompiler::new(None)
-        .prepare(
-            "upgraded",
-            &declaration,
-            &context,
-            0,
-            &JobRestrictions {
-                filesystem: Some(JobFilesystemRestrictions {
-                    read_only: Some(Vec::new()),
-                    add_read_write: vec![protected.display().to_string()],
-                    ..JobFilesystemRestrictions::default()
-                }),
-                ..JobRestrictions::default()
-            },
-        )
+        .prepare("upgraded", &declaration, &context, 0, &restrictions)
         .unwrap();
     assert!(snapshot.fs().writable().contains(&protected));
     assert!(!snapshot.fs().readonly().contains(&protected));

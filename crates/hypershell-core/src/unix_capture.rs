@@ -2,7 +2,7 @@
 use std::{io, os::fd::RawFd, time::Duration};
 
 /// Persistent EOF removal prevents HUP spinning; the 2 ms cap bounds stop latency.
-pub(super) struct Readiness(Vec<libc::pollfd>);
+pub struct Readiness(Vec<libc::pollfd>);
 
 impl Readiness {
     pub fn new(fds: impl IntoIterator<Item = RawFd>) -> Self {
@@ -42,7 +42,7 @@ impl Readiness {
     }
 }
 
-pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
+pub fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
@@ -52,7 +52,7 @@ pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// Bound each turn so readable pipes cannot starve cancellation or deadlines.
 /// Retain only the budget, but observe one extra byte to distinguish exact fit.
-pub(super) fn drain(
+pub fn drain(
     fd: RawFd,
     remaining: usize,
     exceeded: &mut bool,
@@ -102,38 +102,84 @@ mod tests {
     #[test]
     fn drain_publishes_only_retained_bytes_including_the_tail() {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
         let fd = reader.as_raw_fd();
+        nonblocking(fd).unwrap();
         let mut published = Vec::new();
         let mut exceeded = false;
         writer.write_all(b"a\0\xff").unwrap();
-        drain(fd, 5, &mut exceeded, |bytes| {
-            published.extend_from_slice(bytes)
-        })
-        .unwrap();
+        assert_eq!(
+            drain(fd, 5, &mut exceeded, |bytes| {
+                published.extend_from_slice(bytes)
+            })
+            .unwrap(),
+            3
+        );
         assert_eq!(published, b"a\0\xff");
         assert!(!exceeded);
 
-        writer.write_all(b"tail").unwrap();
-        drop(writer);
-        drain(fd, 2, &mut exceeded, |bytes| {
-            published.extend_from_slice(bytes)
-        })
-        .unwrap();
-        assert!(exceeded);
+        writer.write_all(b"ta").unwrap();
+        assert_eq!(
+            drain(fd, 2, &mut exceeded, |bytes| {
+                published.extend_from_slice(bytes)
+            })
+            .unwrap(),
+            2
+        );
+        assert!(!exceeded);
         assert_eq!(published, b"a\0\xffta");
+
+        writer.write_all(b"il").unwrap();
+        drop(writer);
+        assert_eq!(
+            drain(fd, 1, &mut exceeded, |bytes| {
+                published.extend_from_slice(bytes)
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(published, b"a\0\xfftai");
+        assert!(exceeded);
+        assert_eq!(
+            drain(fd, 0, &mut exceeded, |_| panic!("past EOF")).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn readiness_preserves_tail_and_bounds_idle_wait_after_hup() {
         let mut fds = [-1; 2];
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let mut reader = unsafe { File::from_raw_fd(fds[0]) };
         let mut writer = unsafe { File::from_raw_fd(fds[1]) };
         let mut readiness = Readiness::new([reader.as_raw_fd()]);
         writer.write_all(b"tail").unwrap();
-        drop(writer);
-        readiness.wait(None).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            readiness.wait(None).unwrap();
+            assert_eq!(readiness.0[0].fd, reader.as_raw_fd());
+            // Simulate a child keeping the write end open briefly after fork.
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(8));
+                drop(writer);
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while readiness.0[0].fd != -1 {
+                assert!(Instant::now() < deadline, "pipe did not report HUP");
+                readiness.wait(None).unwrap();
+                if readiness.0[0].fd != -1 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            closer.join().unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(writer);
+            readiness.wait(None).unwrap();
+        }
         assert_eq!(readiness.0[0].fd, -1);
         let mut tail = Vec::new();
         reader.read_to_end(&mut tail).unwrap();

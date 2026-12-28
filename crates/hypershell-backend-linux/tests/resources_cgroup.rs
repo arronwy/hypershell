@@ -2,9 +2,10 @@
 
 use hypershell_backend_linux::{
     capabilities::{self, ProbeReport},
-    enforcement::{LaunchControl, LaunchPlan, LaunchReason, LaunchSpec, Launcher},
+    enforcement::{LaunchPlan, LaunchReason, LaunchSpec, Launcher},
 };
 use hypershell_core::policy::{CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration};
+use hypershell_core::{backend::TaskControl, execution::DEFAULT_MAX_OUTPUT_BYTES};
 use std::{
     fs,
     path::PathBuf,
@@ -90,7 +91,11 @@ else:
             "{name}"
         );
     }
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(5)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)
@@ -126,7 +131,11 @@ print('allocation unexpectedly finished')
         Default::default(),
     );
     let cgroup = plan.cgroup_path().unwrap().to_owned();
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(10)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(10)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)
@@ -292,7 +301,11 @@ print('recovered')
             .unwrap()
             .execute_controlled(
                 plan,
-                Arc::new(LaunchControl::new(Some(Duration::from_secs(15)), None)),
+                Arc::new(TaskControl::new(
+                    Some(Duration::from_secs(15)),
+                    DEFAULT_MAX_OUTPUT_BYTES as usize,
+                    false,
+                )),
             )
             .unwrap();
         assert_eq!(
@@ -329,7 +342,11 @@ for name in ("setsid", "setpgid"):
         .unwrap()
         .execute_controlled(
             plan,
-            Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None)),
+            Arc::new(TaskControl::new(
+                Some(Duration::from_secs(5)),
+                DEFAULT_MAX_OUTPUT_BYTES as usize,
+                false,
+            )),
         )
         .unwrap();
     assert_eq!(

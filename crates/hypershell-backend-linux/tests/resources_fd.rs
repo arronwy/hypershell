@@ -5,9 +5,10 @@ mod fd_cleanup;
 
 use hypershell_backend_linux::{
     capabilities::{self, ProbeReport},
-    enforcement::{LaunchControl, LaunchPlan, LaunchReason, LaunchSpec, Launcher},
+    enforcement::{LaunchPlan, LaunchReason, LaunchSpec, Launcher},
 };
 use hypershell_core::policy::{CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration};
+use hypershell_core::{backend::TaskControl, execution::DEFAULT_MAX_OUTPUT_BYTES};
 use std::{
     fs::{self, File},
     io,
@@ -196,7 +197,14 @@ fn inherited_pid_without_proc_grant_closes_unwanted_fds() {
                     .compile_enforcement(&probe)
                     .unwrap();
                 let result = launcher
-                    .execute_controlled(plan, Arc::new(LaunchControl::new(None, None)))
+                    .execute_controlled(
+                        plan,
+                        Arc::new(TaskControl::new(
+                            None,
+                            DEFAULT_MAX_OUTPUT_BYTES as usize,
+                            false,
+                        )),
+                    )
                     .unwrap();
                 assert_eq!(
                     result.reason,
