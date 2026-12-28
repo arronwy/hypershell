@@ -331,25 +331,9 @@ pub(crate) unsafe fn has_creation_descriptor(
     Ok(observed.owner == owner && observed.entries(mode)? == unsafe { acl_entries(dacl, mode)? })
 }
 
-pub(crate) fn inspect_owner(file: &File) -> io::Result<Vec<u8>> {
-    FileIdentity::inspect(file)?;
-    Ok(Snapshot::of(file, true)?.owner.clone())
-}
-
 /// The caller must first qualify the object's identity on this same handle.
 pub(crate) fn workspace_owner(file: &File) -> io::Result<Vec<u8>> {
     Ok(Snapshot::of(file, false)?.owner.clone())
-}
-
-#[cfg(test)]
-pub(crate) fn witness_scoped_acl(file: &File) -> io::Result<(Vec<u8>, u16, Vec<u8>)> {
-    let snapshot = Snapshot::of(file, false)?;
-    let mode = AclMode::from_control(snapshot.control, true)?;
-    Ok((
-        snapshot.owner.clone(),
-        snapshot.control,
-        snapshot.entries(mode)?,
-    ))
 }
 
 fn win32(status: u32) -> io::Result<()> {
@@ -609,18 +593,6 @@ impl AppliedAcl {
             .collect()
     }
 
-    /// Release delete-excluding handles without changing ACL state. Only call
-    /// after the run journal contains all entries and remains live for recovery.
-    pub(crate) fn release_for_journal_recovery(mut self) {
-        self.changes.clear()
-    }
-
-    /// Confirm cleanup explicitly. A concurrent owner or DACL change is left
-    /// intact and reported, not overwritten by blind restoration.
-    pub(crate) fn restore(mut self) -> io::Result<()> {
-        self.rollback()
-    }
-
     fn rollback(&mut self) -> io::Result<()> {
         let mut errors = Vec::new();
         while let Some(change) = self.changes.pop() {
@@ -835,7 +807,7 @@ impl PlannedAcl {
         Ok(())
     }
 
-    pub(crate) fn recovery_entries(&self) -> Vec<AclUndoEntry> {
+    fn recovery_entries(&self) -> Vec<AclUndoEntry> {
         self.changes
             .iter()
             .map(|change| AclUndoEntry {
@@ -854,10 +826,10 @@ impl PlannedAcl {
 
     pub(crate) fn apply_after(
         self,
-        persist: impl FnOnce(&[AclUndoEntry]) -> io::Result<()>,
+        persist: impl FnOnce(Vec<AclUndoEntry>) -> io::Result<()>,
     ) -> io::Result<AppliedAcl> {
         // No file ACLs are changed if the caller cannot durably record the plan.
-        persist(&self.recovery_entries())?;
+        persist(self.recovery_entries())?;
         let mut applied = commit(self.changes, |_| Ok(()))?;
         // Once a workload can start, held descendant handles would prevent
         // recursive deletion or make NTFS defer removing a name. Keep only
@@ -868,21 +840,6 @@ impl PlannedAcl {
             .retain(|change| !change.target.access.allows_delete());
         Ok(applied)
     }
-}
-
-pub(crate) fn plan_exact_files(
-    targets: Vec<ExactTarget>,
-    trusted_owner: &[u8],
-    dedicated_account: &[u8],
-    task_capability: [u32; 4],
-) -> io::Result<PlannedAcl> {
-    plan_with_owner(
-        targets,
-        trusted_owner,
-        dedicated_account,
-        task_capability,
-        false,
-    )
 }
 
 pub(crate) fn plan_scoped_files(
@@ -916,17 +873,6 @@ fn plan_with_owner(
             task_capability,
         ),
     })
-}
-
-#[cfg(test)]
-pub(crate) fn apply_exact_files(
-    targets: Vec<ExactTarget>,
-    trusted_owner: &[u8],
-    dedicated_account: &[u8],
-    task_capability: [u32; 4],
-) -> io::Result<AppliedAcl> {
-    plan_exact_files(targets, trusted_owner, dedicated_account, task_capability)?
-        .apply_after(|_| Ok(()))
 }
 
 fn preflight(
@@ -1067,8 +1013,70 @@ fn commit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) use fixtures::{inspect_owner, plan_exact_files, witness_scoped_acl};
+
+#[cfg(test)]
+mod fixtures {
     use super::*;
+
+    pub(crate) fn inspect_owner(file: &File) -> io::Result<Vec<u8>> {
+        FileIdentity::inspect(file)?;
+        Ok(Snapshot::of(file, true)?.owner.clone())
+    }
+
+    pub(crate) fn witness_scoped_acl(file: &File) -> io::Result<(Vec<u8>, u16, Vec<u8>)> {
+        let snapshot = Snapshot::of(file, false)?;
+        let mode = AclMode::from_control(snapshot.control, true)?;
+        Ok((
+            snapshot.owner.clone(),
+            snapshot.control,
+            snapshot.entries(mode)?,
+        ))
+    }
+
+    pub(crate) fn plan_exact_files(
+        targets: Vec<ExactTarget>,
+        trusted_owner: &[u8],
+        dedicated_account: &[u8],
+        task_capability: [u32; 4],
+    ) -> io::Result<PlannedAcl> {
+        plan_with_owner(
+            targets,
+            trusted_owner,
+            dedicated_account,
+            task_capability,
+            false,
+        )
+    }
+
+    pub(super) fn apply_exact_files(
+        targets: Vec<ExactTarget>,
+        trusted_owner: &[u8],
+        dedicated_account: &[u8],
+        task_capability: [u32; 4],
+    ) -> io::Result<AppliedAcl> {
+        plan_exact_files(targets, trusted_owner, dedicated_account, task_capability)?
+            .apply_after(|_| Ok(()))
+    }
+
+    impl AppliedAcl {
+        /// Release delete-excluding handles without changing ACL state. Only call
+        /// after the run journal contains all entries and remains live for recovery.
+        pub(crate) fn release_for_journal_recovery(mut self) {
+            self.changes.clear()
+        }
+
+        /// Confirm cleanup explicitly. A concurrent owner or DACL change is left
+        /// intact and reported, not overwritten by blind restoration.
+        pub(crate) fn restore(mut self) -> io::Result<()> {
+            self.rollback()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fixtures::apply_exact_files, *};
     use std::{
         fs::{self, OpenOptions},
         os::windows::fs::OpenOptionsExt,
@@ -1240,10 +1248,10 @@ mod tests {
             [1, 2, 3, 4],
         )
         .unwrap();
-        let mut recorded = plan.recovery_entries();
+        let mut recorded = Vec::new();
         let mut active = plan
             .apply_after(|entries| {
-                assert_eq!(entries, recorded.as_slice());
+                recorded = entries;
                 Ok(())
             })
             .unwrap();

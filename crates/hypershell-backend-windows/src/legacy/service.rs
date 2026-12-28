@@ -20,7 +20,6 @@ fn wide_name() -> Vec<u16> {
     NAME.encode_utf16().chain([0]).collect()
 }
 
-#[cfg(feature = "cli")]
 pub fn run_service_dispatcher() -> io::Result<()> {
     let mut name = wide_name();
     let table = [
@@ -220,14 +219,14 @@ pub(crate) fn probe_status() -> io::Result<()> {
     local_pipe::query_status(|| running_pid(&service))
 }
 
-pub(crate) fn probe_infrastructure() -> io::Result<()> {
+pub(crate) fn probe_infrastructure() -> io::Result<bool> {
     let service = open_service()?;
-    local_pipe::query_infrastructure_ready(|| running_pid(&service))
+    local_pipe::query_infrastructure(|| running_pid(&service))
 }
 
 pub(crate) fn run_legacy_trial(
     plan: &super::trial::TrialPrepared,
-    limits: super::trial::TrialLimits,
+    limits: super::run_guard::CaptureLimits,
     terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     started: impl FnMut(u32),

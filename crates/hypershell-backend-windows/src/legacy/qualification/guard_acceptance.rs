@@ -1,6 +1,7 @@
 //! VM-only qualification of the product guard; not an installed broker.
 use super::super::{
     account_secret,
+    acl::FileIdentity,
     installation::{InstallRecord, InstalledController},
     journal::FenceRecord,
     journal_dir::{JournalDirId, TrustedJournalDir},
@@ -129,17 +130,6 @@ fn inspect_dir(path: &Path) -> io::Result<JournalDirId> {
     })
 }
 
-fn account_sid(account: &DisposableAccount) -> String {
-    let mut sid = String::from("S-1-5");
-    for word in account.account_sid()[8..].chunks_exact(4) {
-        sid.push_str(&format!(
-            "-{}",
-            u32::from_le_bytes(word.try_into().unwrap())
-        ));
-    }
-    sid
-}
-
 fn run(root: &Path) -> io::Result<()> {
     let journal_path = root.join("journal");
     let workspace = root.join("work");
@@ -151,11 +141,13 @@ fn run(root: &Path) -> io::Result<()> {
     assert!(TrustedJournalDir::open(&journal_path, wrong).is_err());
     let journal_dir = TrustedJournalDir::open(&journal_path, pinned)?;
     let install_path = root.join("install");
-    let account = DisposableAccount::create_with_worker_password(|account, password| {
-        let install = TrustedJournalDir::open_installation_root(&install_path)?;
-        account_secret::persist_worker(&install, account.name(), &account_sid(account), password)
-    })?;
-    let sid = account_sid(&account);
+    let install = TrustedJournalDir::open_installation_root(&install_path)?;
+    let account =
+        DisposableAccount::create_for_product_guard(&install_path, |account, password| {
+            account_secret::persist_worker(&install, account.name(), &account.sid_text(), password)
+        })?;
+    drop(install);
+    let sid = account.sid_text();
     // Scoped fixed task capability only for this isolated test run.
     let capability = [0x421a106, 0x10ca622, 0x142124b, std::process::id()];
     let [a, b, c, d] = capability;
@@ -183,7 +175,12 @@ fn run(root: &Path) -> io::Result<()> {
         |_, _| panic!("wrong identity invoked authorizer"),
     );
     assert!(bad.is_err());
+    drop(bad);
     assert_eq!(fs::read_dir(&journal_path)?.count(), 0);
+    let guarded_files = [
+        FileIdentity::inspect(&fs::File::open(workspace.join("allowed.txt"))?)?,
+        FileIdentity::inspect(&fs::File::open(workspace.join("protected-world.txt"))?)?,
+    ];
     for (target, live) in [
         (&missing_program, false),
         (&program, false),
@@ -209,22 +206,34 @@ fn run(root: &Path) -> io::Result<()> {
                 acl_acceptance::plan(&workspace, &sid, &task_sid)
             },
         )?;
-        let entry = fs::read_dir(&journal_path)?
-            .next()
-            .transpose()?
-            .ok_or_else(|| io::Error::other("armed guard is missing its run record"))?;
-        assert_eq!(entry.path().extension().unwrap(), "run");
-        let stem = entry
-            .path()
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let lease = u128::from_str_radix(&stem, 16).map_err(io::Error::other)?;
-        let record = TrustedRunJournal::new(&journal_dir).read(lease)?;
-        assert_eq!(record.fence.sid, sid);
-        assert_eq!(record.files.len(), 2);
-        let pipes = WorkloadPipes::new()?;
+        let prepare_pipes = || -> io::Result<WorkloadPipes> {
+            // This fixture has no namespace-creation operation.
+            let record = TrustedRunJournal::new(&journal_dir)
+                .read_pending(&journal_path, || Ok(()))?
+                .ok_or_else(|| io::Error::other("armed guard is missing its run record"))?;
+            if record.fence.sid != sid || record.fence.account != account.name() {
+                return Err(io::Error::other(
+                    "armed guard record belongs to another worker",
+                ));
+            }
+            if record.files.len() != guarded_files.len()
+                || !guarded_files
+                    .iter()
+                    .all(|id| record.files.iter().any(|entry| entry.file == *id))
+            {
+                return Err(io::Error::other(
+                    "armed guard record does not match both fixture files",
+                ));
+            }
+            WorkloadPipes::new()
+        };
+        let pipes = match prepare_pipes() {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                guard.finish(Duration::from_secs(8))?;
+                return Err(error);
+            }
+        };
         let launched = guard.start(
             account.base_token(),
             Launch {
@@ -289,27 +298,43 @@ fn run(root: &Path) -> io::Result<()> {
     let plan = acl_acceptance::plan(&workspace, &sid, &task_sid)?;
     plan.verify_recovery_volume(&journal_dir)?;
     let keys = RetainedFenceKeys::new()?.journal_words();
-    let record = RunRecord {
-        fence: FenceRecord {
-            lease_id: keys[0],
-            account: account.name().into(),
-            sid: sid.clone(),
-            keys,
-        },
-        files: plan.recovery_entries(),
-    };
-    let active = plan.apply_after(|_| journal.write_before_install(&record))?;
+    let mut record = None;
+    let active = plan.apply_after(|entries| {
+        let pending = RunRecord {
+            fence: FenceRecord {
+                lease_id: keys[0],
+                account: account.name().into(),
+                sid: sid.clone(),
+                keys,
+            },
+            files: entries,
+        };
+        journal.write_before_install(&pending)?;
+        record = Some(pending);
+        Ok(())
+    })?;
+    let record = record.expect("fixture authorization requires a durable run record");
     active.release_for_journal_recovery();
     assert!(journal.write_before_install(&record).is_err());
     let alias = journal_path.join("alias");
-    fs::hard_link(journal_path.join(format!("{:032x}.run", keys[0])), &alias)?;
-    let aliased = journal.read(keys[0]);
-    fs::remove_file(alias)?;
-    assert!(aliased.is_err());
+    // Simulate an offline journal change. Win10 enforces the directory
+    // pin's sharing mode when creating a hard link through its path.
+    drop(journal_dir);
+    fs::hard_link(journal_path.join(format!("{:032x}.run", keys[0])), &alias)
+        .map_err(|err| io::Error::other(format!("create offline manifest alias: {err}")))?;
+    let journal_dir = TrustedJournalDir::open(&journal_path, pinned)?;
+    let aliased = TrustedRunJournal::new(&journal_dir).read(keys[0]);
+    drop(journal_dir);
+    fs::remove_file(alias)
+        .map_err(|err| io::Error::other(format!("remove offline manifest alias: {err}")))?;
+    assert_eq!(aliased.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let journal_dir = TrustedJournalDir::open(&journal_path, pinned)?;
+    let journal = TrustedRunJournal::new(&journal_dir);
 
     let file = workspace.join("allowed.txt");
     let renamed = workspace.join("renamed-original.txt");
-    fs::rename(&file, &renamed)?;
+    fs::rename(&file, &renamed)
+        .map_err(|err| io::Error::other(format!("rename original fixture file: {err}")))?;
     fs::write(&file, b"innocent substitute")?;
     let mut recovered = journal.read(keys[0])?;
     assert_eq!(recovered, record);
@@ -328,13 +353,13 @@ fn run(root: &Path) -> io::Result<()> {
     assert_eq!(fs::read_dir(&journal_path)?.count(), 0);
     // Installed path bootstrap: bind two real SAM identities and a pinned
     // journal. Reject the worker-as-caller and refuse a second live controller.
-    let caller = DisposableAccount::create()?;
     let installed_runs = install_path.join("runs");
     let install = TrustedJournalDir::open_installation_root(&install_path)?;
+    let caller = DisposableAccount::create_for_product_guard(&install_path, |_, _| Ok(()))?;
     let binding = InstallRecord::fresh(
         account.name().into(),
         sid.clone(),
-        account_sid(&caller),
+        caller.sid_text(),
         inspect_dir(&installed_runs)?,
     )?;
     binding.persist(&install)?;
@@ -345,6 +370,7 @@ fn run(root: &Path) -> io::Result<()> {
     fs::rename(&workspace, &scoped_workspace)
         .map_err(|err| io::Error::other(format!("move disposable workspace into scope: {err}")))?;
     let workspace = scoped_workspace;
+    let environment = launch::private_environment(&windows, &workspace.join("task-temp"))?;
     let payload_program = root.join("generic-payload.exe");
     fs::copy(env::current_exe()?, &payload_program)?;
     let ownership = std::process::Command::new(windows.join("System32/icacls.exe"))
@@ -684,7 +710,7 @@ fn scm_status_endpoint() {
     let install = TrustedJournalDir::open_installation_root(&root).unwrap();
     let worker = DisposableAccount::create_with_worker_password(|worker, secret| {
         if trial.is_some() {
-            account_secret::persist_worker(&install, worker.name(), &account_sid(worker), secret)?;
+            account_secret::persist_worker(&install, worker.name(), &worker.sid_text(), secret)?;
         }
         Ok(())
     })
@@ -700,7 +726,7 @@ fn scm_status_endpoint() {
         fs::create_dir(&sibling).unwrap();
         let wrong = parent.join("wrong-owner");
         fs::create_dir(&wrong).unwrap();
-        let sid = account_sid(&caller);
+        let sid = caller.sid_text();
         let icacls = sc.with_file_name("icacls.exe");
         for p in [parent, &sibling] {
             checked(
@@ -729,8 +755,8 @@ fn scm_status_endpoint() {
     });
     InstallRecord::fresh(
         worker.name().into(),
-        account_sid(&worker),
-        account_sid(&caller),
+        worker.sid_text(),
+        caller.sid_text(),
         inspect_dir(&root.join("runs")).unwrap(),
     )
     .unwrap()
@@ -778,7 +804,7 @@ fn scm_status_endpoint() {
                 super::super::acl::witness_scoped_acl(&pinned)
             };
             let mut before = Vec::new();
-            let caller_sid = super::super::identity::pinned_sid(&account_sid(&caller))?;
+            let caller_sid = super::super::identity::pinned_sid(&caller.sid_text())?;
             assert_eq!(snapshot_acl(workspace)?.0, caller_sid);
             for path in [workspace.clone(), workspace.join("allowed.txt")]
                 .into_iter().chain(outside.iter().cloned())
@@ -794,7 +820,7 @@ fn scm_status_endpoint() {
                     }
                 }
             }
-            let station = desktop::open(&account_sid(&caller), "S-1-9-7824-91-551-93")?;
+            let station = desktop::open(&caller.sid_text(), "S-1-9-7824-91-551-93")?;
             let desk = String::from_utf16_lossy(&station.selector[..station.selector.len() - 1]);
             let windows =
                 env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
@@ -1022,7 +1048,7 @@ fn job_pins_paths_only_for_the_current_launch() -> io::Result<()> {
     fs::create_dir_all(&workspace)?;
     let account = DisposableAccount::create()?;
     let caller: &[u8; 28] = account.account_sid().try_into().unwrap();
-    let owner_sid = account_sid(&account);
+    let owner_sid = account.sid_text();
     let owner = std::process::Command::new("icacls.exe")
         .arg(&workspace)
         .args(["/setowner", &format!("*{owner_sid}")])

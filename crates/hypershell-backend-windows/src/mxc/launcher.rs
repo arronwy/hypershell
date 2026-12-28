@@ -2,22 +2,20 @@ use super::{
     console::{self, MxcConsole},
     spawn, LaunchRequest,
 };
-use crate::{job::Job, terminal::Terminal};
+use crate::{job::Job, process::exit_status, terminal::Terminal};
 use mxc_sdk::v1::WaitResult;
 use std::{
     io::{self, Read, Write},
     os::windows::{
-        io::{AsRawHandle, OwnedHandle},
+        io::{AsHandle, OwnedHandle},
         process::CommandExt,
     },
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
-use windows_sys::Win32::{
-    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW},
-};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 // Keep temporary inheritable console handles out of host commands without a handle list.
 pub(crate) static START_LOCK: Mutex<()> = Mutex::new(());
@@ -52,19 +50,7 @@ pub(crate) struct Started {
 }
 
 pub(crate) fn try_exit(process: &OwnedHandle) -> io::Result<Option<i32>> {
-    let handle = process.as_raw_handle();
-    // SAFETY: the owned process handle stays live for both calls.
-    match unsafe { WaitForSingleObject(handle, 0) } {
-        WAIT_TIMEOUT => Ok(None),
-        WAIT_OBJECT_0 => {
-            let mut status = 0;
-            if unsafe { GetExitCodeProcess(handle, &mut status) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Some(status as i32))
-        }
-        _ => Err(io::Error::last_os_error()),
-    }
+    exit_status(process.as_handle(), Duration::ZERO).map(|status| status.map(|code| code as i32))
 }
 
 pub(crate) fn start(

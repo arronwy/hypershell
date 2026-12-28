@@ -150,6 +150,15 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
 // Only invoked by the SYSTEM installer for its verified local worker. Record
 // intent before the LSA call so a killed helper can still be rolled back.
 fn set_logon_right(sid: &str, grant: bool) -> io::Result<()> {
+    let marker = program_data()?.join("HyperShell/Legacy/worker-logon-grant");
+    set_logon_right_at(&marker, sid, grant)
+}
+
+pub(super) fn set_logon_right_at(
+    marker: &std::path::Path,
+    sid: &str,
+    grant: bool,
+) -> io::Result<()> {
     use std::{
         fs,
         io::Write,
@@ -173,8 +182,7 @@ fn set_logon_right(sid: &str, grant: bool) -> io::Result<()> {
         }
     }
 
-    let marker = program_data()?.join("HyperShell/Legacy/worker-logon-grant");
-    if !grant && fs::read(&marker)? != sid.as_bytes() {
+    if !grant && fs::read(marker)? != sid.as_bytes() {
         return Err(invalid("grant receipt does not match worker SID"));
     }
     #[repr(align(4))]
@@ -218,7 +226,7 @@ fn set_logon_right(sid: &str, grant: bool) -> io::Result<()> {
                 }
             }
             if grant && !present {
-                let mut receipt = fs::File::create_new(&marker)?;
+                let mut receipt = fs::File::create_new(marker)?;
                 receipt.write_all(sid.as_bytes())?;
                 receipt.sync_all()?;
                 check(LsaAddAccountRights(policy, account, &right, 1))?;

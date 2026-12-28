@@ -223,7 +223,7 @@ impl InstalledController {
         peer: BorrowedHandle<'_>,
     ) -> io::Result<(&TrustedJournalDir, &str, &str)> {
         token::verify_installed_caller(peer, &self.caller)?;
-        identity::verify_local_account(&self.worker, &self.worker_sid)?;
+        // LegacyRunLease::arm revalidates the worker before planning ACLs or installing filters.
         // The checked directory and every ancestor remain pinned without
         // DELETE sharing for the controller's lifetime.
         if !self.run_journal_empty()? {

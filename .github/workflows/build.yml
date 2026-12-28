@@ -203,7 +203,6 @@ jobs:
           $env:TEMP = $temp
           $env:TMP = $temp
           cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --locked --lib
-          cargo test --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features cli --locked --lib
 
       - name: Build Windows CLI release
         run: cargo build --manifest-path crates/hypershell-backend-windows/Cargo.toml --target x86_64-pc-windows-msvc --features cli --locked --release

@@ -25,5 +25,4 @@ mod trial;
 
 pub use backend::WindowsLegacyBackend;
 pub use provision::provision_legacy;
-#[cfg(feature = "cli")]
 pub use service::run_service_dispatcher;

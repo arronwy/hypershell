@@ -3,9 +3,10 @@
 
 use std::{
     ffi::c_void,
-    io,
+    fs, io,
     mem::{offset_of, size_of},
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::atomic::{compiler_fence, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -40,6 +41,7 @@ pub(crate) struct DisposableAccount {
     marker: Vec<u16>,
     sid: Option<Vec<u8>>,
     base: Option<OwnedHandle>,
+    logon_grant: Option<(PathBuf, String)>,
     remove: bool,
 }
 
@@ -52,6 +54,21 @@ impl DisposableAccount {
     }
 
     pub(crate) fn create_with_worker_password(
+        save: impl FnOnce(&Self, &[u16]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::create_inner(None, save)
+    }
+
+    pub(crate) fn create_for_product_guard(
+        grant_dir: &Path,
+        save: impl FnOnce(&Self, &[u16]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        super::super::account_secret::require_system()?;
+        Self::create_inner(Some(grant_dir), save)
+    }
+
+    fn create_inner(
+        grant_dir: Option<&Path>,
         save: impl FnOnce(&Self, &[u16]) -> io::Result<()>,
     ) -> io::Result<Self> {
         assert_local_workgroup()?;
@@ -92,6 +109,7 @@ impl DisposableAccount {
             marker: wide(&marker),
             sid: None,
             base: None,
+            logon_grant: None,
             remove: false,
         };
         let info = USER_INFO_2 {
@@ -146,27 +164,30 @@ impl DisposableAccount {
                     ),
                 ));
             }
-            let mut token = null_mut();
-            // SAFETY: buffers are live; "." restricts authentication to the
-            // local account database. This call does not load a profile.
-            if unsafe {
-                LogonUserW(
-                    account.name_wide.as_ptr(),
-                    LOCAL.as_ptr(),
-                    password.0.as_ptr(),
-                    LOGON32_LOGON_INTERACTIVE,
-                    LOGON32_PROVIDER_DEFAULT,
-                    &mut token,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if token.is_null() {
-                return Err(invalid("local logon returned no token"));
-            }
-            // SAFETY: LogonUserW transferred this token handle on success.
-            let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            let token = match account.logon(&password.0) {
+                Err(error) if super::super::account_secret::logon_denied(&error) => {
+                    let Some(grant_dir) = grant_dir else {
+                        return Err(error);
+                    };
+                    let sid = account.sid_text();
+                    if super::super::identity::verify_local_account(&account.name, &sid)?
+                        != account.account_sid()
+                    {
+                        return Err(invalid("unexpected worker SID before logon grant"));
+                    }
+                    let receipt = grant_dir.join(format!("{}-interactive-logon", account.name));
+                    if receipt.try_exists()? {
+                        return Err(invalid("disposable account grant receipt already exists"));
+                    }
+                    account.logon_grant = Some((receipt, sid));
+                    let (receipt, sid) = account.logon_grant.as_ref().unwrap();
+                    super::super::provision::set_logon_right_at(receipt, sid, true)?;
+                    // A deny policy still wins. The normal setup failure path
+                    // revokes any grant this fixture made before deleting SAM.
+                    account.logon(&password.0)?
+                }
+                result => result?,
+            };
             verify_base(token.as_handle(), account.account_sid())?;
             account.base = Some(token);
             save(&account, &password.0[..52])?;
@@ -182,6 +203,38 @@ impl DisposableAccount {
             return Err(error);
         }
         Ok(account)
+    }
+
+    fn logon(&self, password: &[u16; 53]) -> io::Result<OwnedHandle> {
+        let mut token = null_mut();
+        // SAFETY: buffers are live; "." restricts authentication to local SAM.
+        if unsafe {
+            LogonUserW(
+                self.name_wide.as_ptr(),
+                LOCAL.as_ptr(),
+                password.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut token,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if token.is_null() {
+            return Err(invalid("local logon returned no token"));
+        }
+        // SAFETY: LogonUserW transferred this token handle on success.
+        Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+    }
+
+    pub(crate) fn sid_text(&self) -> String {
+        let mut sid = String::from("S-1-5");
+        for word in self.account_sid()[8..].chunks_exact(4) {
+            sid.push('-');
+            sid.push_str(&u32::from_le_bytes(word.try_into().unwrap()).to_string());
+        }
+        sid
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -214,6 +267,7 @@ impl DisposableAccount {
             return Ok(());
         }
         let Some(sam) = self.read_owned_sam()? else {
+            self.revoke_own_logon_grant()?;
             self.remove = false;
             return Ok(());
         };
@@ -224,12 +278,24 @@ impl DisposableAccount {
         {
             return Err(invalid("refusing to remove a replaced account"));
         }
+        self.revoke_own_logon_grant()?;
         // SAFETY: local SAM entry just matched random ownership marker and SID.
         let status = unsafe { NetUserDel(null(), self.name_wide.as_ptr()) };
         if status != 0 && status != NERR_UserNotFound {
             return Err(net_error("delete disposable local account", status));
         }
         self.remove = false;
+        Ok(())
+    }
+
+    fn revoke_own_logon_grant(&mut self) -> io::Result<()> {
+        if let Some((receipt, sid)) = &self.logon_grant {
+            if receipt.try_exists()? {
+                super::super::provision::set_logon_right_at(receipt, sid, false)?;
+                fs::remove_file(receipt)?;
+            }
+            self.logon_grant = None;
+        }
         Ok(())
     }
 

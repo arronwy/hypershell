@@ -9,14 +9,14 @@ mod mxc;
 #[cfg(windows)]
 mod path;
 #[cfg(windows)]
+mod process;
+#[cfg(windows)]
 mod python;
 #[cfg(windows)]
 mod terminal;
 
-#[cfg(all(windows, feature = "cli"))]
-pub use legacy::run_service_dispatcher;
 #[cfg(windows)]
-pub use legacy::{provision_legacy, WindowsLegacyBackend};
+pub use legacy::{provision_legacy, run_service_dispatcher, WindowsLegacyBackend};
 #[cfg(windows)]
 pub use mxc::{run_helper, WindowsBackend};
 #[cfg(windows)]

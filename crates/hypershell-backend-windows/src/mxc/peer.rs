@@ -23,6 +23,7 @@ use windows_sys::Win32::{
 };
 
 use super::gateway_protocol::{recv, route, send, Op, Pending, Request, Response};
+use crate::process::{check, AttributeList};
 use std::{
     collections::HashMap,
     sync::{
@@ -404,26 +405,11 @@ impl Drop for GatewayJob {
     }
 }
 
-fn check(ok: i32) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
 struct Sid(PSID);
 impl Drop for Sid {
     fn drop(&mut self) {
         unsafe {
             FreeSid(self.0);
-        }
-    }
-}
-struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteProcThreadAttributeList(self.0);
         }
     }
 }
@@ -492,12 +478,6 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
     let handles = [reader.as_raw_handle(), writer.as_raw_handle()];
     let mut storage = [[0u32; 17]; 2];
     let mut caps = [SID_AND_ATTRIBUTES::default(); 2];
-    let mut bytes = 0;
-    unsafe {
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
-    }
-    let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let ptr = buffer.as_mut_ptr().cast();
     let mut cmd: Vec<u16> = "\"gateway.exe\" --__hypershell-mxc proxy\0"
         .encode_utf16()
         .collect();
@@ -553,20 +533,15 @@ fn launch(name: &str, upstream: &UpstreamCaBundle) -> io::Result<(Child, PipeWri
             CapabilityCount: 2,
             Reserved: 0,
         };
-        check(InitializeProcThreadAttributeList(ptr, 1, 0, &mut bytes))?;
-        let _attrs = Attributes(ptr);
-        check(UpdateProcThreadAttribute(
-            ptr,
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+        let mut attributes = AttributeList::new(1)?;
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
             (&raw const security).cast(),
             size_of_val(&security),
-            null_mut(),
-            null(),
-        ))?;
+        )?;
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = size_of_val(&si) as u32;
-        si.lpAttributeList = ptr;
+        si.lpAttributeList = attributes.as_mut_ptr();
         let mut pi = PROCESS_INFORMATION::default();
         check(CreateProcessW(
             path.as_ptr(),

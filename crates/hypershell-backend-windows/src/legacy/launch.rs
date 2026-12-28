@@ -2,6 +2,7 @@
 //! A trusted caller owns the token, the named private desktop, the job and
 //! the pipe ends; policy compilation and provisioning are deliberately absent.
 
+use crate::process::{exit_status, wait_process, AttributeList};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -17,8 +18,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        DuplicateHandle, GetHandleInformation, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER,
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        DuplicateHandle, GetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
     System::{
@@ -30,13 +31,11 @@ use windows_sys::Win32::{
         },
         Pipes::CreatePipe,
         Threading::{
-            CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, QueryFullProcessImageNameW,
-            ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-            EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            CreateProcessAsUserW, GetCurrentProcess, QueryFullProcessImageNameW, ResumeThread,
+            TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
 };
@@ -286,15 +285,7 @@ impl StartedProcess {
     }
 
     pub(crate) fn wait(&self, timeout: Duration) -> io::Result<Option<u32>> {
-        if !wait(self.process(), timeout)? {
-            return Ok(None);
-        }
-        let mut code = 0;
-        // SAFETY: live process handle and writable DWORD.
-        if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(code))
+        exit_status(self.process(), timeout)
     }
 }
 
@@ -364,7 +355,29 @@ fn start_with_stdio(
     // Both arrays must outlive CreateProcessAsUserW. The Job is not in the
     // inherited handle list: the kernel enrolls the process, not its handle table.
     let jobs = [job.as_raw_handle()];
-    let mut attributes = AttributeList::with_handles_and_job(&allowed, &jobs, console)?;
+    let mut attributes = AttributeList::new(2)?;
+    // SAFETY: the inherited handles and one-element Job array remain live through
+    // process creation and list destruction. A pseudoconsole is passed by value.
+    unsafe {
+        if let Some(console) = console {
+            attributes.update(
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                console as *const _,
+                size_of::<HPCON>(),
+            )?;
+        } else {
+            attributes.update(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                allowed.as_ptr().cast(),
+                size_of_val(allowed.as_slice()),
+            )?;
+        }
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            jobs.as_ptr().cast(),
+            size_of_val(&jobs),
+        )?;
+    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.lpDesktop = desktop.as_ptr().cast_mut();
@@ -507,122 +520,23 @@ fn validate_job(job: BorrowedHandle<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn wait(process: BorrowedHandle<'_>, timeout: Duration) -> io::Result<bool> {
-    // Reserve INFINITE. Round a fractional millisecond up.
-    let ms = (timeout.as_nanos().div_ceil(1_000_000)).min(u128::from(u32::MAX - 1)) as u32;
-    // SAFETY: live process handle.
-    match unsafe { WaitForSingleObject(process.as_raw_handle(), ms) } {
-        WAIT_OBJECT_0 => Ok(true),
-        WAIT_TIMEOUT => Ok(false),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 fn terminate_and_reap(process: BorrowedHandle<'_>) -> io::Result<()> {
     // SAFETY: live handle; this is only the freshly created child.
     if unsafe { TerminateProcess(process.as_raw_handle(), 125) } == 0 {
         let error = io::Error::last_os_error();
-        return if wait(process, Duration::ZERO)? {
+        return if wait_process(process, Duration::ZERO)? {
             Ok(())
         } else {
             Err(error)
         };
     }
-    if wait(process, Duration::from_secs(5))? {
+    if wait_process(process, Duration::from_secs(5))? {
         Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "legacy child did not terminate",
         ))
-    }
-}
-
-struct AttributeList(Vec<usize>);
-impl AttributeList {
-    fn with_handles_and_job(
-        handles: &[HANDLE],
-        job: &[HANDLE; 1],
-        console: Option<HPCON>,
-    ) -> io::Result<Self> {
-        let mut size = 0;
-        // SAFETY: null list with a size pointer requests the required allocation.
-        if unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) } != 0 {
-            return Err(io::Error::other("unexpected attribute sizing result"));
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return Err(error);
-        }
-        if size == 0 || size > 64 * 1024 {
-            return Err(io::Error::other("invalid process attribute list size"));
-        }
-        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-        // SAFETY: storage is aligned, initialized and large enough for the list.
-        if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut size)
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let mut list = Self(storage);
-        // SAFETY: list is initialized; handles is the exact live allowlist.
-        // handles must live through CreateProcessAsUserW (and do in start).
-        let (attribute, value, size) = if let Some(console) = console {
-            (
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                console as *const _,
-                size_of::<HPCON>(),
-            )
-        } else {
-            (
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-            )
-        };
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
-                0,
-                attribute as usize,
-                value,
-                size,
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the list is live; the one-element Job array stays valid
-        // until process creation completes. Unsupported systems fail closed.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                job.as_ptr().cast(),
-                size_of_val(job),
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(list)
-    }
-
-    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for AttributeList {
-    fn drop(&mut self) {
-        // SAFETY: only a successfully initialized list is wrapped.
-        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) }
     }
 }
 

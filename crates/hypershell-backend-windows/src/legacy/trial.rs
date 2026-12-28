@@ -6,7 +6,7 @@ use super::{
     installation::InstalledController,
     launch::{self, Launch},
     local_pipe::{AuthenticatedPeer, LocalPipe},
-    run_guard::CapturedRun,
+    run_guard::{CaptureLimits, CapturedRun},
     run_request::{Delivery, RunV2},
 };
 use hypershell_core::{
@@ -34,9 +34,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(crate) use super::run_guard::CaptureLimits as TrialLimits;
-
-impl TrialLimits {
+impl CaptureLimits {
     fn wall_limit(policy_ms: Option<u64>, timeout: Option<Duration>) -> Option<Duration> {
         policy_ms
             .map(Duration::from_millis)
@@ -76,6 +74,27 @@ pub(crate) struct TrialResult {
     pub stderr: Vec<u8>,
 }
 
+impl TrialResult {
+    fn encode(self) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(HEADER + self.stdout.len() + self.stderr.len());
+        frame.extend_from_slice(RESULT_MAGIC);
+        frame.extend_from_slice(&self.code.to_le_bytes());
+        let flags = if self.pending_shared_cleanup {
+            SHARED_CLEANUP_PENDING
+        } else {
+            0
+        };
+        frame.extend_from_slice(&(self.kind | flags).to_le_bytes());
+        frame.extend_from_slice(&self.pid.unwrap_or(0).to_le_bytes());
+        frame.extend_from_slice(&(self.stdout.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(self.stderr.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(self.queue_duration.as_millis() as u64).to_le_bytes());
+        frame.extend_from_slice(&self.stdout);
+        frame.extend_from_slice(&self.stderr);
+        frame
+    }
+}
+
 pub(crate) fn reply(
     run: CapturedRun,
     pending_shared_cleanup: bool,
@@ -88,22 +107,16 @@ pub(crate) fn reply(
         Timeout => (2, 124),
         OutputLimit => (3, 125),
     };
-    let mut frame = Vec::with_capacity(HEADER + run.stdout.len() + run.stderr.len());
-    frame.extend_from_slice(RESULT_MAGIC);
-    frame.extend_from_slice(&code.to_le_bytes());
-    let flags = if pending_shared_cleanup {
-        SHARED_CLEANUP_PENDING
-    } else {
-        0
-    };
-    frame.extend_from_slice(&(kind | flags).to_le_bytes());
-    frame.extend_from_slice(&run.pid.to_le_bytes());
-    frame.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&(run.stderr.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&(queue_duration.as_millis() as u64).to_le_bytes());
-    frame.extend_from_slice(&run.stdout);
-    frame.extend_from_slice(&run.stderr);
-    frame
+    TrialResult {
+        kind,
+        pending_shared_cleanup,
+        code,
+        pid: Some(run.pid),
+        queue_duration,
+        stdout: run.stdout,
+        stderr: run.stderr,
+    }
+    .encode()
 }
 
 #[derive(Debug)]
@@ -156,22 +169,22 @@ pub(crate) fn rejected_reply(
     // Report an admission or cleanup error without returning workload stdout.
     let mut stderr = format!("hypershell: internal Legacy trial: {error}\n").into_bytes();
     stderr.truncate(512);
-    let mut frame = Vec::with_capacity(HEADER + stderr.len());
-    frame.extend_from_slice(RESULT_MAGIC);
-    frame.extend_from_slice(&125u32.to_le_bytes());
-    frame.extend_from_slice(&(if cleanup_confirmed { 4u32 } else { 5u32 }).to_le_bytes());
-    frame.extend_from_slice(&0u32.to_le_bytes());
-    frame.extend_from_slice(&0u32.to_le_bytes());
-    frame.extend_from_slice(&(stderr.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&(queued.as_millis() as u64).to_le_bytes());
-    frame.extend(stderr);
-    frame
+    TrialResult {
+        kind: if cleanup_confirmed { 4 } else { 5 },
+        pending_shared_cleanup: false,
+        code: 125,
+        pid: None,
+        queue_duration: queued,
+        stdout: Vec::new(),
+        stderr,
+    }
+    .encode()
 }
 
 pub(crate) fn request(
     expected_pid: impl Fn() -> io::Result<u32>,
     plan: &TrialPrepared,
-    limits: TrialLimits,
+    limits: CaptureLimits,
     terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
@@ -417,7 +430,7 @@ impl TrialPrepared {
     fn execute_with(
         &self,
         control: &hypershell_core::backend::TaskControl,
-        limits: TrialLimits,
+        limits: CaptureLimits,
         terminal_input: Option<&std::sync::mpsc::Receiver<Vec<u8>>>,
         stopped: impl Fn() -> bool,
         revoked: impl Fn() -> bool,
@@ -502,7 +515,7 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
     ) -> Result<hypershell_core::backend::TaskOutcome, hypershell_core::execution::ExecutionError>
     {
         use hypershell_core::backend::{CapturedStream, OutputStream, TaskSignal, TaskStop};
-        let limits = TrialLimits::from_snapshot(
+        let limits = CaptureLimits::from_snapshot(
             &self.job.snapshot,
             self.job.timeout.into_iter().chain(control.timeout()).min(),
             self.job
@@ -1348,7 +1361,7 @@ impl<'a> TrialCoordinator<'a> {
                         .any(|name| name.eq_ignore_ascii_case("PATH")),
                 )?;
                 super::access::worker_may_launch(token.as_handle(), program, workspace)?;
-                let limits = TrialLimits::from_snapshot(
+                let limits = CaptureLimits::from_snapshot(
                     &snapshot,
                     request.timeout_ms.map(Duration::from_millis),
                     request.max_output_bytes,
@@ -1709,6 +1722,46 @@ denylist = [['C:\fixture\payload.exe', "alias"], ['D:\tools\payload.exe', "targe
     }
 
     #[test]
+    fn result_frames_preserve_the_hslres4_wire_layout() {
+        let frame = reply(
+            CapturedRun {
+                pid: 0x1234,
+                status: super::super::run_guard::CapturedExit::Exited(259),
+                stdout: b"out".to_vec(),
+                stderr: b"err".to_vec(),
+            },
+            true,
+            Duration::from_millis(0x0102),
+        );
+        assert_eq!(
+            frame,
+            b"HSLRES4\0\x03\x01\0\0\0\0\0\x80\x34\x12\0\0\x03\0\0\0\x03\0\0\0\x02\x01\0\0\0\0\0\0outerr"
+        );
+        let decoded = decode_reply(&frame, Some(0x1234)).unwrap();
+        assert!(decoded.pending_shared_cleanup);
+        assert_eq!(decoded.queue_duration, Duration::from_millis(0x0102));
+        assert!(decode_reply(&frame, Some(0x1235)).is_err());
+
+        let frame = rejected_reply(
+            TrialFailure::CleanupBlocked(Duration::from_millis(7)),
+            || panic!("an explicit cleanup block must not call the cleanup probe"),
+        );
+        let diagnostic =
+            b"hypershell: internal Legacy trial: Legacy admission blocked by unconfirmed cleanup\n";
+        let mut expected = b"HSLRES4\0\x7d\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        expected.extend_from_slice(&(diagnostic.len() as u32).to_le_bytes());
+        expected.extend_from_slice(b"\x07\0\0\0\0\0\0\0");
+        expected.extend_from_slice(diagnostic);
+        assert_eq!(frame, expected);
+        let decoded = decode_reply(&frame, None).unwrap();
+        assert_eq!(
+            (decoded.kind, decoded.pid, decoded.pending_shared_cleanup),
+            (5, None, false)
+        );
+        assert_eq!(decoded.queue_duration, Duration::from_millis(7));
+    }
+
+    #[test]
     fn admission_rejections_preserve_wait_and_report_only_this_jobs_cleanup() {
         let limit = Duration::from_secs(572);
         let mut state = Admission::default();
@@ -1854,7 +1907,7 @@ denylist = [['C:\fixture\payload.exe', "alias"], ['D:\tools\payload.exe', "targe
     fn broker_enforces_its_ceiling_even_if_the_request_omits_it() {
         let long = Duration::from_secs(900);
         let short = Duration::from_secs(1);
-        let wall = TrialLimits::wall_limit;
+        let wall = CaptureLimits::wall_limit;
         assert_eq!(wall(None, None), None);
         assert_eq!(wall(None, Some(long)), Some(long));
         assert_eq!(wall(Some(120_000), Some(short)), Some(short));

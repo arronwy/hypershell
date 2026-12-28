@@ -7,7 +7,7 @@ use hypershell_core::{
     },
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
 const LEGACY_RUNTIME_BLOCKER: &str = "Windows legacy execution is not available: trusted account provisioning, filesystem enforcement and the direct network fence are not qualified";
 
@@ -28,16 +28,10 @@ impl Backend for WindowsLegacyBackend {
     }
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
-        let (ready, probe_error) = match super::service::probe_infrastructure() {
-            Ok(()) => (true, None),
-            Err(error) => (
-                false,
-                Some(format!(
-                    "Legacy infrastructure probe: {:?}, OS status {:?}",
-                    error.kind(),
-                    error.raw_os_error()
-                )),
-            ),
+        let (ready, reachable, probe_error) = match super::service::probe_infrastructure() {
+            Ok(true) => (true, true, None),
+            Ok(false) => (false, true, Some(io::ErrorKind::Unsupported.into())),
+            Err(error) => (false, super::service::probe_status().is_ok(), Some(error)),
         };
         Ok(BackendProbe {
             controls: legacy_controls(ready),
@@ -45,11 +39,17 @@ impl Backend for WindowsLegacyBackend {
                 Vec::new()
             } else {
                 let mut blockers = vec![LEGACY_RUNTIME_BLOCKER.into()];
-                blockers.extend(probe_error);
+                blockers.extend(probe_error.map(|error: io::Error| {
+                    format!(
+                        "Legacy infrastructure probe: {:?}, OS status {:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    )
+                }));
                 blockers
             },
             details: legacy_boundary_details(json!({
-                "local_status_reachable": ready || super::service::probe_status().is_ok(),
+                "local_status_reachable": reachable,
                 "infrastructure_ready": ready,
                 "system_dns_policy": "inherit",
                 "system_dns_enforced": false,

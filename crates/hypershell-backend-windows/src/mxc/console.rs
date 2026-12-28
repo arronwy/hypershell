@@ -2,9 +2,10 @@
 use super::{launcher, native_request, LaunchRequest};
 use crate::{
     job::Job,
+    process::{check, AttributeList},
     terminal::{
-        close_console, console_viewport, create_console, stop_relay, wait_for_console_close,
-        write_frame, Relay, Terminal,
+        close_console, console_viewport, create_console, spawn_input_relay, stop_relay,
+        wait_for_console_close, Relay, Terminal,
     },
 };
 use mxc_sdk::v1::{self, WaitResult};
@@ -16,35 +17,14 @@ use std::{
         ffi::OsStrExt,
         io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    ptr::{null, null_mut},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
+    ptr::null,
+    sync::{atomic::AtomicBool, Arc},
     thread,
-    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
     System::{Console::HPCON, Threading::*},
 };
-
-fn check(result: i32) -> io::Result<()> {
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteProcThreadAttributeList(self.0);
-        }
-    }
-}
 
 pub(crate) struct MxcConsole {
     console: HPCON,
@@ -68,7 +48,7 @@ impl MxcConsole {
 pub(crate) fn start_mxc(job: &Job, payload: Vec<u8>) -> io::Result<launcher::Started> {
     let (request_input, mut request_output) = io::pipe()?;
     let (status_input, status_output) = io::pipe()?;
-    let (console, reader, mut writer) = create_console(console_viewport())?;
+    let (console, reader, writer) = create_console(console_viewport())?;
     let child = spawn_console_child(job, console, &request_input, &status_output);
     drop(request_input);
     drop(status_output);
@@ -86,17 +66,7 @@ pub(crate) fn start_mxc(job: &Job, payload: Vec<u8>) -> io::Result<launcher::Sta
     });
     let (terminal, receiver) = Terminal::new();
     let stopping = Arc::new(AtomicBool::new(false));
-    let stop = stopping.clone();
-    let input = thread::spawn(move || -> io::Result<()> {
-        while !stop.load(Ordering::Acquire) {
-            match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(frame) => write_frame(&mut writer, console, &frame)?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        Ok(())
-    });
+    let input = spawn_input_relay(writer, console, receiver, stopping.clone());
     Ok(launcher::Started {
         process,
         stdout: Box::new(reader),
@@ -121,15 +91,7 @@ fn spawn_console_child(
 ) -> io::Result<OwnedHandle> {
     let handles = [request.as_raw_handle(), status.as_raw_handle()];
     let jobs = [job.as_handle().as_raw_handle()];
-    let mut bytes = 0;
-    unsafe {
-        InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut bytes);
-    }
-    if bytes == 0 || bytes > 64 * 1024 {
-        return Err(io::Error::other("invalid MXC process attribute list size"));
-    }
-    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let attributes = storage.as_mut_ptr().cast();
+    let mut attributes = AttributeList::new(3)?;
     let exe = std::env::current_exe()?;
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut command: Vec<u16> = format!(
@@ -140,10 +102,6 @@ fn spawn_console_child(
     .chain([0])
     .collect();
     unsafe {
-        check(InitializeProcThreadAttributeList(
-            attributes, 3, 0, &mut bytes,
-        ))?;
-        let _guard = Attributes(attributes);
         for handle in handles {
             check(SetHandleInformation(
                 handle,
@@ -151,36 +109,24 @@ fn spawn_console_child(
                 HANDLE_FLAG_INHERIT,
             ))?;
         }
-        check(UpdateProcThreadAttribute(
-            attributes,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handles.as_ptr().cast(),
             size_of_val(&handles),
-            null_mut(),
-            null(),
-        ))?;
-        check(UpdateProcThreadAttribute(
-            attributes,
-            0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+        )?;
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
             console as *const _,
             size_of::<HPCON>(),
-            null_mut(),
-            null(),
-        ))?;
-        check(UpdateProcThreadAttribute(
-            attributes,
-            0,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+        )?;
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
             jobs.as_ptr().cast(),
             size_of_val(&jobs),
-            null_mut(),
-            null(),
-        ))?;
+        )?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.lpAttributeList = attributes;
+        startup.lpAttributeList = attributes.as_mut_ptr();
         let mut process = PROCESS_INFORMATION::default();
         check(CreateProcessW(
             path.as_ptr(),

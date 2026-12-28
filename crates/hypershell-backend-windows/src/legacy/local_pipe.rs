@@ -214,28 +214,17 @@ impl LocalPipe {
                     return Err(error);
                 }
             }
-            let mut read = 0;
-            let ok = unsafe {
-                ReadFile(
-                    raw,
-                    message.as_mut_ptr(),
-                    message.len() as u32,
-                    &mut read,
-                    null_mut(),
-                )
-            };
-            if ok == 0 {
-                let error = io::Error::last_os_error();
-                if matches!(
-                    error.raw_os_error().map(|code| code as u32),
-                    Some(ERROR_NO_DATA) | Some(ERROR_PIPE_LISTENING)
-                ) {
+            match read_pipe(raw, message) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_NO_DATA) | Some(ERROR_PIPE_LISTENING)
+                    ) =>
+                {
                     pause(start, budget)?;
-                    continue;
                 }
-                return Err(error);
+                result => return result,
             }
-            return Ok(read as usize);
         }
     }
 
@@ -278,9 +267,7 @@ impl LocalPipe {
         write_message(raw, message)?;
         let start = Instant::now();
         loop {
-            if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), null_mut(), null_mut()) } == 0
-            {
-                let error = io::Error::last_os_error();
+            if let Err(error) = peek_available(raw) {
                 return if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
                     Ok(())
                 } else {
@@ -330,31 +317,14 @@ impl LocalPipe {
         verify: impl Fn(&AuthenticatedPeer) -> io::Result<()>,
     ) -> io::Result<Option<Vec<u8>>> {
         let raw = self.0.as_raw_handle();
-        let mut available = 0;
-        if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if available == 0 {
+        if peek_available(raw)? == 0 {
             return Ok(None);
         }
         let mut frame = vec![0; crate::terminal::MAX_FRAME];
-        let mut read = 0;
-        if unsafe {
-            ReadFile(
-                raw,
-                frame.as_mut_ptr(),
-                frame.len() as u32,
-                &mut read,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        frame.truncate(read as usize);
+        let read = read_pipe(raw, &mut frame)?;
+        frame.truncate(read);
         verify(&self.last_writer()?)?;
-        if frame == b"HSLCAN1\0" {
+        if frame == CANCEL {
             return Err(io::ErrorKind::Interrupted.into());
         }
         crate::terminal::validate_input(&frame)?;
@@ -373,16 +343,7 @@ impl LocalPipe {
     }
 
     pub(crate) fn connected(&self) -> bool {
-        unsafe {
-            PeekNamedPipe(
-                self.0.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            ) != 0
-        }
+        peek_available(self.0.as_raw_handle()).is_ok()
     }
 
     pub(crate) fn receive_trial_input(
@@ -432,39 +393,22 @@ impl LocalPipe {
     }
 
     pub(crate) fn poll_cancelled(&self) -> io::Result<bool> {
-        let mut available = 0;
         let raw = self.0.as_raw_handle();
-        if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let available = peek_available(raw)?;
         if available == 0 {
             return Ok(false);
         }
 
         // The only legal post-request message is one complete control frame.
-        if available as usize != CANCEL.len() {
+        if available != CANCEL.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Legacy control length",
             ));
         }
         let mut frame = [0; CANCEL.len()];
-        let mut read = 0;
-        // SAFETY: this nonblocking pipe has one reader and frame holds the requested bytes.
-        if unsafe {
-            ReadFile(
-                raw,
-                frame.as_mut_ptr(),
-                frame.len() as u32,
-                &mut read,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        validate_cancel(&frame[..read as usize])
+        let read = read_pipe(raw, &mut frame)?;
+        validate_cancel(&frame[..read])
     }
 
     fn last_writer(&self) -> io::Result<AuthenticatedPeer> {
@@ -569,9 +513,8 @@ fn query_status_at(name: &str, expected_pid: impl Fn() -> io::Result<u32>) -> io
     Ok(())
 }
 
-pub(crate) fn query_infrastructure_ready(
-    expected_pid: impl Fn() -> io::Result<u32>,
-) -> io::Result<()> {
+/// Returns readiness only after the SCM peer has been authenticated.
+pub(crate) fn query_infrastructure(expected_pid: impl Fn() -> io::Result<u32>) -> io::Result<bool> {
     let result = exchange_at(
         PIPE,
         expected_pid,
@@ -579,8 +522,14 @@ pub(crate) fn query_infrastructure_ready(
         INFRA_READY.len(),
         Duration::from_secs(2),
     )?;
-    if result == INFRA_READY {
-        Ok(())
+    decode_infrastructure_reply(&result)
+}
+
+fn decode_infrastructure_reply(message: &[u8]) -> io::Result<bool> {
+    if message == INFRA_READY {
+        Ok(true)
+    } else if message == RUN_UNAVAILABLE {
+        Ok(false)
     } else {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -695,29 +644,18 @@ pub(crate) fn call_trial(
                     "Legacy result timed out",
                 ));
             }
-            let mut count = 0;
-            if unsafe {
-                ReadFile(
-                    raw,
-                    data[offset..].as_mut_ptr(),
-                    (data.len() - offset) as u32,
-                    &mut count,
-                    null_mut(),
-                )
-            } == 0
-            {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() != Some(ERROR_NO_DATA as i32) {
-                    return Err(e);
+            match read_pipe(raw, &mut data[offset..]) {
+                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                    pause(receive_start, receive_budget)?;
                 }
-                pause(receive_start, receive_budget)?;
-            } else if count == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty Legacy result read",
-                ));
-            } else {
-                offset += count as usize;
+                Err(error) => return Err(error),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "empty Legacy result read",
+                    ));
+                }
+                Ok(count) => offset += count,
             }
         }
         Ok(())
@@ -808,33 +746,16 @@ fn exchange_at(
     write_message(raw, request)?;
     let start = Instant::now();
     loop {
-        let mut available = 0;
-        if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let available = peek_available(raw)?;
         if available != 0 {
-            if available as usize > max_reply {
+            if available > max_reply {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unexpected Legacy reply size",
                 ));
             }
-            let mut bytes = vec![0; available as usize];
-            let mut read = 0;
-            if unsafe {
-                ReadFile(
-                    raw,
-                    bytes.as_mut_ptr(),
-                    bytes.len() as u32,
-                    &mut read,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if read != available {
+            let mut bytes = vec![0; available];
+            if read_pipe(raw, &mut bytes)? != available {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unexpected Legacy reply",
@@ -898,6 +819,33 @@ fn verify_peer(
         ));
     }
     Ok(())
+}
+
+fn peek_available(raw: HANDLE) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: callers keep the pipe handle alive; only the byte count is requested.
+    if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available as usize)
+}
+
+fn read_pipe(raw: HANDLE, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut read = 0;
+    // SAFETY: callers keep the synchronous pipe handle alive and supply bounded buffers.
+    if unsafe {
+        ReadFile(
+            raw,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut read,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(read as usize)
 }
 
 fn write_wait(raw: HANDLE, message: &[u8], start: Instant, budget: Duration) -> io::Result<()> {
@@ -971,10 +919,97 @@ mod request_tests {
     }
 
     #[test]
+    fn terminal_input_authenticates_and_accepts_current_cancel() -> io::Result<()> {
+        use super::super::token::logon_sid_text;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let name = format!("{}-terminal", test_name());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the private test pipe uses the process default descriptor.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE
+                    | PIPE_READMODE_MESSAGE
+                    | PIPE_REJECT_REMOTE_CLIENTS
+                    | PIPE_NOWAIT,
+                1,
+                PIPE_QUOTA,
+                PIPE_QUOTA,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let server = LocalPipe(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let client = connect(&name)?;
+        let mut raw_token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+        let expected = logon_sid_text(token.as_handle())?;
+        let verify = |peer: &AuthenticatedPeer| {
+            assert_eq!(logon_sid_text(peer.token())?, expected);
+            Ok(())
+        };
+
+        assert_eq!(server.terminal_input(verify)?, None);
+        let input = [1, 1, 0, b'x'];
+        write_message(client.as_raw_handle(), &input)?;
+        assert_eq!(server.terminal_input(verify)?, Some(input.to_vec()));
+
+        write_message(client.as_raw_handle(), HELLO)?;
+        assert_eq!(
+            server.terminal_input(verify).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        write_message(client.as_raw_handle(), CANCEL)?;
+        assert_eq!(
+            server
+                .terminal_input(|peer| {
+                    verify(peer)?;
+                    Err(io::ErrorKind::PermissionDenied.into())
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        write_message(client.as_raw_handle(), CANCEL)?;
+        assert_eq!(
+            server.terminal_input(verify).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        write_message(client.as_raw_handle(), b"HSLCAN1\0")?;
+        assert_eq!(
+            server.terminal_input(verify).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_the_current_cancel_frame_is_a_valid_control_message() {
         assert!(validate_cancel(CANCEL).unwrap());
         assert!(validate_cancel(HELLO).is_err());
         assert!(validate_cancel(&CANCEL[..7]).is_err());
+    }
+
+    #[test]
+    fn infrastructure_reply_requires_an_exact_ready_or_unavailable_frame() {
+        assert!(decode_infrastructure_reply(INFRA_READY).unwrap());
+        assert!(!decode_infrastructure_reply(RUN_UNAVAILABLE).unwrap());
+        for invalid in [STATUS.as_slice(), &RUN_UNAVAILABLE[..7], b"HSLNRU2\0\0"] {
+            assert_eq!(
+                decode_infrastructure_reply(invalid).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
     }
 
     #[test]

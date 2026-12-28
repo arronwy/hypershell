@@ -202,6 +202,26 @@ pub(crate) fn create_console(
 
 pub(crate) type Relay = thread::JoinHandle<io::Result<()>>;
 
+pub(crate) fn spawn_input_relay(
+    mut writer: io::PipeWriter,
+    console: HPCON,
+    receiver: mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) -> Relay {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            match receiver.recv_timeout(Duration::from_millis(25)) {
+                Ok(frame) if !stop.load(Ordering::Acquire) => {
+                    write_frame(&mut writer, console, &frame)?;
+                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        Ok(())
+    })
+}
+
 // The relay may be blocked in a synchronous pipe operation. Never wait
 // indefinitely or close the console while a resize can still reference it.
 pub(crate) fn stop_relay(relay: Relay, stop: &AtomicBool) -> io::Result<()> {

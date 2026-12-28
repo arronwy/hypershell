@@ -125,8 +125,7 @@ impl RetainedFenceKeys {
 
     pub(crate) fn install(&self, account_sid: &str) -> io::Result<()> {
         // Transaction commits before closing this non-dynamic engine session.
-        drop(install_block(account_sid, Some(self))?);
-        Ok(())
+        install_block(account_sid, self)
     }
 
     /// Trusted recovery primitive. The caller owns this exact recorded lease
@@ -236,13 +235,6 @@ fn open_engine(dynamic: bool) -> io::Result<DirectFence> {
     Ok(DirectFence(raw))
 }
 
-impl DirectFence {
-    /// Apply temporary filters to the trusted, already-provisioned dedicated account.
-    pub(crate) fn apply(account_sid: &str) -> io::Result<Self> {
-        install_block(account_sid, None)
-    }
-}
-
 struct Descriptor(*mut core::ffi::c_void);
 
 impl Drop for Descriptor {
@@ -281,18 +273,8 @@ fn user_descriptor(sid: &str) -> io::Result<(Descriptor, FWP_BYTE_BLOB)> {
 }
 
 /// Install all four account-scoped blocks or none.
-fn install_block(
-    account_sid: &str,
-    retained: Option<&RetainedFenceKeys>,
-) -> io::Result<DirectFence> {
-    if !account_sid.starts_with("S-1-5-21-")
-        || account_sid.split('-').count() != 8
-        || !account_sid
-            .bytes()
-            .all(|b| b == b'S' || b == b'-' || b.is_ascii_digit())
-    {
-        return Err(io::Error::other("requires an exact dedicated account SID"));
-    }
+fn install_block(account_sid: &str, keys: &RetainedFenceKeys) -> io::Result<()> {
+    super::identity::pinned_sid(account_sid)?;
     let (_descriptor, mut blob) = user_descriptor(account_sid)?;
     let mut condition = FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_ALE_USER_ID,
@@ -303,25 +285,19 @@ fn install_block(
         },
     };
     let mut name = wide(OsStr::new("HyperShell legacy direct-traffic fence"));
-    let engine = open_engine(retained.is_none())?;
-    let key = match retained {
-        Some(keys) => keys.sublayer,
-        None => new_key()?,
-    };
+    let engine = open_engine(false)?;
     // SAFETY: Structures and their referenced descriptors are kept alive through
     // the synchronous calls. All changes are in one transaction.
     unsafe {
         status(FwpmTransactionBegin0(engine.0, 0), "FwpmTransactionBegin0")?;
         let mut install = || -> io::Result<()> {
             let mut sublayer = FWPM_SUBLAYER0 {
-                subLayerKey: key,
+                subLayerKey: keys.sublayer,
                 weight: u16::MAX,
                 ..Default::default()
             };
             sublayer.displayData.name = name.as_mut_ptr();
-            if retained.is_some() {
-                sublayer.providerData = marker();
-            }
+            sublayer.providerData = marker();
             status(
                 FwpmSubLayerAdd0(engine.0, &sublayer, null_mut()),
                 "FwpmSubLayerAdd0",
@@ -329,7 +305,7 @@ fn install_block(
             for (index, layer) in LAYERS.iter().copied().enumerate() {
                 let mut filter = FWPM_FILTER0 {
                     layerKey: layer,
-                    subLayerKey: key,
+                    subLayerKey: keys.sublayer,
                     numFilterConditions: 1,
                     filterCondition: &mut condition,
                     ..Default::default()
@@ -340,10 +316,8 @@ fn install_block(
                     Anonymous: FWP_VALUE0_0 { uint8: 0 },
                 };
                 filter.action.r#type = FWP_ACTION_BLOCK;
-                if let Some(keys) = retained {
-                    filter.filterKey = keys.filters[index];
-                    filter.providerData = marker();
-                }
+                filter.filterKey = keys.filters[index];
+                filter.providerData = marker();
                 status(
                     FwpmFilterAdd0(engine.0, &filter, null_mut(), null_mut()),
                     "FwpmFilterAdd0",
@@ -355,7 +329,7 @@ fn install_block(
             FwpmTransactionAbort0(engine.0);
             return Err(error);
         }
-        Ok(engine)
+        Ok(())
     }
 }
 

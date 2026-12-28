@@ -228,10 +228,23 @@ only as SYSTEM in
 a disposable workgroup VM, with `HYPERSHELL_TEST_PRODUCT_GUARD_ROOT` pointing
 to a freshly provisioned local NTFS fixture. Use a protected SYSTEM-owned
 `journal` directory with inheritable full control for SYSTEM and Builtin
-Administrators only. In a separate `work` directory readable by Builtin
+Administrators only. Pre-create protected SYSTEM-owned `install` and
+`install/runs` directories for the test binding and run journal. In a
+separate `work` directory readable by Builtin
 Users, create `task-temp` and two SYSTEM-owned files with protected DACLs:
 `allowed.txt` (Users read-only) and `protected-world.txt` (Everyone modify).
 Both must initially contain exactly `fixture`, without a line ending.
+
+The fixture creates a disposable worker and a separate disposable caller.
+If Windows denies either account's interactive logon with error 1385, the
+SYSTEM harness uses the installer mechanism to add
+`SeInteractiveLogonRight` for that account's verified SID only, then retries.
+Any denying policy still applies. Receipts are written under the fixture
+`install` directory. Cleanup revokes only rights recorded by those
+receipts before deleting the accounts.
+
+If the test process is forcibly stopped, a test receipt and account may
+remain. Discard the disposable VM overlay or restore its pre-test checkpoint.
 
 The test verifies a mismatched account SID is rejected before authorization,
 and checks the persisted lease during file authorization. It drives the

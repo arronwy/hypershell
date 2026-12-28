@@ -384,24 +384,19 @@ impl<'a> LegacyRunLease<'a> {
         let fence = RetainedFenceKeys::new()?;
         let keys = fence.journal_words();
         let journal = TrustedRunJournal::new(directory);
-        let record = RunRecord {
-            fence: FenceRecord {
-                lease_id: keys[0],
-                account: account.to_owned(),
-                sid: expected_sid.to_owned(),
-                keys,
-            },
-            files: plan.recovery_entries(),
-        };
-        let mut journal_written = false;
+        let mut record = None;
         let applied = plan.apply_after(|entries| {
-            if entries != record.files {
-                return Err(io::Error::other(
-                    "Legacy ACL plan changed before journaling",
-                ));
-            }
-            journal.write_before_install(&record)?;
-            journal_written = true;
+            let pending = RunRecord {
+                fence: FenceRecord {
+                    lease_id: keys[0],
+                    account: account.to_owned(),
+                    sid: expected_sid.to_owned(),
+                    keys,
+                },
+                files: entries,
+            };
+            journal.write_before_install(&pending)?;
+            record = Some(pending);
             if enforce_network {
                 fence.install(expected_sid)?;
             }
@@ -409,15 +404,18 @@ impl<'a> LegacyRunLease<'a> {
         });
         let files = match applied {
             Ok(files) => files,
-            Err(error) if journal_written => {
+            Err(error) => {
+                let Some(record) = record.as_ref() else {
+                    return Err(error);
+                };
                 // No worker has ever joined this fresh Job. Only retire the
                 // exact lease after independently rechecking the persisted
                 // DACL state via the existing recovery path. Ambiguity keeps
                 // the journal and fence in place.
                 let recovered = journal
-                    .restore_files_after_reap(&record)
+                    .restore_files_after_reap(record)
                     .and_then(|()| fence.retire_after_reap())
-                    .and_then(|()| journal.remove_after_cleanup(&record));
+                    .and_then(|()| journal.remove_after_cleanup(record));
                 if let Err(recovery) = recovered {
                     return Err(io::Error::other(format!(
                         "{error}; Legacy cleanup remains pending: {recovery}"
@@ -425,8 +423,8 @@ impl<'a> LegacyRunLease<'a> {
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
+        let record = record.expect("ACL application requires a durable run record");
         Ok(Self {
             journal,
             record,
@@ -536,7 +534,7 @@ pub(crate) fn capture_terminal_job(
         mpsc, Arc,
     };
     *reaped = true; // no process has joined this new Job
-    let (console, mut reader, mut writer) = terminal::create_console(terminal_size)?;
+    let (console, mut reader, writer) = terminal::create_console(terminal_size)?;
 
     let pending_output = Arc::new(terminal::PendingOutput::default());
     let exceeded = Arc::new(AtomicBool::new(false));
@@ -576,16 +574,7 @@ pub(crate) fn capture_terminal_job(
     };
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
     let stopping = Arc::new(AtomicBool::new(false));
-    let stop = stopping.clone();
-    let input_worker = thread::spawn(move || -> io::Result<()> {
-        for frame in rx {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            terminal::write_frame(&mut writer, console, &frame)?;
-        }
-        Ok(())
-    });
+    let input_worker = terminal::spawn_input_relay(writer, console, rx, stopping.clone());
 
     let mut sent = 0u64;
     let mut publish = || -> io::Result<bool> {
