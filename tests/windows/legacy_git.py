@@ -20,6 +20,7 @@ from legacy_deletion import (
     legacy,
     next_task_ok,
     ps_literal,
+    release_before_cleanup,
 )
 
 
@@ -189,7 +190,7 @@ def main():
         for result in run(runtime, powershell, git, bash, root, outside):
             print(json.dumps(result), flush=True)
             passed = passed and result["passed"]
-        if passed:
+        if passed and release_before_cleanup(runtime, root):
             remove_fixture(root)
             remove_fixture(outside)
             return 0

@@ -101,6 +101,26 @@ def acl_state(powershell, workspace, paths):
     return result.stdout.splitlines()
 
 
+def reservation_paths(workspace):
+    return tuple(path for path in (workspace / ".agents", workspace / ".codex") if not path.exists())
+
+
+def release_workspace(runtime, powershell, workspace, reservations):
+    # A workload that reaches its marker and exits nonzero retires its lease.
+    result = legacy(runtime, powershell, workspace, "[Console]::WriteLine('RELEASE_OK'); exit 23")
+    return (
+        result.returncode == 23 and has_line(result, "RELEASE_OK")
+        and not any(path.exists() for path in reservations)
+    )
+
+
+def release_before_cleanup(runtime, root):
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    workspace = root / "suite-cleanup"
+    workspace.mkdir(exist_ok=True)
+    return release_workspace(runtime, powershell, workspace, reservation_paths(workspace))
+
+
 def fixture(workspace, relative):
     path = workspace / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,6 +161,7 @@ def run_delete(runtime, powershell, root, name, target_name, allowed, is_tree):
     preserved = [workspace, survivor]
     if target not in (workspace / ".git", workspace / ".git/config"):
         preserved.append(fixture(workspace, ".git/config"))
+    reservations = reservation_paths(workspace)
     initial_acl = acl_state(powershell, workspace, preserved)
     statement = remove(target, recursive=is_tree)
     result = operation(runtime, powershell, workspace, statement)
@@ -148,9 +169,10 @@ def run_delete(runtime, powershell, root, name, target_name, allowed, is_tree):
     completed = has_line(result, "TEST_COMPLETED")
     exists = target.exists()
     sentinel_ok = not is_tree or not exists or (target / "nested/preexisting.txt").is_file()
-    restored = (acl_state(powershell, workspace, preserved) == initial_acl
-                if all(path.exists() for path in preserved) else False)
     next_task = completed_next_task(runtime, powershell, workspace)
+    released = next_task_ok(next_task) and release_workspace(runtime, powershell, workspace, reservations)
+    restored = (released and all(path.exists() for path in preserved)
+                and acl_state(powershell, workspace, preserved) == initial_acl)
     passed = (
         entered and sentinel_ok and restored
         and all(path.read_bytes() == b"test fixture\n" for path in preserved[1:])
@@ -160,7 +182,7 @@ def run_delete(runtime, powershell, root, name, target_name, allowed, is_tree):
     )
     # The original caller can operate on the same object once Legacy has exited.
     host_result = None
-    if exists:
+    if exists and passed:
         host = host_operation(powershell, workspace, statement)
         host_result = {"exit_code": host.returncode, "stderr": host.stderr.strip()}
         passed = passed and host.returncode == 0 and not target.exists()
@@ -212,6 +234,7 @@ def run_move_case(runtime, powershell, root, destination_kind):
     preserved = [marker]
     if protection_marker is not None:
         preserved.append(protection_marker)
+    reservations = reservation_paths(workspace)
     initial_acl = acl_state(powershell, workspace, [source, *preserved])
     statement = move(source, destination)
     result = operation(runtime, powershell, workspace, statement)
@@ -219,9 +242,10 @@ def run_move_case(runtime, powershell, root, destination_kind):
     destination_present = destination.is_file()
     location = destination if allowed else source
     same_id = location.is_file() and identity(location) == old_id
-    restored = (location.is_file() and all(path.is_file() for path in preserved)
-                and acl_state(powershell, workspace, [location, *preserved]) == initial_acl)
     next_task = completed_next_task(runtime, powershell, workspace)
+    released = next_task_ok(next_task) and release_workspace(runtime, powershell, workspace, reservations)
+    restored = (released and location.is_file() and all(path.is_file() for path in preserved)
+                and acl_state(powershell, workspace, [location, *preserved]) == initial_acl)
     passed = (same_id and restored and next_task_ok(next_task)
               and all(path.read_bytes() == b"test fixture\n" for path in preserved)
               and ((result.returncode == 0 and not source_present and destination_present)
@@ -229,7 +253,7 @@ def run_move_case(runtime, powershell, root, destination_kind):
                    (result.returncode == 37 and source_present and not destination_present)))
 
     host_result = None
-    if not allowed and source_present and not destination_present:
+    if not allowed and passed:
         host = host_operation(powershell, workspace, statement)
         host_result = {"exit_code": host.returncode, "stderr": host.stderr.strip()}
         passed = passed and host.returncode == 0 and destination.is_file() and not source.is_file()
@@ -249,6 +273,7 @@ def run_recreation(runtime, powershell, root):
     sibling = workspace / "new.txt"
     survivor = fixture(workspace, "survivor.txt")
     old_id = identity(old)
+    reservations = reservation_paths(workspace)
     initial_acl = acl_state(powershell, workspace, [survivor])
     statements = (
         remove(old),
@@ -263,8 +288,9 @@ def run_recreation(runtime, powershell, root):
     if replacement_ok:
         new_acl, sibling_acl = acl_state(powershell, workspace, [old, sibling])
         replacement_acl_ok = new_acl == sibling_acl
-    restored = acl_state(powershell, workspace, [survivor]) == initial_acl
     next_task = completed_next_task(runtime, powershell, workspace)
+    restored = (next_task_ok(next_task) and release_workspace(runtime, powershell, workspace, reservations)
+                and acl_state(powershell, workspace, [survivor]) == initial_acl)
     return {
         "case": "same-name-recreation", **report(result, next_task),
         "passed": result.returncode == 0 and replacement_ok and replacement_acl_ok
@@ -302,22 +328,26 @@ def run_creation(runtime, powershell, root, directory, *, allowed):
     workspace = new_workspace(root, name)
     marker = fixture(workspace, f"{directory}/preexisting.txt")
     new = marker.with_name("created")
+    reservations = reservation_paths(workspace)
     before = acl_state(powershell, workspace, [marker.parent, marker])
     statement = "Set-Content -LiteralPath " + ps_literal(new) + " -Value 'creation'"
     result = operation(runtime, powershell, workspace, statement)
     created = new.is_file()
-    after = acl_state(powershell, workspace, [marker.parent, marker])
     next_task = completed_next_task(runtime, powershell, workspace)
+    restored = (next_task_ok(next_task) and release_workspace(runtime, powershell, workspace, reservations)
+                and acl_state(powershell, workspace, [marker.parent, marker]) == before)
     host_result = None
     outcome = result.returncode == 0 and created and new.read_text().strip() == "creation"
     if not allowed:
-        host = host_operation(powershell, workspace, statement)
-        host_result = {"exit_code": host.returncode, "stderr": host.stderr.strip()}
-        outcome = result.returncode == 37 and not created and host.returncode == 0 and new.is_file()
+        outcome = result.returncode == 37 and not created and restored and next_task_ok(next_task)
+        if outcome:
+            host = host_operation(powershell, workspace, statement)
+            host_result = {"exit_code": host.returncode, "stderr": host.stderr.strip()}
+            outcome = host.returncode == 0 and new.is_file()
     return {
         "case": name, **report(result, next_task),
-        "passed": outcome and before == after and next_task_ok(next_task),
-        "target_created": created, "acl_restored": before == after,
+        "passed": outcome and restored and next_task_ok(next_task),
+        "target_created": created, "acl_restored": restored,
         "host_control": host_result,
     }
 
@@ -326,6 +356,7 @@ def run_sharing_violation(runtime, powershell, root):
     workspace = new_workspace(root, "host-file-in-use")
     target = fixture(workspace, "in-use.txt")
     statement = remove(target)
+    reservations = reservation_paths(workspace)
     before = acl_state(powershell, workspace, [workspace, target])
     # CPython opens files with read/write sharing on Windows. That allows the
     # broker's metadata operations while denying deletion until this handle closes.
@@ -335,14 +366,17 @@ def run_sharing_violation(runtime, powershell, root):
         original_preserved = held.read() == b"test fixture\n" and target.is_file()
     restored = target.is_file() and acl_state(powershell, workspace, [workspace, target]) == before
     next_task = completed_next_task(runtime, powershell, workspace)
-    host_released = host_operation(powershell, workspace, statement)
+    passed = (host_locked.returncode != 0 and result.returncode == 37
+              and bool(result.stderr.strip()) and original_preserved and restored
+              and next_task_ok(next_task))
+    host_released = None
+    if passed and release_workspace(runtime, powershell, workspace, reservations):
+        host_released = host_operation(powershell, workspace, statement)
     return {
         "case": "host-file-in-use", **report(result, next_task),
-        "passed": host_locked.returncode != 0 and result.returncode == 37
-                  and bool(result.stderr.strip()) and original_preserved and restored
-                  and next_task_ok(next_task) and host_released.returncode == 0 and not target.exists(),
+        "passed": host_released is not None and host_released.returncode == 0 and not target.exists(),
         "host_locked_exit_code": host_locked.returncode,
-        "host_released_exit_code": host_released.returncode,
+        "host_released_exit_code": host_released.returncode if host_released else None,
         "source_preserved": original_preserved, "acl_restored": restored,
     }
 
@@ -361,6 +395,7 @@ def run_disconnect(runtime, powershell, root):
     deleted = fixture(workspace, "delete.txt")
     survivor = fixture(workspace, "survivor.txt")
     marker = workspace / "client-ready"
+    reservations = reservation_paths(workspace)
     before = acl_state(powershell, workspace, [workspace, survivor])
     script = (
         "$ErrorActionPreference = 'Stop'; " + remove(deleted) + "; "
@@ -376,12 +411,11 @@ def run_disconnect(runtime, powershell, root):
 
     # Client termination is asynchronous from the broker's point of view.
     deadline = time.monotonic() + 12
-    while True:
-        next_task = completed_next_task(runtime, powershell, workspace)
-        if next_task_ok(next_task) or time.monotonic() >= deadline:
-            break
+    while any(path.exists() for path in reservations) and time.monotonic() < deadline:
         time.sleep(0.05)
-    restored = acl_state(powershell, workspace, [workspace, survivor]) == before
+    restored = (not any(path.exists() for path in reservations)
+                and acl_state(powershell, workspace, [workspace, survivor]) == before)
+    next_task = completed_next_task(runtime, powershell, workspace)
     return {
         "case": "disconnect-after-delete",
         "passed": ready and not deleted.exists() and restored and next_task_ok(next_task),
@@ -423,7 +457,10 @@ def verify_recovery(runtime, powershell, report_path):
     survivor = workspace / "survivor.txt"
     next_task = completed_next_task(runtime, powershell, workspace)
     original_restored = (
-        moved.is_file() and identity(moved) == tuple(baseline["original_id"])
+        next_task_ok(next_task) and release_workspace(
+            runtime, powershell, workspace, [workspace / ".agents", workspace / ".codex"]
+        )
+        and moved.is_file() and identity(moved) == tuple(baseline["original_id"])
         and acl_state(powershell, workspace, [workspace, moved, survivor]) == baseline["acl"]
     )
     passed = (
@@ -442,6 +479,7 @@ def run_concurrency(runtime, powershell, root):
     workspace = new_workspace(root, "concurrent-cleanup")
     deletion = fixture(workspace, "delete-first.txt")
     survivor = fixture(workspace, "write-second.txt")
+    reservations = reservation_paths(workspace)
     before = acl_state(powershell, workspace, [survivor])
 
     first = (
@@ -470,7 +508,8 @@ def run_concurrency(runtime, powershell, root):
         retained = second_active_after_first and acl_state(powershell, workspace, [survivor]) != before
         b = second_client.result()
 
-    restored = acl_state(powershell, workspace, [survivor]) == before
+    restored = (release_workspace(runtime, powershell, workspace, reservations)
+                and acl_state(powershell, workspace, [survivor]) == before)
     next_task = completed_next_task(runtime, powershell, workspace)
     passed = (
         first_reached and retained and restored and a.returncode == b.returncode == 0
@@ -484,7 +523,7 @@ def run_concurrency(runtime, powershell, root):
         "first_exit_code": a.returncode, "first_stderr": a.stderr.strip(),
         "second_exit_code": b.returncode, "second_stderr": b.stderr.strip(),
         "second_active_after_first": second_active_after_first,
-        "acl_retained_between_exits": retained, "acl_restored_after_last": restored,
+        "acl_retained_between_exits": retained, "acl_restored_after_release": restored,
         "next_task_exit_code": next_task.returncode, "next_task_stderr": next_task.stderr.strip(),
     }
 
@@ -690,8 +729,11 @@ def main():
                 passed = cleanup_ready = False
                 break
         if cleanup_ready:
+            cleanup_ready = release_before_cleanup(runtime, root)
+        if cleanup_ready:
             shutil.rmtree(root)
         else:
+            passed = False
             print(json.dumps({"retained_workspace": str(root)}), flush=True)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({"error": str(error), "retained_workspace": str(root)}), flush=True)

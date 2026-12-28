@@ -26,6 +26,12 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 `dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，Linux syscall 规则默认拒绝再次修改身份和补充组。可信 profile 可对受支持的调用显式声明例外，内核仍检查身份和能力。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
 
+## 显式 default 的宿主路径
+
+[Linux](../profiles/default.toml)、[macOS](../profiles/macos/default.toml) 和 [Windows MXC](../profiles/windows/default.toml) 的 `default` 模板使用普通 v1 字段。用 `check --profile default --json` 查看当前后端提供的预检报告。
+
+`${HOST_HOME}` 解析为可信宿主账户目录。变量只提供路径。模板在 `read_only_if_exists` 声明可选的工具安装路径，任务临时主目录则通过环境配置指定。宿主主目录不可用时，仅跳过值与可选声明中的 `${HOST_HOME}` 路径表达式完全相同的环境项，必需引用仍会报错。显式请求继承 PATH 时，继承值与策略固定值分别按任务最终文件系统授权过滤并保留各自的搜索顺序，优先级从高到低为策略固定值、Job 设置、宿主继承值。工作区可以存放由用户或项目管理的持久缓存。
+
 ## 跨平台运行时限
 
 Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数时长或 `"unlimited"`。`"0s"` 等零值无效。`"unlimited"` 取消策略时限，仍允许为单次 Job 设置超时。有限时长下，超过策略上限的 Job 超时会在启动前被拒绝。详见[运行时长与常驻 Agent](resources.md#运行时长与常驻-agent)。

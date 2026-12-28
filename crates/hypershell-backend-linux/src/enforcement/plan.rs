@@ -948,7 +948,7 @@ fn cstring(bytes: &[u8], message: &str) -> Result<CString, LaunchError> {
 
 #[cfg(test)]
 pub(super) fn test_policy_source(readonly: &[&str], writable: &[&str], cwd: &str) -> String {
-    include_str!("../../../../profiles/default.toml")
+    include_str!("../../../../profiles/python-code.toml")
         .lines()
         .filter_map(|line| {
             if line.starts_with("read_only = ") {

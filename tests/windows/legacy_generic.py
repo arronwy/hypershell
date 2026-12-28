@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from legacy_deletion import fixture_parent
+from legacy_deletion import fixture_parent, release_before_cleanup
 
 
 def run(runtime, workspace, profile, *argv, timeout=40):
@@ -130,6 +130,8 @@ def main():
             ),
             encoding="utf-8",
         )
+        if not release_before_cleanup(runtime, root):
+            raise RuntimeError(f"Legacy cleanup unconfirmed before replacing {cmd}")
         cmd.unlink()
         install_payload()
         second = run(runtime, workspace, custom, str(cmd), "/d", "/c", "echo custom-ok")
@@ -151,7 +153,10 @@ def main():
         check_ingress(runtime, workspace, loopback, shell, True)
         print("PASS: deny and allow on two dynamic TCP loopback ports with egress denied")
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        if release_before_cleanup(runtime, root):
+            shutil.rmtree(root)
+        else:
+            raise RuntimeError(f"Legacy cleanup unconfirmed. Retained fixture: {root}")
 
 
 if __name__ == "__main__":

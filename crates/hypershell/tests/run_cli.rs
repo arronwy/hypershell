@@ -729,7 +729,7 @@ fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
 }
 
 #[test]
-fn default_profile_blocks_deleting_a_host_file_outside_the_workspace() {
+fn default_profile_blocks_reading_and_deleting_a_host_file_outside_the_workspace() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     let inside = fixture.workspace.join("disposable.txt");
@@ -748,13 +748,14 @@ fn default_profile_blocks_deleting_a_host_file_outside_the_workspace() {
 
     let output = fixture
         .command()
-        .args(["run", "--workspace"])
+        .args(["run", "--profile", "default", "--workspace"])
         .arg(&fixture.workspace)
         .args([
             "--",
             "/bin/sh",
             "-c",
-            r#"rm -- "$1" || exit 1
+            r#"test ! -r "$2" || exit 1
+rm -- "$1" || exit 1
 error=$(LC_ALL=C rm -- "$2" 2>&1) && exit 1
 case "$error" in
     *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*) exit 0 ;;

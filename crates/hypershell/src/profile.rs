@@ -7,66 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
-    v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicyError, PolicySnapshot, DEFAULT_PROFILE,
+    resolve_named_profile, v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler,
+    PolicyDeclaration, PolicyError, PolicySnapshot, BUILTIN_PROFILES as BUILTINS, DEFAULT_PROFILE,
 };
 use serde::Serialize;
-
-#[cfg(target_os = "linux")]
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", include_str!("../../../profiles/default.toml")),
-    (
-        DEFAULT_PROFILE,
-        include_str!("../../../profiles/python-code.toml"),
-    ),
-    (
-        "agent-base",
-        include_str!("../../../profiles/agent-base.toml"),
-    ),
-    ("hermes", include_str!("../../../profiles/hermes.toml")),
-    ("openclaw", include_str!("../../../profiles/openclaw.toml")),
-    (
-        "linux-network-proxy",
-        include_str!("../../../profiles/linux-network-proxy.toml"),
-    ),
-    (
-        "jiuwenswarm",
-        include_str!("../../../profiles/jiuwenswarm.toml"),
-    ),
-];
-
-#[cfg(windows)]
-pub const BUILTINS: &[(&str, &str)] = &[
-    ("default", WINDOWS_PROFILE),
-    (DEFAULT_PROFILE, WINDOWS_PROFILE),
-    (
-        "windows-network-host",
-        include_str!("../../../profiles/windows/network-host.toml"),
-    ),
-    (
-        "windows-network-proxy",
-        include_str!("../../../profiles/windows/network-proxy.toml"),
-    ),
-    (
-        "windows-legacy",
-        include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
-    ),
-];
-
-#[cfg(windows)]
-const WINDOWS_PROFILE: &str = include_str!("../../../profiles/windows/tool-execution.toml");
-
-#[cfg(target_os = "macos")]
-pub const BUILTINS: &[(&str, &str)] = &[
-    (
-        "default",
-        include_str!("../../../profiles/macos/tool-execution.toml"),
-    ),
-    (
-        DEFAULT_PROFILE,
-        include_str!("../../../profiles/macos/tool-execution.toml"),
-    ),
-];
 
 #[derive(Default)]
 pub struct Options {
@@ -164,27 +108,14 @@ pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error>
         return Ok((path.display().to_string(), source, "explicit"));
     }
     let name = safe_name(selector)?;
-    if let Some(directory) = user_directory() {
-        let path = directory.join(format!("{name}.toml"));
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {
-                // Names in the user registry cannot select project files via
-                // symlinks. Only explicit caller-selected paths may do that.
-                let root = std::fs::canonicalize(&directory)?;
-                let resolved = std::fs::canonicalize(&path)?;
-                if !resolved.starts_with(&root) {
-                    return Err(Error::Rejected(
-                        "user profile symlink escapes its registry".into(),
-                    ));
-                }
-                return Ok((name.into(), std::fs::read_to_string(resolved)?, "user"));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
-        return Ok(((*name).into(), (*source).into(), "builtin"));
+    let builtin = BUILTINS
+        .iter()
+        .find_map(|(builtin, source)| (*builtin == name).then_some(*source));
+    if let Some((source, embedded)) =
+        resolve_named_profile(user_directory().as_deref(), name, builtin)?
+    {
+        let origin = if embedded { "builtin" } else { "user" };
+        return Ok((name.into(), source, origin));
     }
     Err(Error::Rejected(format!(
         "unknown profile {name:?}; choose a registered profile or an explicit path"
@@ -233,11 +164,14 @@ pub fn list() -> Result<Vec<Entry>, Error> {
                 }
                 if let Some(name) = path.file_stem().and_then(OsStr::to_str) {
                     if safe_name(OsStr::new(name)).is_ok() {
-                        entries.entry(name.to_owned()).or_insert_with(|| Entry {
-                            name: name.into(),
-                            origin: "user",
-                            warnings: vec![],
-                        });
+                        entries
+                            .entry(name.to_owned())
+                            .and_modify(|entry| entry.origin = "user")
+                            .or_insert_with(|| Entry {
+                                name: name.into(),
+                                origin: "user",
+                                warnings: vec![],
+                            });
                     }
                 }
             }
@@ -263,12 +197,7 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
         #[cfg(windows)]
         uid: 0,
     };
-    let mut compiler = PolicyCompiler::new(user_directory());
-    for (name, source) in BUILTINS {
-        compiler
-            .register_builtin(name, source)
-            .map_err(Error::from)?;
-    }
+    let compiler = PolicyCompiler::with_builtin_profiles(user_directory())?;
     Ok((compiler, context))
 }
 
@@ -323,7 +252,7 @@ pub struct InitReport {
     pub self_contained: bool,
 }
 
-/// True when `name` is a bundled built-in profile that cannot be shadowed.
+/// True when `name` is a bundled built-in profile.
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|(builtin, _)| *builtin == name)
 }

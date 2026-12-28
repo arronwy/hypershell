@@ -78,6 +78,9 @@ def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_e
             env={"TASK_ID": "loaded inside Worker"},
         )
         denied = executor.run(path=ungranted_script, timeout=1)
+    with Executor(profile="default", workspace=workspace) as executor:
+        explicit_denied = executor.run(path=ungranted_script, timeout=2)
+    assert not explicit_denied.execution_ok and b"FileNotFoundError" in explicit_denied.stderr
     assert script_result.ok and script_result.stdout == b"__main__\n"
     assert call_result.ok and json.loads(call_result.stdout) == {"items": [1, True, None, "文本"]}
     assert call_result.stderr == b"callee output\n"

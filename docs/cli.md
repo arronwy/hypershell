@@ -12,6 +12,9 @@ hypershell policy explain python-code --workspace "$work" --json
 hypershell backend capabilities --profile python-code --workspace "$work" --json
 ```
 
+本地 `run` 和 `check` 省略 `--profile` 时，按平台使用 `python-code`、`macos-tool-execution` 或 `windows-tool-execution`。显式选择 `--profile default` 可使用宿主网络和按任务授权过滤的 PATH。Windows 上的 `default` 使用 MXC。
+`check --probe-only` 只探测本机后端能力。SDK 和 stdio 服务的隐式选择仍使用各平台的窄策略。
+
 以下检查均不执行载荷。
 
 | 目的 | 命令 | 检查内容 |
@@ -48,7 +51,7 @@ Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺�
 
 使用 `windows.mxc` 时，可将 `{"filesystem":{"deny":["C:/work/**/*.pem"]}}` 作为 `--restrictions` 的 JSON 参数，拒绝本次任务准备时匹配的文件和目录。任务级规则须填写本地盘符绝对路径。`read_only` 和 `read_write` 不支持 glob。详见 [Windows glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
 
-Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`；或在策略中声明 `execution.script_launch = "interpret"`，使脚本按其 shebang 解释器启动（详见 [策略文档](policy.md)）。
+Linux 内置 `default` 策略启用 `execution.script_launch = "interpret"`，可直接按 shebang 启动工作区脚本。使用未启用该选项的自定义策略时，直接启动需要精确文件授权和私有路径骨架。若父目录同时通过目录授权暴露，启动会返回 `ScriptPath` 阶段错误和退出码 126。也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。见 [策略文档](policy.md)。
 
 Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 
@@ -78,6 +81,9 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 
 在 Windows MXC 上，`run -- powershell.exe ...` 这类裸命令按 Win32 的原生顺序查找入口程序。搜索范围包括启动器继承的 `PATH`，因此同一个裸命令在终端和服务中可能得到不同结果。Profile 的 `identity.environment.PATH` 随任务环境传给目标进程，供任务启动后的命令查找使用。 [Win32 搜索规则](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
 
+Windows MXC 的内置开发策略按专用安装树授予只读，`PATH` 不决定整棵专用树是否可读。外部写入仍需
+已有缓存授权或显式授予。可用 `policy explain` 查看本次任务实际提交的只读、读写和拒绝路径。
+
 Windows Legacy 由客户端解析入口程序。非绝对路径先按工作区查找同名文件，再按启动器的 `PATH` 查找。程序名没有扩展名时，也在每个 `PATH` 目录中尝试 `.exe` 后缀。服务端校验解析出的本地映像，再以受限 Worker 身份启动。子进程使用服务构建的任务 `PATH`。
 
 需要稳定启动同一个可执行文件时，传入它的绝对路径。下例使用系统自带的 Windows PowerShell 5.1 和一个已存在的本地盘工作区 `C:\work`。
@@ -86,6 +92,17 @@ Windows Legacy 由客户端解析入口程序。非绝对路径先按工作区�
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 hypershell run --profile windows-tool-execution --workspace 'C:\work' -- $powershell -NoProfile -NonInteractive -Command 'Get-ChildItem'
 ```
+
+### Linux 开发构建验收
+
+在普通用户的 cgroup v2 委托环境中，从仓库根目录运行以下命令。宿主需要能访问 npm、PyPI 和 crates.io，并安装模板授权范围内的 Node、npm、Python venv、Cargo 和 C/C++ 编译器。
+
+```bash
+systemd-run --user --scope -p Delegate=yes -- \
+  python3 tests/sandbox/default_profile_builds.py --runtime target/debug/hypershell
+```
+
+脚本从空白工作区和临时 HOME 开始。它安装依赖、执行构建，再启动新任务复用同一工作区。pnpm 的 store 由项目显式放在工作区内。脚本也检查 DNS、HTTPS 和工作区外文件的读取限制。
 
 ## Windows 网络 profile
 

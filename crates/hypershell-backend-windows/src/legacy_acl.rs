@@ -11,29 +11,27 @@ use std::{
     io,
     mem::size_of,
     os::windows::io::AsRawHandle,
-    path::Path,
     ptr::{null, null_mut},
     slice,
 };
 use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, LocalFree, RtlNtStatusToDosError},
+    Foundation::{LocalFree, RtlNtStatusToDosError, ERROR_SUCCESS},
     Security::{
-        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
-        AddAccessDeniedAceEx, AddAce,
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-        GetSecurityDescriptorControl, InitializeAcl, IsValidAcl, IsValidSid,
+        AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce,
+        Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+        GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, InitializeAcl,
+        IsValidAcl, IsValidSid, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
-        SE_DACL_PROTECTED, SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_RELATIVE,
+        SECURITY_DESCRIPTOR_RELATIVE, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ,
+        SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-        GetFileInformationByHandle, GetFileType, WRITE_DAC, WRITE_OWNER,
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
+        FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        WRITE_DAC, WRITE_OWNER,
     },
 };
 
@@ -48,7 +46,7 @@ fn unsupported(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FileIdentity {
     pub(crate) volume_serial: u32,
     pub(crate) file_index: u64,
@@ -57,6 +55,14 @@ pub(crate) struct FileIdentity {
 
 impl FileIdentity {
     pub(crate) fn inspect(file: &File) -> io::Result<Self> {
+        let (identity, links) = Self::observe(file)?;
+        if !identity.directory && links != 1 {
+            return Err(unsupported("Legacy ACL requires a single-link file"));
+        }
+        Ok(identity)
+    }
+
+    pub(crate) fn observe(file: &File) -> io::Result<(Self, u32)> {
         let raw = file.as_raw_handle();
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: an open file and valid out pointer are live across these checks.
@@ -68,19 +74,19 @@ impl FileIdentity {
         }
         let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || (!directory && info.nNumberOfLinks != 1)
-            || file_index == 0
-        {
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file_index == 0 {
             return Err(unsupported(
-                "Legacy ACL requires an ordinary directory or single-link file with a stable ID",
+                "Legacy requires an ordinary object with a stable ID",
             ));
         }
-        Ok(Self {
-            volume_serial: info.dwVolumeSerialNumber,
-            file_index,
-            directory,
-        })
+        Ok((
+            Self {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index,
+                directory,
+            },
+            info.nNumberOfLinks,
+        ))
     }
 }
 
@@ -88,6 +94,7 @@ impl FileIdentity {
 pub(crate) enum ExactAccess {
     ReadWrite,
     ReadWriteDelete,
+    WorkspaceReadWriteExecuteDelete,
     ReadOnly,
     Deny,
     DirectoryCreate,
@@ -97,7 +104,12 @@ pub(crate) enum ExactAccess {
 
 impl ExactAccess {
     fn allows_delete(self) -> bool {
-        matches!(self, Self::ReadWriteDelete | Self::DirectoryCreateDelete)
+        matches!(
+            self,
+            Self::ReadWriteDelete
+                | Self::WorkspaceReadWriteExecuteDelete
+                | Self::DirectoryCreateDelete
+        )
     }
 
     fn allows_create(self) -> bool {
@@ -111,6 +123,7 @@ pub(crate) struct ExactTarget {
     pub(crate) _parent_pins: Vec<File>,
     pub(crate) expected: FileIdentity,
     pub(crate) access: ExactAccess,
+    pub(crate) original_path: Option<String>,
 }
 
 struct Sid {
@@ -323,8 +336,8 @@ pub(crate) fn inspect_owner(file: &File) -> io::Result<Vec<u8>> {
     Ok(Snapshot::of(file, true)?.owner.clone())
 }
 
-pub(crate) fn inspect_workspace_owner(file: &File) -> io::Result<Vec<u8>> {
-    FileIdentity::inspect(file)?;
+/// The caller must first qualify the object's identity on this same handle.
+pub(crate) fn workspace_owner(file: &File) -> io::Result<Vec<u8>> {
     Ok(Snapshot::of(file, false)?.owner.clone())
 }
 
@@ -409,6 +422,10 @@ impl NewAcl {
             ExactAccess::ReadWriteDelete => (
                 DENY_SECURITY_CHANGE,
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            ),
+            ExactAccess::WorkspaceReadWriteExecuteDelete => (
+                DENY_SECURITY_CHANGE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
             ),
             ExactAccess::ReadOnly => (DENY_MUTATION, FILE_GENERIC_READ),
             ExactAccess::Deny => (FILE_ALL_ACCESS, 0),
@@ -577,7 +594,6 @@ struct Change {
     original_entries: Vec<u8>,
     replacement: NewAcl,
     replacement_entries: Vec<u8>,
-    original_path: Option<String>,
 }
 
 pub(crate) struct AppliedAcl {
@@ -819,16 +835,6 @@ impl PlannedAcl {
         Ok(())
     }
 
-    pub(crate) fn label_target(&mut self, identity: FileIdentity, path: &Path) {
-        if let Some(change) = self
-            .changes
-            .iter_mut()
-            .find(|change| change.target.expected == identity)
-        {
-            change.original_path = Some(path.to_string_lossy().into_owned());
-        }
-    }
-
     pub(crate) fn recovery_entries(&self) -> Vec<AclUndoEntry> {
         self.changes
             .iter()
@@ -839,7 +845,7 @@ impl PlannedAcl {
                 revision: unsafe { (*change.original.dacl).AclRevision },
                 mode: change.mode,
                 delete_allowed: change.target.access.allows_delete(),
-                original_path: change.original_path.clone(),
+                original_path: change.target.original_path.clone(),
                 original: change.original_entries.clone(),
                 replacement: change.replacement_entries.clone(),
             })
@@ -952,6 +958,7 @@ fn preflight(
             target.access,
             ExactAccess::ReadWrite
                 | ExactAccess::ReadWriteDelete
+                | ExactAccess::WorkspaceReadWriteExecuteDelete
                 | ExactAccess::DirectoryCreate
                 | ExactAccess::DirectoryCreateDelete
         );
@@ -962,12 +969,10 @@ fn preflight(
         // journal's reverse order restores writable ancestors first.
         (writable, std::cmp::Reverse(target._parent_pins.len()))
     });
-    let mut changes: Vec<Change> = Vec::with_capacity(targets.len());
+    let mut changes = Vec::with_capacity(targets.len());
+    let mut seen = std::collections::HashSet::with_capacity(targets.len());
     for target in targets {
-        if FileIdentity::inspect(&target.file)? != target.expected
-            || changes
-                .iter()
-                .any(|entry| entry.target.expected == target.expected)
+        if FileIdentity::inspect(&target.file)? != target.expected || !seen.insert(target.expected)
         {
             return Err(unsupported(
                 "Legacy ACL expected file identity mismatch or duplicate",
@@ -1020,7 +1025,6 @@ fn preflight(
             original_entries,
             replacement,
             replacement_entries,
-            original_path: None,
         });
     }
     Ok(changes)
@@ -1192,14 +1196,15 @@ mod tests {
                 expected: FileIdentity::inspect(&file).unwrap(),
                 file,
                 access: ExactAccess::ReadWrite,
+                original_path: None,
             }],
             &before.owner,
             &ACCOUNT,
             [1, 2, 3, 4],
         )
         .unwrap();
-        assert!(
-            plan.apply_after(|entries| {
+        assert!(plan
+            .apply_after(|entries| {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(
                     Snapshot::of(&open(&path), true)?.entries(AclMode::Exact)?,
@@ -1207,8 +1212,7 @@ mod tests {
                 );
                 Err(io::Error::other("fixture failed to persist"))
             })
-            .is_err()
-        );
+            .is_err());
         assert_eq!(
             Snapshot::of(&open(&path), true)
                 .unwrap()
@@ -1230,6 +1234,7 @@ mod tests {
                 expected: FileIdentity::inspect(&file).unwrap(),
                 file,
                 access: ExactAccess::ReadWrite,
+                original_path: None,
             }],
             &before.owner,
             &ACCOUNT,
@@ -1294,6 +1299,7 @@ mod tests {
                 file,
                 expected,
                 access: ExactAccess::ReadWrite,
+                original_path: None,
             }],
             &owner,
             &ACCOUNT,
@@ -1338,12 +1344,14 @@ mod tests {
                     expected: FileIdentity::inspect(&writable).unwrap(),
                     file: writable,
                     access: ExactAccess::ReadWrite,
+                    original_path: None,
                 },
                 ExactTarget {
                     _parent_pins: Vec::new(),
                     expected: FileIdentity::inspect(&protected).unwrap(),
                     file: protected,
                     access: ExactAccess::ReadOnly,
+                    original_path: None,
                 },
             ],
             &owner,
@@ -1400,6 +1408,7 @@ mod tests {
                 expected: FileIdentity::inspect(&other).unwrap(),
                 file,
                 access: ExactAccess::Deny,
+                original_path: None,
             }],
             &owner,
             &ACCOUNT,

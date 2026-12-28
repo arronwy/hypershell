@@ -51,7 +51,9 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux、Windows 和 macOS 均不得超过策略设定的时限。策略为 `wall_time = "unlimited"` 时，省略 `timeout` 即无运行时限，传入正数可限制本次任务。 |
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
 
-Linux 默认只允许 `filesystem.deny` 指定目录及其子树。目标缺失时，Runtime 在准备报告中发出警告并跳过该项。若可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)，也可拒绝普通文件，目标缺失时任务准备失败。
+SDK 根据平台选择隐式策略。调用方可显式传入 `profile="default"`，使用宿主网络和模板声明的工具目录。
+
+
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
 

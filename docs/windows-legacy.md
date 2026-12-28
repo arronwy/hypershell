@@ -11,6 +11,11 @@ authenticated writes under the caller-selected workspace and account-scoped
 direct traffic denial by default. Reports continue to mark the broader filesystem and
 network controls partial; no global file-read allowlist or DNS block is claimed.
 Existing private data outside the project relies on ordinary account ACLs.
+Legacy does not expand the worker's default host reads or automatically grant
+host installation trees. It also rejects explicit `filesystem.deny` rules.
+Files in the approved workspace are edited in place, so workspace changes
+are visible to the caller and compatible concurrent tasks. Ordinary writable
+files in that workspace can be deleted in bulk.
 Machine-readable reports identify the host ACL exceptions
 (`global_reads` and `world_writable_writes`), inherited DNS and the lack of
 an offline boundary. Traffic delegated to system services is not covered by
@@ -105,6 +110,11 @@ create those directories as the caller before launching. Other jobs retain
 the private scratch defaults. These settings do not grant additional file
 access or bypass the broker's workspace and ACL checks.
 
+Cache locations are managed by the tool, project or caller. To share a
+cache, set the tool's cache variable in `[identity.environment]` and place
+the cache within an authorized writable directory. External writable roots
+remain subject to caller ownership, same-volume and ACL checks.
+
 ### Wall time
 
 The built-in `windows-legacy` profile uses a 120-second wall time. To
@@ -145,6 +155,16 @@ entries from earlier scopes for these Git invocations, disables Git hooks
 and fsmonitor by default, and leaves machine and user Git configuration
 files untouched. Repository-selected helpers and filters run under the same
 Legacy token and Job Object as Git.
+
+Legacy recompiles policies in the service. Optional paths containing
+`${HOST_HOME}` are skipped and required paths containing it fail compilation.
+A profile must supply concrete paths for any caller-owned tooling it needs.
+
+Legacy creates new temporary directories directly under the trusted
+ProgramData directory. Each job receives its own directory scoped to its
+worker logon session. Recovery also recognizes the older installation-root
+location. The broker retires protected workspace reservations only when
+empty and never follows reparse points when removing scratch contents.
 
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
 The script refuses an unrecognized service or pending recovery. After a
@@ -192,10 +212,11 @@ another logon type or an unsandboxed run.
    Each job pins the caller-selected workspace and executable from the
    volume root. The workspace must be owned by the authenticated caller.
    Keep normal caller-only inherited access for private files and directory
-   traversal for the worker where needed by Windows tools. The exact Windows
-   PowerShell executable in System32 may have servicing hard links; the
-   launcher still verifies its file identity and pins its path. Workspace
-   files subject to ACL changes must remain single-linked.
+   traversal for the worker where needed by Windows tools. The launcher pins
+   verified Windows system images, including images with servicing hard links.
+   Workspace files subject to ACL changes must remain single-linked. Worker
+   outputs with verified in-scope links can be reused without changing the
+   linked objects' ACLs.
 2. The controller opens the account's direct-traffic fence and verifies
    required sandbox controls before allowing a child to run. Filesystem
    authorization must cover both normal and restricting SID checks and give
@@ -257,10 +278,28 @@ installer; its passing probes are not a substitute for the common suite.
 
 ## Workspace admission
 
-The preview accepts up to four simultaneous run connections. Each workspace
-authorization covers the planned objects under the selected writable roots.
-The broker grants new workspace authorizations in FIFO order. Compatible jobs
-may join the active authorization while other workspaces wait.
+The broker manages one workspace authorization at a time. Multiple agents can
+share the same authorized workspace through compatible broker jobs. Host
+applications, Git processes running outside the broker, and synchronization
+tools must leave the workspace alone until the authorization is retired.
+
+The preview accepts up to four simultaneous run connections. The broker grants
+new authorizations in FIFO order. Compatible jobs can join a running lease.
+After the last successful job's process tree and private scratch are cleaned
+up, the broker keeps the workspace authorization for later compatible jobs.
+Authorization covering additional writable roots is retired once active jobs
+drain.
+
+A different workspace, an incompatible policy, a failed or cancelled job, or
+orderly broker shutdown triggers retirement after active jobs drain. If
+cleanup cannot be confirmed, the broker preserves the recovery records and
+blocks further admission.
+
+The SDK reports `execution["shared_workspace_cleanup_pending"]` on Legacy job
+results. When true, the job has finished and the workspace is still under
+broker authorization. Before modifying it outside the broker, switch to
+another workspace or stop the broker cleanly and confirm the authorization
+has been retired. The CLI process exit code reports the job outcome.
 
 Each waiter has **572 seconds** to obtain admission, including when the
 selected profile has `wall_time = "unlimited"`. For example, if an agent

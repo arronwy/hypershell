@@ -18,6 +18,7 @@ use hypershell_core::{
         EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
+    policy::{ExecRuleSource, TaskPolicy},
     policy::v1::{
         WINDOWS_LEGACY_BACKEND, WINDOWS_LEGACY_DIRECT_NETWORK_CONTROL,
         WINDOWS_LEGACY_WORKSPACE_CONTROL,
@@ -26,7 +27,7 @@ use hypershell_core::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     io::Read,
     os::windows::io::AsRawHandle,
@@ -347,19 +348,73 @@ fn validate_optional_writable_file(path: &Path) -> Result<(), ExecutionError> {
     Ok(())
 }
 
+fn launch_argv(job: &JobSpec, cwd: &Path) -> Result<Vec<String>, ExecutionError> {
+    let mut argv = job
+        .argv
+        .iter()
+        .map(|arg| text(arg))
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(program) = job.argv.first().map(Path::new) else {
+        return Ok(argv);
+    };
+    // CreateProcessW resolves a relative image before applying the child's cwd.
+    // Bare names keep the native PATH lookup.
+    if program.has_root()
+        || matches!(program.components().next(), Some(Component::Prefix(_)))
+        || program.components().count() < 2
+    {
+        return Ok(argv);
+    }
+    let path = std::path::absolute(cwd.join(program))?;
+    let path = local_path("relative executable", &path, false)?;
+    if let Some(rules) = &job.snapshot.declaration().exec_rules {
+        // The core checked the submitted spelling. Also check the absolute
+        // spelling, including DOS form when cwd uses a verbatim drive path.
+        let mut resolved = job.argv.clone();
+        for spelling in std::iter::once(path.as_str()).chain(path.strip_prefix(r"\\?\")) {
+            resolved[0] = spelling.into();
+            if let ExecRuleSource::Deny(index) = rules.evaluate(&resolved).source {
+                return Err(ExecutionError::CommandPermissionDenied {
+                    rule_index: Some(index),
+                });
+            }
+        }
+    }
+    argv[0] = path;
+    Ok(argv)
+}
+
+fn path_to_filter<'a>(
+    task: &'a TaskPolicy,
+    job_env: &BTreeMap<OsString, OsString>,
+) -> Option<&'a OsStr> {
+    let key = OsStr::new("PATH");
+    task.environment.get(key).map(OsString::as_os_str).or_else(|| {
+        // The merged environment already contains an explicit Job PATH.
+        (!job_env.keys().any(|name| name.eq_ignore_ascii_case(key))).then(|| {
+            task.inherited_environment
+                .get(key)
+                .map_or(OsStr::new(""), OsString::as_os_str)
+        })
+    })
+}
+
 // MXC can let a more specific grant override a deny on its parent.
 struct GrantFilter<'a> {
+    literal_roots: &'a [&'a Path],
     glob_roots: &'a BTreeSet<PathBuf>,
     scratch: &'a Path,
     warning: Option<String>,
-    /// Snapshot grants a glob deny covers, left out of the request.
+    /// Snapshot grants covered by a deny, left out of the request.
     removed: Vec<PathBuf>,
 }
 
 impl GrantFilter<'_> {
     fn covered(&self, path: &Path) -> bool {
-        self.glob_roots
+        self.literal_roots
             .iter()
+            .copied()
+            .chain(self.glob_roots.iter().map(PathBuf::as_path))
             .any(|root| deny_glob::contains(root, path))
     }
 
@@ -414,6 +469,22 @@ mod glob_tests {
     use super::*;
 
     #[test]
+    fn literal_denies_cover_descendants_and_alternate_drive_spellings() {
+        let denied = Path::new(r"C:\Users\Caller\Private");
+        let roots = [denied];
+        let filter = GrantFilter {
+            literal_roots: &roots,
+            glob_roots: &BTreeSet::new(),
+            scratch: Path::new(r"C:\Temp"),
+            warning: None,
+            removed: Vec::new(),
+        };
+        assert!(filter.covered(Path::new(r"\\?\c:\users\CALLER\private\inside")));
+        assert!(!filter.covered(Path::new(r"C:\Users\Caller")));
+        assert!(!filter.covered(Path::new(r"C:\Users\Caller\PrivateCopy")));
+    }
+
+    #[test]
     fn strips_both_grant_kinds_but_keeps_ancestors_and_uncreated_scratch() {
         let child = std::env::current_exe().unwrap();
         let denied = child.parent().unwrap().to_owned();
@@ -421,6 +492,7 @@ mod glob_tests {
         let scratch = parent.join("future-scratch");
         let roots = BTreeSet::from([fs::canonicalize(&denied).unwrap()]);
         let mut filter = GrantFilter {
+            literal_roots: &[],
             glob_roots: &roots,
             scratch: &scratch,
             warning: None,
@@ -532,12 +604,19 @@ impl WindowsBackend {
         {
             env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
         }
+        if let std::collections::btree_map::Entry::Vacant(entry) = env.entry("COMSPEC".into()) {
+            entry.insert(text(crate::system_command_interpreter()?.as_os_str())?);
+        }
         let fs = job.snapshot.fs();
-        let mut deny = fs
+        let literal_roots = fs
             .deny()
             .iter()
             .flat_map(|rule| [&rule.declared, &rule.resolved])
             .chain(fs.missing_denies())
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        let mut deny = literal_roots
+            .iter()
             .map(|path| local_path("filesystem.deny", path, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut glob_roots = BTreeSet::new();
@@ -575,16 +654,36 @@ impl WindowsBackend {
             validate_optional_writable_file(path)?;
         }
         let mut grants = GrantFilter {
+            literal_roots: &literal_roots,
             glob_roots: &glob_roots,
             scratch: job.snapshot.job_scratch_root(),
             warning: None,
             removed: Vec::new(),
         };
+        if declaration
+            .identity
+            .inherit_environment
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("PATH"))
+        {
+            if let Some(path) = path_to_filter(task, &job.env) {
+                let paths = std::env::split_paths(path).filter(|path| {
+                    !grants.covered(path)
+                        && std::fs::canonicalize(path).is_ok_and(|real| !grants.covered(&real))
+                });
+                let path = std::env::join_paths(paths).map_err(|err| {
+                    ExecutionError::Rejected(format!("cannot assemble MXC PATH: {err}"))
+                })?;
+                env.insert("PATH".into(), text(&path)?);
+            }
+        }
         if job.interactive_stdio && (job.stdin.is_some() || job.python.is_some()) {
             return Err(ExecutionError::Rejected(
                 "MXC terminal requires argv and live input".into(),
             ));
         }
+        let cwd = job.cwd.as_deref().unwrap_or(&task.cwd);
+        let argv = launch_argv(job, cwd)?;
         let mut request = LaunchRequest {
             terminal: job.interactive_stdio,
             ingress: declaration
@@ -592,12 +691,8 @@ impl WindowsBackend {
                 .as_ref()
                 .is_none_or(|n| n.allows_ingress()),
             network,
-            argv: job
-                .argv
-                .iter()
-                .map(|arg| text(arg))
-                .collect::<Result<_, _>>()?,
-            cwd: local_path("cwd", job.cwd.as_deref().unwrap_or(&task.cwd), true)?,
+            argv,
+            cwd: local_path("cwd", cwd, true)?,
             environment: env.into_iter().collect(),
             read_only: grants.paths(fs.readonly(), false)?,
             read_write: grants.paths(fs.writable(), true)?,
@@ -650,6 +745,11 @@ impl WindowsBackend {
             let directory = ca_path
                 .parent()
                 .ok_or_else(|| ExecutionError::Rejected("missing proxy CA directory".into()))?;
+            if grants.covered(directory) {
+                return Err(ExecutionError::Rejected(
+                    "filesystem.deny covers the managed gateway CA directory".into(),
+                ));
+            }
             if !request
                 .read_write
                 .iter()
@@ -1166,6 +1266,29 @@ impl PreparedTask for Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_path_filters_policy_values_without_overriding_job_path() {
+        let mut task = TaskPolicy {
+            cwd: PathBuf::new(),
+            inherited_environment: BTreeMap::from([("PATH".into(), "host-path".into())]),
+            environment: BTreeMap::new(),
+            umask: 0,
+            pid_private: false,
+            ipc_private: false,
+            uts_private: false,
+            hostname: None,
+            interpret_scripts: false,
+        };
+        let job = BTreeMap::from([("Path".into(), "job-path".into())]);
+        assert_eq!(
+            path_to_filter(&task, &BTreeMap::new()),
+            Some(OsStr::new("host-path"))
+        );
+        assert_eq!(path_to_filter(&task, &job), None);
+        task.environment.insert("PATH".into(), "fixed-path".into());
+        assert_eq!(path_to_filter(&task, &job), Some(OsStr::new("fixed-path")));
+    }
 
     #[test]
     fn termination_ca_is_materialized_in_job_scratch_and_removed() {

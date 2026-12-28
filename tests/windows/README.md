@@ -31,6 +31,25 @@ The installed SDK also exercises `Executor.run(code=...)`,
 base interpreter of the calling Python environment, and the MXC policy
 grants that interpreter installation read-only access for Python jobs.
 
+## MXC default filesystem scope
+
+From an ordinary desktop session, run the native default-policy control with:
+
+```powershell
+py tests/windows/read_scope.py --runtime $runtime --profile-file profiles/windows/default.toml
+```
+
+The fixture selects `default` explicitly and repeats the filesystem checks with
+the same profile TOML loaded from a file. It runs two installed tool versions,
+checks PATH order and job-local deny filtering, and verifies that an unapproved
+host file remains unreadable through both the original path and a workspace junction.
+
+The explicit `default` profile uses Windows MXC with host networking, subject to
+the host firewall. Its optional system-tool paths use the standard Windows install
+locations on C:. For nonstandard installations, copy the profile and set the
+installation paths in `filesystem.read_only_if_exists`. The implicit Windows
+profile and an explicit `windows-tool-execution` both retain offline networking.
+
 ## MXC interactive terminal acceptance
 
 From a logged-in Windows desktop, install the test-only PTY driver and run

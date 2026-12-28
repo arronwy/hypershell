@@ -643,17 +643,15 @@ impl Registry {
         {
             return invalid(id, "workspace and agent_root must be absolute paths");
         }
-        let (name, text) = match request.source {
-            Some(text) => ("ipc".to_owned(), text),
+        let (name, declaration) = match request.source {
+            Some(text) => ("ipc".to_owned(), PolicyDeclaration::parse(&text)),
             None => {
                 let name = request.profile.unwrap_or_else(|| DEFAULT_PROFILE.into());
-                match self.compiler.load(&name) {
-                    Ok(text) => (name, text),
-                    Err(error) => return policy_error(id, &error, None),
-                }
+                let declaration = self.compiler.load(&name);
+                (name, declaration)
             }
         };
-        let declaration = match PolicyDeclaration::parse(&text) {
+        let declaration = match declaration {
             Ok(declaration) => declaration,
             Err(error) => return policy_error(id, &error, None),
         };
@@ -796,18 +794,9 @@ mod tests {
     use super::*;
 
     fn registry() -> Registry {
-        let mut compiler = PolicyCompiler::new(None);
-        let profile = match DEFAULT_PROFILE {
-            "windows-tool-execution" => {
-                include_str!("../../../profiles/windows/tool-execution.toml")
-            }
-            "macos-tool-execution" => include_str!("../../../profiles/macos/tool-execution.toml"),
-            _ => include_str!("../../../profiles/python-code.toml"),
-        };
-        compiler.register_builtin(DEFAULT_PROFILE, profile).unwrap();
         Registry {
             instance_id: "test-instance".into(),
-            compiler,
+            compiler: PolicyCompiler::with_builtin_profiles(None).unwrap(),
             policies: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }

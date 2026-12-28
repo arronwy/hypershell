@@ -5,6 +5,7 @@ use super::{
 use serde_json::json;
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     hash::{BuildHasher, RandomState},
     path::{Component, Path},
@@ -12,22 +13,50 @@ use std::{
 
 const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
 
+/// Resolve a named user or embedded source. The returned boolean is true
+/// only for an embedded source. A registered entry that cannot be read
+/// never falls back to a potentially more permissive embedded profile.
+pub fn resolve_named_profile(
+    directory: Option<&Path>,
+    name: &str,
+    builtin: Option<&str>,
+) -> Result<Option<(String, bool)>, PolicyError> {
+    validate_profile_name(name).map_err(invalid)?;
+    if let Some(directory) = directory {
+        let path = directory.join(format!("{name}.toml"));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let root = canonical(directory)?;
+                let path = canonical(&path)?;
+                if !path.starts_with(&root) {
+                    return Err(invalid("user profile symlink escapes its registry"));
+                }
+                return fs::read_to_string(&path)
+                    .map(|source| Some((source, false)))
+                    .map_err(|source| PolicyError::Io { path, source });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(PolicyError::Io { path, source }),
+        }
+    }
+    Ok(builtin.map(|source| (source.to_owned(), true)))
+}
+
+/// Read only the user's registered entry.
+pub fn read_user_profile(
+    directory: Option<&Path>,
+    name: &str,
+) -> Result<Option<String>, PolicyError> {
+    resolve_named_profile(directory, name, None).map(|entry| entry.map(|(source, _)| source))
+}
+
 impl PolicyCompiler {
-    pub(crate) fn load(&self, name: &str) -> Result<String, PolicyError> {
-        validate_profile_name(name).map_err(invalid)?;
-        if let Some(text) = self.builtins.get(name) {
-            return Ok(text.clone());
+    pub(crate) fn load(&self, name: &str) -> Result<PolicyDeclaration, PolicyError> {
+        let builtin = self.builtins.get(name).map(String::as_str);
+        match resolve_named_profile(self.user_dir.as_deref(), name, builtin)? {
+            Some((source, _)) => PolicyDeclaration::parse(&source),
+            None => Err(invalid(format!("unknown profile {name}"))),
         }
-        let directory = self
-            .user_dir
-            .as_ref()
-            .ok_or_else(|| invalid(format!("unknown profile {name}")))?;
-        let root = canonical(directory)?;
-        let path = canonical(&root.join(format!("{name}.toml")))?;
-        if !path.starts_with(&root) {
-            return Err(invalid("user profile symlink escapes its registry"));
-        }
-        fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })
     }
 
     /// A successful registration freezes the declaration and receives an
@@ -106,7 +135,7 @@ impl PolicyCompiler {
             TaskDirectory::Literal(path) => path.to_owned(),
             TaskDirectory::Expression(text) => bindings.path(text)?,
         };
-        let task = self.compile_task(document, &bindings, cwd)?;
+        let task = self.compile_task(document, &bindings, cwd, &fs)?;
         Ok(PolicySnapshot {
             schema: document.version,
             generation,
@@ -143,35 +172,59 @@ impl PolicyCompiler {
         document: &PolicyDocumentV1,
         bindings: &Bindings<'_>,
         cwd: PathBuf,
+        fs: &FsPolicy,
     ) -> Result<TaskPolicy, PolicyError> {
         let isolation = &document.isolation;
         let identity = &document.identity;
-        let inherited_environment = if identity.clear_environment {
+        let mut inherited_environment = if identity.clear_environment {
             identity
                 .inherit_environment
                 .iter()
                 .filter_map(|key| {
                     let key = OsString::from(key);
-                    let value = self.environment.get(&key).or_else(|| {
-                        if cfg!(windows) {
-                            self.environment.iter().find_map(|(name, value)| {
-                                name.eq_ignore_ascii_case(&key).then_some(value)
-                            })
-                        } else {
-                            None
-                        }
-                    })?;
-                    Some((key, value.clone()))
+                    let value = host_value(&self.environment, &key)?;
+                    Some((key, value.to_owned()))
                 })
                 .collect()
         } else {
             self.environment.clone()
         };
-        let environment = identity
+        let mut environment = identity
             .environment
             .iter()
+            .filter(|(_, text)| {
+                !bindings.unavailable_optional_home(text, &document.filesystem.read_only_if_exists)
+            })
             .map(|(key, text)| Ok((OsString::from(key), bindings.environment(text)?)))
             .collect::<Result<_, PolicyError>>()?;
+        let path_key = OsStr::new("PATH");
+        if identity
+            .inherit_environment
+            .iter()
+            .any(|key| env_key_eq(key.as_ref(), path_key))
+        {
+            // Filter only the path selected by the policy's precedence
+            // rules, and keep it in the layer where it was declared.
+            let fixed = host_value(&environment, path_key)
+                .map(OsStr::to_owned)
+                // Legacy's broker must not forward its own PATH to the task.
+                .or_else(|| {
+                    (document.runtime.backend == v1::WINDOWS_LEGACY_BACKEND)
+                        .then(OsString::new)
+                });
+            let (layer, value) = if fixed.is_some() {
+                inherited_environment.retain(|key, _| !env_key_eq(key, path_key));
+                (&mut environment, fixed)
+            } else {
+                let inherited = host_value(&inherited_environment, path_key).map(OsStr::to_owned);
+                (&mut inherited_environment, inherited)
+            };
+            if let Some(path) = value {
+                let filtered = filtered_path(&path, fs)?;
+                layer.retain(|key, _| !env_key_eq(key, path_key));
+                layer.insert(path_key.to_owned(), filtered);
+            }
+        }
         Ok(TaskPolicy {
             cwd,
             inherited_environment,
@@ -184,6 +237,91 @@ impl PolicyCompiler {
             interpret_scripts: document.execution.script_launch == "interpret",
         })
     }
+}
+
+fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn host_value<'a>(
+    environment: &'a BTreeMap<OsString, OsString>,
+    key: impl AsRef<OsStr>,
+) -> Option<&'a OsStr> {
+    let key = key.as_ref();
+    environment
+        .get(key)
+        .or_else(|| {
+            environment
+                .iter()
+                .find_map(|(name, value)| env_key_eq(name, key).then_some(value))
+        })
+        .map(OsString::as_os_str)
+}
+
+fn filtered_path(path: &OsStr, fs: &FsPolicy) -> Result<OsString, PolicyError> {
+    let roots: Vec<_> = fs
+        .readonly()
+        .iter()
+        .chain(fs.writable())
+        .flat_map(|root| [Some(root.clone()), root.canonicalize().ok()])
+        .flatten()
+        .collect();
+    let mut paths = Vec::<PathBuf>::new();
+    for path in std::env::split_paths(path) {
+        let Some(physical) = command_directory(&path) else {
+            continue;
+        };
+        if [&path, &physical].iter().any(|path| {
+            !roots.iter().any(|root| path_within(path, root))
+                || fs.deny().iter().any(|rule| {
+                    path_within(path, &rule.declared) || path_within(path, &rule.resolved)
+                })
+        }) {
+            continue;
+        }
+        if !paths
+            .iter()
+            .any(|existing| paths_equivalent(existing, &path))
+        {
+            paths.push(path);
+        }
+    }
+    std::env::join_paths(paths).map_err(|error| invalid(format!("cannot assemble PATH: {error}")))
+}
+
+fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    path_within(left, right) && left.components().count() == right.components().count()
+}
+
+#[cfg(windows)]
+fn path_within(path: &Path, root: &Path) -> bool {
+    let mut path = path.components();
+    root.components().all(|root| {
+        path.next()
+            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+    })
+}
+
+#[cfg(not(windows))]
+fn path_within(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+fn command_directory(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    let physical = path.canonicalize().ok()?;
+    (physical.is_dir() && physical.parent().is_some()).then_some(physical)
 }
 
 fn validate_required_controls(document: &PolicyDocumentV1) -> Result<(), PolicyError> {
@@ -210,10 +348,12 @@ impl PolicySnapshot {
             DevicesDefault::Deny
         };
         let encoded_paths = |paths: &[PathBuf]| {
-            json!(paths
-                .iter()
-                .map(|path| digest::path_bytes(path))
-                .collect::<Vec<_>>())
+            json!(
+                paths
+                    .iter()
+                    .map(|path| digest::path_bytes(path))
+                    .collect::<Vec<_>>()
+            )
         };
         let mut filesystem = json!({"devices_default": devices_default});
         // MXC's native policy already includes the final grants after glob filtering
@@ -317,10 +457,15 @@ fn compile_filesystem(
     };
     let mut deny = expand("filesystem.deny", &fields.deny)?;
     let mut readonly = expand("filesystem.read_only", &fields.read_only)?;
-    let mut optional = expand(
-        "filesystem.read_only_if_exists",
-        &fields.read_only_if_exists,
-    )?;
+    let optional_paths = fields
+        .read_only_if_exists
+        .iter()
+        .filter(|text| {
+            bindings.host_home.is_some() || !matches!(variable_path(text), Some(("HOST_HOME", _)))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut optional = expand("filesystem.read_only_if_exists", &optional_paths)?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
     let mut optional_writable = BTreeSet::new();
     for path in expand(
@@ -804,7 +949,7 @@ fn resolve_denies(
                 Ok(_) if root_access => {
                     return Err(unsupported(format!(
                         "filesystem.deny expects a regular file or directory: {declared:?}"
-                    )))
+                    )));
                 }
                 Ok(_) => {
                     return Err(unsupported(format!(
@@ -882,6 +1027,7 @@ fn job_paths(
 struct Bindings<'a> {
     context: &'a CompileContext,
     scratch: PathBuf,
+    host_home: Option<PathBuf>,
 }
 
 enum TaskDirectory<'a> {
@@ -895,8 +1041,23 @@ impl<'a> Bindings<'a> {
         context: &'a CompileContext,
         cwd: &TaskDirectory<'_>,
     ) -> Result<Self, PolicyError> {
-        let uses_tmp = binding_names(document).contains(&"SANDBOX_TMP")
-            || matches!(cwd, TaskDirectory::Expression(text) if variable_path(text).is_some_and(|(name, _)| name == "SANDBOX_TMP"));
+        let mut names = binding_names(document);
+        if let TaskDirectory::Expression(text) = cwd {
+            if let Some((name, _)) = variable_path(text) {
+                names.insert(name);
+            }
+        }
+        let host_home = if names.contains("HOST_HOME") {
+            if document.runtime.backend == v1::WINDOWS_LEGACY_BACKEND {
+                return Err(unsupported(
+                    "HOST_HOME requires a verified caller identity for windows.legacy",
+                ));
+            }
+            trusted_host_home(account_home()?)?
+        } else {
+            None
+        };
+        let uses_tmp = names.contains("SANDBOX_TMP");
         let scratch = if uses_tmp {
             let directory = if context.job_scratch.as_os_str().is_empty() {
                 std::env::temp_dir()
@@ -908,7 +1069,11 @@ impl<'a> Bindings<'a> {
         } else {
             PathBuf::new()
         };
-        Ok(Self { context, scratch })
+        Ok(Self {
+            context,
+            scratch,
+            host_home,
+        })
     }
 
     fn binding(&self, name: &str) -> Result<&Path, PolicyError> {
@@ -916,6 +1081,10 @@ impl<'a> Bindings<'a> {
             "WORKSPACE" => &self.context.workspace,
             "AGENT_ROOT" => &self.context.agent_root,
             "SANDBOX_TMP" => &self.scratch,
+            "HOST_HOME" => self
+                .host_home
+                .as_ref()
+                .ok_or_else(|| invalid("trusted account home is unavailable"))?,
             _ => return Err(invalid(format!("unknown trusted binding {name}"))),
         };
         if path.as_os_str().is_empty() {
@@ -946,14 +1115,26 @@ impl<'a> Bindings<'a> {
     fn path(&self, text: &str) -> Result<PathBuf, PolicyError> {
         if let Some((name, tail)) = variable_path(text) {
             let base = self.binding(name)?;
-            if tail.is_empty() {
-                Ok(base.to_owned())
+            let path = if tail.is_empty() {
+                base.to_owned()
             } else {
-                Ok(base.join(tail.trim_start_matches('/')))
+                base.join(tail.trim_start_matches('/'))
+            };
+            if name == "HOST_HOME" && !path_within(&physical_location(&path)?, &canonical(base)?) {
+                return Err(invalid(
+                    "HOST_HOME path resolves outside the trusted account home",
+                ));
             }
+            Ok(path)
         } else {
             Ok(PathBuf::from(text))
         }
+    }
+
+    fn unavailable_optional_home(&self, text: &str, optional_paths: &[String]) -> bool {
+        self.host_home.is_none()
+            && matches!(variable_path(text), Some(("HOST_HOME", _)))
+            && optional_paths.iter().any(|path| path == text)
     }
 
     fn environment(&self, text: &str) -> Result<OsString, PolicyError> {
@@ -1092,6 +1273,25 @@ fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
             path: path.to_owned(),
             source,
         }),
+    }
+}
+
+fn trusted_host_home(home: Option<PathBuf>) -> Result<Option<PathBuf>, PolicyError> {
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    if !home.is_absolute() || home.parent().is_none() {
+        return Err(invalid(
+            "trusted account home must be an absolute non-root directory",
+        ));
+    }
+    match home.canonicalize() {
+        Ok(path) if path.parent().is_some() && path.is_dir() => Ok(Some(home)),
+        Ok(_) => Err(invalid(
+            "trusted account home must resolve to a non-root directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(PolicyError::Io { path: home, source }),
     }
 }
 
@@ -1275,9 +1475,10 @@ mod tests {
         assert_eq!(fs.deny()[0].declared, context.workspace);
         assert!(fs.missing_denies().is_empty());
         assert_eq!(fs.deny_globs().len(), 2);
-        assert!(fs
-            .deny_globs()
-            .contains(&context.workspace.join("**/*.pem")));
+        assert!(
+            fs.deny_globs()
+                .contains(&context.workspace.join("**/*.pem"))
+        );
         assert!(fs.deny_globs().contains(&PathBuf::from("C:/work/job?.key")));
     }
 
@@ -1350,3 +1551,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod host_tests;

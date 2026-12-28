@@ -478,7 +478,7 @@ impl fmt::Display for SchemaErrors {
 
 impl std::error::Error for SchemaErrors {}
 
-pub const PATH_VARIABLES: &[&str] = &["WORKSPACE", "AGENT_ROOT", "SANDBOX_TMP"];
+pub const PATH_VARIABLES: &[&str] = &["WORKSPACE", "AGENT_ROOT", "SANDBOX_TMP", "HOST_HOME"];
 
 pub const CONTROL_NAMES: &[&str] = &[
     "identity",

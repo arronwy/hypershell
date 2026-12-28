@@ -33,9 +33,9 @@ use windows_sys::Win32::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
             GetExitCodeProcess, InitializeProcThreadAttributeList, QueryFullProcessImageNameW,
             ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-            CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
@@ -53,6 +53,16 @@ pub(crate) struct Launch<'a> {
     pub private_desktop: &'a OsStr,
 }
 
+pub(crate) const PRIVATE_DIRECTORIES: &[&str] = &[
+    "APPDATA",
+    "HOME",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+];
+
 /// Build the initial environment without inheriting the controller's home or secrets.
 /// The trusted caller must already have provisioned and verified the private directory.
 pub(crate) fn private_environment(
@@ -62,58 +72,86 @@ pub(crate) fn private_environment(
     let system = environment_path(system_root)?;
     let private = environment_path(private_root)?;
     let mut values = vec![("SystemRoot".into(), system)];
-    for key in [
-        "APPDATA",
-        "HOME",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-    ] {
-        values.push((key.into(), private.to_owned()));
-    }
+    values.extend(
+        PRIVATE_DIRECTORIES
+            .iter()
+            .map(|&key| (key.into(), private.clone())),
+    );
     Ok(values)
 }
 
-/// Extend a private launch environment using the pinned Git installation and
-/// the caller workspace pinned for this job.
 #[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn add_git_environment(
+pub(crate) fn add_command_environment(
     values: &mut Vec<(OsString, OsString)>,
     system_root: &Path,
-    git_root: &Path,
     program: &Path,
     workspace: &Path,
+    git_root: Option<&Path>,
+    filtered_path: bool,
 ) -> io::Result<()> {
-    let mut paths = vec![environment_path(&git_root.join("cmd"))?];
-    if crate::legacy_file_plan::same_local_path(program, &git_root.join(r"usr\bin\bash.exe"))? {
-        paths.push(environment_path(&git_root.join(r"usr\bin"))?);
+    if !filtered_path {
+        let mut paths = Vec::<PathBuf>::new();
+        let mut push = |path: &Path| -> io::Result<()> {
+            let path = environment_path(path)?;
+            if !paths
+                .iter()
+                .any(|entry| entry.as_os_str().eq_ignore_ascii_case(&path))
+            {
+                paths.push(path.into());
+            }
+            Ok(())
+        };
+        if let Some(git_root) = git_root {
+            push(&git_root.join("cmd"))?;
+            if crate::legacy_file_plan::same_local_path(
+                program,
+                &git_root.join(r"usr\bin\bash.exe"),
+            )? {
+                push(&git_root.join(r"usr\bin"))?;
+            }
+        }
+        if let Some((_, value)) = values
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        {
+            for path in std::env::split_paths(value) {
+                push(&path)?;
+            }
+        }
+        if let Some(parent) = program.parent() {
+            push(parent)?;
+        }
+        push(&system_root.join("System32"))?;
+        push(system_root)?;
+        let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+        values.retain(|(key, _)| !key.eq_ignore_ascii_case("PATH"));
+        values.push(("PATH".into(), path));
     }
-    paths.push(environment_path(&system_root.join("System32"))?);
-    paths.push(environment_path(system_root)?);
-    let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+    if !values
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+    {
+        values.push(("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()));
+    }
+    let Some(git_root) = git_root else {
+        return Ok(());
+    };
 
-    let workspace = git_path(workspace)?;
-    // Hook paths are resolved beneath this pinned executable, which has no
-    // children. This also works when invoking native Git directly from Windows.
-    let hooks = git_path(&git_root.join(r"cmd\git.exe"))?;
-    values.extend([
-        ("PATH".into(), path),
-        ("PATHEXT".into(), ".EXE".into()),
-        ("GIT_CONFIG_COUNT".into(), "4".into()),
-        ("GIT_CONFIG_KEY_0".into(), "safe.directory".into()),
-        // The empty entry resets any safe.directory values from lower scopes.
-        ("GIT_CONFIG_VALUE_0".into(), "".into()),
-        ("GIT_CONFIG_KEY_1".into(), "safe.directory".into()),
-        ("GIT_CONFIG_VALUE_1".into(), workspace),
-        ("GIT_CONFIG_KEY_2".into(), "core.hooksPath".into()),
-        ("GIT_CONFIG_VALUE_2".into(), hooks),
-        // The fsmonitor hook uses its own command rather than core.hooksPath.
-        ("GIT_CONFIG_KEY_3".into(), "core.fsmonitor".into()),
-        ("GIT_CONFIG_VALUE_3".into(), "false".into()),
-        // Preserve command config when MSYS launches the native Git image.
-        ("MSYS2_ENV_CONV_EXCL".into(), "GIT_CONFIG_VALUE_".into()),
-    ]);
+    // Reset inherited safe.directory values. Pin the hook path beneath the
+    // Git executable and disable the independent fsmonitor hook.
+    let config = [
+        ("safe.directory", OsString::new()),
+        ("safe.directory", git_path(workspace)?),
+        ("core.hooksPath", git_path(&git_root.join(r"cmd\git.exe"))?),
+        ("core.fsmonitor", "false".into()),
+    ];
+    values.push(("GIT_CONFIG_COUNT".into(), config.len().to_string().into()));
+    for (index, (key, value)) in config.into_iter().enumerate() {
+        values.push((format!("GIT_CONFIG_KEY_{index}").into(), key.into()));
+        values.push((format!("GIT_CONFIG_VALUE_{index}").into(), value));
+    }
+    // Preserve command config when MSYS launches the native Git image.
+    values.push(("MSYS2_ENV_CONV_EXCL".into(), "GIT_CONFIG_VALUE_".into()));
     Ok(())
 }
 
@@ -424,8 +462,9 @@ fn verify_suspended_image(process: BorrowedHandle<'_>, expected: &Path) -> io::R
     let mut buffer = vec![0u16; 32768];
     let mut size = buffer.len() as u32;
     // SAFETY: process is the suspended child handle; buffer is writable.
-    if unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size) }
-        == 0
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -772,6 +811,7 @@ mod tests {
                 "LOCALAPPDATA",
                 "TEMP",
                 "TMP",
+                "TMPDIR",
                 "USERPROFILE"
             ]
         );
@@ -800,7 +840,8 @@ mod tests {
         let workspace = Path::new(r"\\?\C:\Projects\工作区;second=value");
         for program in [&bash, &git_program] {
             let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
-            add_git_environment(&mut pairs, system, git, program, workspace).unwrap();
+            add_command_environment(&mut pairs, system, program, workspace, Some(git), false)
+                .unwrap();
             let get = |key: &str| {
                 pairs
                     .iter()
@@ -830,6 +871,20 @@ mod tests {
             assert_eq!(get("GIT_CONFIG_KEY_3"), "core.fsmonitor");
             assert_eq!(get("GIT_CONFIG_VALUE_3"), "false");
         }
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    #[test]
+    fn explicit_path_keeps_the_compiler_result() {
+        let system = Path::new(r"C:\Windows");
+        let git = Path::new(r"C:\Program Files\Git");
+        let program = git.join(r"usr\bin\bash.exe");
+        let workspace = Path::new(r"C:\workspace");
+        let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
+        pairs.push(("PATH".into(), OsString::new()));
+        add_command_environment(&mut pairs, system, &program, workspace, Some(git), true).unwrap();
+        assert!(pairs.contains(&("PATH".into(), OsString::new())));
+        assert!(pairs.contains(&("GIT_CONFIG_COUNT".into(), "4".into())));
     }
 
     #[test]

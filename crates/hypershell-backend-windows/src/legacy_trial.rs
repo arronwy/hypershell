@@ -2,11 +2,11 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 use crate::{
     legacy_acl::{self, ExactAccess, ExactTarget, PlannedAcl},
-    legacy_file_plan::{pin_job_image, pin_job_workspace, LegacyFilePlan, PinnedObject},
+    legacy_file_plan::{pin_job_workspace, pin_scoped_image, LegacyFilePlan, PinnedObject},
     legacy_installation::InstalledController,
     legacy_launch::{self, Launch},
     legacy_local_pipe::{AuthenticatedPeer, LocalPipe},
-    legacy_run_guard::{CaptureLimits, CapturedRun},
+    legacy_run_guard::CapturedRun,
     legacy_run_request::{Delivery, RunV2},
 };
 use hypershell_core::{
@@ -34,13 +34,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Clone, Copy)]
-pub(crate) struct TrialLimits {
-    wall: Option<Duration>,
-    stdout: usize,
-    stderr: usize,
-    output: usize,
-}
+pub(crate) use crate::legacy_run_guard::CaptureLimits as TrialLimits;
 
 impl TrialLimits {
     fn wall_limit(policy_ms: Option<u64>, timeout: Option<Duration>) -> Option<Duration> {
@@ -63,7 +57,7 @@ impl TrialLimits {
             wall: Self::wall_limit(snapshot.limits().timeout_ms(), timeout),
             stdout: resources.stdout_max as usize,
             stderr: resources.stderr_max as usize,
-            output: combined.unwrap_or(0) as usize,
+            combined: combined.unwrap_or(0) as usize,
         }
     }
 }
@@ -206,8 +200,13 @@ pub(crate) fn request(
     let restrictions =
         serde_json::to_vec(job.snapshot.job_restrictions()).map_err(io::Error::other)?;
     let resources = crate::job::resolve_limits(job.resources).map_err(io::Error::other)?;
+    let resolved_image = crate::legacy_file_plan::resolve_job_image_alias(Path::new(image))?;
     let request = RunV2 {
         program: string(image)?,
+        resolved_image: resolved_image
+            .as_deref()
+            .map(|p| string(p.as_os_str()))
+            .transpose()?,
         submitted_program: (program != image).then(|| string(program)).transpose()?,
         args: args.iter().map(|s| string(s)).collect::<io::Result<_>>()?,
         max_memory_bytes: Some(resources.max_memory_bytes),
@@ -219,7 +218,7 @@ pub(crate) fn request(
         interactive: terminal_input.is_some(),
         terminal_size: terminal_input.and_then(|_| crate::terminal::console_viewport()),
         timeout_ms: limits.wall.map(|wall| wall.as_millis() as u64),
-        max_output_bytes: (limits.output != 0).then_some(limits.output as u64),
+        max_output_bytes: (limits.combined != 0).then_some(limits.combined as u64),
         policy_source_length: u32::try_from(policy.len()).map_err(io::Error::other)?,
         restrictions_length: u32::try_from(restrictions.len()).map_err(io::Error::other)?,
         agent_root: string(job.snapshot.context().agent_root.as_os_str())?,
@@ -237,7 +236,7 @@ pub(crate) fn request(
     let wire = crate::legacy_run_request::encode(&request)?;
     let reply_cap = if request.output == Delivery::Capture {
         HEADER
-            .checked_add(limits.output.max(512))
+            .checked_add(limits.combined.max(512))
             .ok_or_else(|| refused("Legacy output budget overflow"))?
     } else {
         HEADER + 512
@@ -629,7 +628,7 @@ fn plan_exact(
             .max_by_key(|root| root.path.components().count())
             .ok_or_else(|| refused("unexpected object in Legacy workspace plan"))?;
         let is_root = same_local_path(&object.path, &admitted.path)?;
-        saw_root |= object.directory && is_root && admitted.identity == workspace.object.identity;
+        saw_root |= object.identity.directory && is_root && admitted.identity == workspace.object.identity;
         let mut readonly = false;
         let mut protected_descendant = false;
         for protected in &plan.read_only {
@@ -639,63 +638,49 @@ fn plan_exact(
         for protected in &plan.absent_optional {
             protected_descendant |= local_path_within(protected, &object.path)?;
         }
-        let access = match (object.directory, readonly) {
+        let linked = !object.identity.directory && object.links > 1;
+        // Task-owned artifacts retain their DACL, so qualify them without WRITE_DAC.
+        if linked || (!is_root && !readonly && !protected_descendant) {
+            let (file, _pins) = crate::legacy_file_plan::open_scoped_acl_target(
+                object, admitted, READ_CONTROL,
+            )?;
+            let owned = legacy_acl::workspace_owner(&file)? == sid;
+            if linked && (!owned || readonly) {
+                return Err(refused("Legacy hard-linked files must be writable worker-owned outputs"));
+            }
+            if owned {
+                continue;
+            }
+        }
+
+        let access = match (object.identity.directory, readonly) {
             (true, true) => ExactAccess::DirectoryReadOnly,
             (true, false) if is_root || protected_descendant => ExactAccess::DirectoryCreate,
             (true, false) => ExactAccess::DirectoryCreateDelete,
             (false, true) => ExactAccess::ReadOnly,
+            (false, false) if admitted.identity == workspace.object.identity => {
+                ExactAccess::WorkspaceReadWriteExecuteDelete
+            }
             (false, false) => ExactAccess::ReadWriteDelete,
         };
-        let expected = legacy_acl::FileIdentity {
-            volume_serial: object.identity.volume_serial,
-            file_index: object.identity.file_index,
-            directory: object.directory,
-        };
-        let (file, pins) = crate::legacy_file_plan::open_scoped_acl_target(
-            &object.path,
-            object.directory,
-            &admitted.path,
-            admitted.identity,
-            READ_CONTROL | WRITE_DAC,
-        )?;
-        if legacy_acl::FileIdentity::inspect(&file)? != expected {
-            return Err(refused("Legacy trial object changed after policy compile"));
-        }
-        let owner = legacy_acl::inspect_workspace_owner(&file)?;
-        if !is_root && !readonly && owner == sid {
-            // Existing task-owned artifacts keep their own DACL.
-            continue;
-        }
-        if owner != caller {
-            return Err(refused(
-                "Legacy ACL target is not owned by its expected principal",
-            ));
-        }
         if targets.len() == legacy_acl::MAX_TARGETS {
             return Err(refused("Legacy workspace exceeds the exact ACL change budget"));
         }
+        let (file, pins) = crate::legacy_file_plan::open_scoped_acl_target(
+            object, admitted, READ_CONTROL | WRITE_DAC,
+        )?;
         targets.push(ExactTarget {
-            expected,
+            expected: object.identity,
             file,
             _parent_pins: pins,
             access,
+            original_path: Some(object.path.to_string_lossy().into_owned()),
         });
     }
     if !saw_root {
         return Err(refused("Legacy trial workspace root is not pinned"));
     }
-    let mut acl = legacy_acl::plan_scoped_files(targets, caller, sid, words)?;
-    for object in &plan.workspace_objects {
-        acl.label_target(
-            legacy_acl::FileIdentity {
-                volume_serial: object.identity.volume_serial,
-                file_index: object.identity.file_index,
-                directory: object.directory,
-            },
-            &object.path,
-        );
-    }
-    Ok(acl)
+    legacy_acl::plan_scoped_files(targets, caller, sid, words)
 }
 
 // The compiler issues a new scratch path on every invocation. Task scratch
@@ -725,16 +710,37 @@ impl LeasePolicy {
             absent: fs.missing_readonly_if_exists().to_vec(),
         }
     }
+
+    fn can_share(&self, candidate: &Self) -> bool {
+        // The active lease holds exact handles to its formerly absent
+        // reservations. A new compile may see them as existing optional
+        // read-only directories, but they are the same protection.
+        self.document_hash == candidate.document_hash
+            && self.restrictions == candidate.restrictions
+            && self.writable == candidate.writable
+            && self.readonly.iter().eq(candidate
+                .readonly
+                .iter()
+                .filter(|path| !self.absent.contains(path)))
+            && candidate
+                .absent
+                .iter()
+                .all(|path| self.absent.contains(path))
+            && self
+                .absent
+                .iter()
+                .all(|path| candidate.absent.contains(path) || candidate.readonly.contains(path))
+    }
 }
 
 struct ActiveWorkspace<'a> {
-    identity: crate::legacy_file_plan::FileIdentity,
-    root: std::path::PathBuf,
+    workspace: PinnedObject,
     policy: LeasePolicy,
     lease: crate::legacy_run_guard::LegacyRunLease<'a>,
     namespace: crate::legacy_namespace::Namespace,
-    _roots: Vec<PinnedObject>,
+    extra_roots: Vec<PinnedObject>,
     jobs: usize,
+    retire_when_empty: bool,
     unconfirmed: bool,
 }
 
@@ -762,22 +768,81 @@ impl AuthorizedRun {
         if rules.is_some_and(|r| r.evaluate(&argv).action == ExecAction::Deny) {
             return Err(denied());
         }
+        if let (Some(rules), Some(resolved)) = (rules, &request.resolved_image) {
+            let original = std::mem::replace(&mut argv[0], resolved.into());
+            if rules.evaluate(&argv).action == ExecAction::Deny {
+                return Err(denied());
+            }
+            argv[0] = original;
+        }
         Ok(argv)
     }
 
     fn open(
         request: &RunV2,
         caller: &[u8; 28],
+        worker: &[u8; 28],
         declaration: &PolicyDeclaration,
     ) -> io::Result<Self> {
         let argv = Self::checked_argv(request, declaration)?;
         let workspace = pin_job_workspace(Path::new(&request.workspace), caller)?;
-        let program = pin_job_image(Path::new(&request.program))?;
+        let path = Path::new(request.resolved_image.as_ref().unwrap_or(&request.program));
+        if request.resolved_image.is_some() {
+            use crate::legacy_file_plan::local_path_within;
+            let root = &workspace.object.path;
+            if local_path_within(Path::new(&request.program), root)?
+                && !local_path_within(path, root)?
+            {
+                return Err(refused("Legacy executable directory link escaped the workspace"));
+            }
+        }
+        let program = pin_scoped_image(path, Some((&workspace, worker)))?;
         Ok(Self {
             program,
             workspace,
             argv,
         })
+    }
+
+    fn verify_linked_image(
+        &self,
+        snapshot: &PolicySnapshot,
+        plan: Option<&LegacyFilePlan>,
+    ) -> io::Result<()> {
+        use crate::legacy_file_plan::{local_path_within, same_local_path};
+
+        let image = &self.program.object;
+        if image.links <= 1 || !local_path_within(&image.path, &self.workspace.object.path)? {
+            return Ok(());
+        }
+        let generated;
+        let plan = if let Some(plan) = plan {
+            plan
+        } else {
+            generated = crate::legacy_file_plan::plan(snapshot, None).map_err(io::Error::other)?;
+            &generated
+        };
+        let mut found = false;
+        for alias in plan
+            .workspace_objects
+            .iter()
+            .filter(|object| object.identity == image.identity)
+        {
+            found |= alias.links == image.links && same_local_path(&alias.path, &image.path)?;
+            for protected in &plan.read_only {
+                if local_path_within(&alias.path, protected)? {
+                    return Err(refused(
+                        "Legacy linked executable overlaps a protected path",
+                    ));
+                }
+            }
+        }
+        if !found {
+            return Err(refused(
+                "Legacy linked executable escaped the compiled plan",
+            ));
+        }
+        Ok(())
     }
 
     fn launch<'a>(
@@ -872,19 +937,20 @@ impl<'a> TrialCoordinator<'a> {
         Ok(RunConnection(&self.connections))
     }
 
+    fn lock_admission(&self) -> io::Result<std::sync::MutexGuard<'_, Admission<'a>>> {
+        self.admission.lock().map_err(|_| io::Error::other("Legacy admission lock poisoned"))
+    }
+
     fn enter(
         &self,
         peer: &AuthenticatedPeer,
         receipt: &AuthorizedRun,
-        snapshot: &PolicySnapshot,
+        compile: impl Fn() -> io::Result<PolicySnapshot>,
         cancelled: impl Fn() -> io::Result<bool>,
-    ) -> Result<Duration, TrialFailure> {
-        let policy = LeasePolicy::new(snapshot);
+    ) -> Result<(Duration, PolicySnapshot), TrialFailure> {
+        let mut candidate = None;
         let begin = std::time::Instant::now();
-        let mut state = self
-            .admission
-            .lock()
-            .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+        let mut state = self.lock_admission()?;
         let ticket = state.next_ticket;
         state.next_ticket = state
             .next_ticket
@@ -902,35 +968,90 @@ impl<'a> TrialCoordinator<'a> {
                 control.map_err(|error| TrialFailure::Other(error, begin.elapsed()))?;
                 return Err(failure);
             }
-            // Compatible tasks can join an existing authorization even when
-            // another workspace is queued. FIFO still governs new leases.
-            if let Some(active) = state.active.as_mut() {
-                if active.identity == receipt.workspace.object.identity
+            let first = state.tickets.front() == Some(&ticket);
+            // Compatible jobs may join a running lease ahead of waiters.
+            // Only the FIFO head may reuse or replace a lease once it drains.
+            let reusable = state.active.as_ref().is_some_and(|active| {
+                (first || active.jobs != 0)
+                    && !active.retire_when_empty
+                    && active.workspace.object.identity == receipt.workspace.object.identity
                     && crate::legacy_file_plan::same_local_path(
-                        &active.root,
+                        &active.workspace.object.path,
                         &receipt.workspace.object.path,
                     )
                     .unwrap_or(false)
-                    && active.policy == policy
-                {
+            });
+            let replace = first && state.active.as_ref().is_none_or(|active| active.jobs == 0);
+            // A request must qualify before it can replace an existing lease.
+            if state.active.is_some() && (reusable || replace) && candidate.is_none() {
+                match compile() {
+                    Ok(snapshot) => {
+                        candidate = Some((LeasePolicy::new(&snapshot), snapshot));
+                    }
+                    Err(error) => {
+                        state.tickets.retain(|waiting| *waiting != ticket);
+                        self.changed.notify_all();
+                        return Err(TrialFailure::Other(error, begin.elapsed()));
+                    }
+                }
+            }
+            if let (Some(active), Some((policy, snapshot))) =
+                (state.active.as_mut(), candidate.as_ref())
+            {
+                if reusable && active.policy.can_share(policy) {
+                    let verified = receipt
+                        .workspace
+                        .verify_workspace_owner(&self.installed.bound_caller_sid())
+                        .and_then(|_| receipt.verify_linked_image(snapshot, None));
+                    if let Err(error) = verified {
+                        active.retire_when_empty = true;
+                        let idle = active.jobs == 0;
+                        let queued = begin.elapsed();
+                        state.tickets.retain(|waiting| *waiting != ticket);
+                        self.changed.notify_all();
+                        if idle {
+                            self.retire(&mut state)
+                                .map_err(|error| TrialFailure::Other(error, queued))?;
+                        }
+                        return Err(TrialFailure::Other(error, queued));
+                    }
                     active.jobs += 1;
                     state.tickets.retain(|waiting| *waiting != ticket);
                     self.changed.notify_all();
-                    return Ok(begin.elapsed());
+                    return Ok((
+                        begin.elapsed(),
+                        candidate.take().expect("compiled policy").1,
+                    ));
                 }
-            } else if state.tickets.front() == Some(&ticket) {
+            }
+            if replace {
                 state.tickets.pop_front();
                 let queued = begin.elapsed();
+                if state.active.is_some() {
+                    self.retire(&mut state)
+                        .map_err(|error| TrialFailure::Other(error, queued))?;
+                }
                 self.authorizing
                     .store(true, std::sync::atomic::Ordering::Release);
-                let prepared = self.prepare(peer, receipt, snapshot);
+                // An earlier lease may have removed its optional directory
+                // reservations while this request was waiting.
+                let prepared = self
+                    .installed
+                    .recover_before_run(peer)
+                    .and_then(|()| compile())
+                    .and_then(|snapshot| {
+                        self.prepare(peer, receipt, &snapshot)
+                            .map(|active| (active, snapshot))
+                    });
                 if prepared.is_err() {
                     self.authorizing
                         .store(false, std::sync::atomic::Ordering::Release);
                 }
                 self.changed.notify_all();
-                state.active = Some(prepared.map_err(|error| TrialFailure::Other(error, queued))?);
-                return Ok(queued);
+                let (active, snapshot) =
+                    prepared.map_err(|error| TrialFailure::Other(error, queued))?;
+                state.active = Some(active);
+                return Ok((queued, snapshot));
             }
             (state, _) = self
                 .changed
@@ -945,9 +1066,11 @@ impl<'a> TrialCoordinator<'a> {
         receipt: &AuthorizedRun,
         snapshot: &PolicySnapshot,
     ) -> io::Result<ActiveWorkspace<'a>> {
-        self.installed.recover_before_run(peer)?;
         let install = self.installed.scratch_parent()?;
-        let plan = crate::legacy_file_plan::plan(snapshot).map_err(io::Error::other)?;
+        let worker = crate::legacy_identity::pinned_sid(self.installed.worker_sid())?;
+        let plan =
+            crate::legacy_file_plan::plan(snapshot, Some(&worker)).map_err(io::Error::other)?;
+        receipt.verify_linked_image(snapshot, Some(&plan))?;
         let caller = self.installed.bound_caller_sid();
         let root = receipt.workspace.object.path.as_path();
         let workspace_id = receipt.workspace.object.identity;
@@ -977,7 +1100,13 @@ impl<'a> TrialCoordinator<'a> {
             crate::legacy_access::caller_may_use_directory(&caller, path)?;
             extra_roots.push(pin);
         }
-        let root_id = receipt.workspace.verify_workspace_owner(&caller)?;
+        let workspace = pin_job_workspace(root, &caller)?;
+        if workspace.object.identity != workspace_id {
+            return Err(refused(
+                "Legacy workspace identity changed during admission",
+            ));
+        }
+        let root_id = workspace.verify_workspace_owner(&caller)?;
         for missing in &plan.absent_optional {
             if !missing.parent().is_some_and(|parent| {
                 crate::legacy_file_plan::same_local_path(parent, root).unwrap_or(false)
@@ -990,8 +1119,7 @@ impl<'a> TrialCoordinator<'a> {
         let words = random_cap()?;
         let namespace = crate::legacy_namespace::Namespace::begin(
             self.installed.install_root(),
-            install,
-            receipt.workspace.handle(),
+            workspace.handle(),
             root,
             root_id,
             &plan.absent_optional,
@@ -1012,33 +1140,52 @@ impl<'a> TrialCoordinator<'a> {
                 return Err(error);
             }
         };
+        let mut policy = LeasePolicy::new(snapshot);
+        policy.readonly = plan.read_only;
+        policy.absent = plan.absent_optional;
         Ok(ActiveWorkspace {
-            identity: workspace_id,
-            root: root.to_owned(),
-            policy: LeasePolicy::new(snapshot),
+            workspace,
+            policy,
             lease,
             namespace,
-            _roots: extra_roots,
+            extra_roots,
             jobs: 1,
+            retire_when_empty: false,
             unconfirmed: false,
         })
     }
 
-    fn leave(&self, reaped: bool) -> io::Result<bool> {
-        let mut state = self
-            .admission
-            .lock()
-            .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+    fn leave(&self, reaped: bool, retain_lease: bool) -> io::Result<bool> {
+        let mut state = self.lock_admission()?;
         let active = state
             .active
             .as_mut()
             .ok_or_else(|| io::Error::other("missing Legacy authorization"))?;
         active.unconfirmed |= !reaped;
+        active.retire_when_empty |= !reaped || !retain_lease;
         active.jobs -= 1;
-        if active.jobs > 0 {
+        // Only the broker-managed workspace may retain authorization between jobs.
+        if active.jobs != 0 || (!active.retire_when_empty && active.extra_roots.is_empty()) {
+            self.changed.notify_all();
             return Ok(true);
         }
+        self.retire(&mut state).map(|()| false)
+    }
+
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        let mut state = self.lock_admission()?;
+        if state.active.as_ref().is_some_and(|active| active.jobs > 0) || state.failed_cleanup {
+            return Err(refused("Legacy shared workspace cleanup remains pending"));
+        }
+        if state.active.is_some() {
+            self.retire(&mut state)?;
+        }
+        Ok(())
+    }
+
+    fn retire(&self, state: &mut Admission<'a>) -> io::Result<()> {
         let active = state.active.take().unwrap();
+        debug_assert_eq!(active.jobs, 0);
         // Leave the journal, fence and namespace marker for restart recovery
         // if even one process tree could not be confirmed empty.
         let result = if active.unconfirmed {
@@ -1055,7 +1202,7 @@ impl<'a> TrialCoordinator<'a> {
         self.authorizing
             .store(false, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
-        result.map(|()| false)
+        result
     }
 
     pub(crate) fn run(
@@ -1099,8 +1246,12 @@ impl<'a> TrialCoordinator<'a> {
         }
         let job_restrictions = serde_json::from_slice(&restrictions)
             .map_err(|_| refused("Legacy job restrictions are not valid JSON"))?;
-        let receipt =
-            AuthorizedRun::open(request, &self.installed.bound_caller_sid(), &declaration)?;
+        let receipt = AuthorizedRun::open(
+            request,
+            &self.installed.bound_caller_sid(),
+            &crate::legacy_identity::pinned_sid(self.installed.worker_sid())?,
+            &declaration,
+        )?;
         let program = &receipt.program.object.path;
         let workspace = &receipt.workspace.object.path;
         crate::legacy_access::caller_may_launch(
@@ -1108,22 +1259,23 @@ impl<'a> TrialCoordinator<'a> {
             program,
             workspace,
         )?;
-        let snapshot = PolicyCompiler::new(None)
-            .prepare(
-                "windows-legacy",
-                &declaration,
-                &CompileContext {
-                    workspace: workspace.clone(),
-                    job_scratch: self.installed.scratch_parent()?.to_owned(),
-                    agent_root: PathBuf::from(&request.agent_root),
-                    uid: 0,
-                },
-                0,
-                &job_restrictions,
-            )
-            .map_err(|error| {
-                TrialFailure::Other(io::Error::other(error.to_string()), Duration::ZERO)
-            })?;
+        let context = CompileContext {
+            workspace: workspace.clone(),
+            job_scratch: crate::legacy_installation::program_data()?,
+            agent_root: PathBuf::from(&request.agent_root),
+            uid: 0,
+        };
+        let compile = || {
+            PolicyCompiler::new(None)
+                .prepare(
+                    "windows-legacy",
+                    &declaration,
+                    &context,
+                    0,
+                    &job_restrictions,
+                )
+                .map_err(|error| io::Error::other(error.to_string()))
+        };
         let worker = self.installed.open_worker_primary(peer).map_err(|error| {
             if crate::legacy_account_secret::logon_denied(&error) {
                 refused("[HS_WORKER_LOGON_DENIED] Windows policy denied worker logon (1385)")
@@ -1136,7 +1288,7 @@ impl<'a> TrialCoordinator<'a> {
         let [a, b, c, d] = words;
         let leaf = format!("task-{a:08x}{b:08x}{c:08x}{d:08x}");
         let job = crate::job::Job::with_limits(request.resources()?, 0)?;
-        let queue_duration = self.enter(peer, &receipt, &snapshot, || {
+        let (queue_duration, snapshot) = self.enter(peer, &receipt, compile, || {
             if stopped() {
                 Ok(true)
             } else {
@@ -1147,10 +1299,7 @@ impl<'a> TrialCoordinator<'a> {
         let mut control_error = None;
         let result = (|| {
             let (token, scratch, ingress) = {
-                let state = self
-                    .admission
-                    .lock()
-                    .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+                let state = self.lock_admission()?;
                 let active = state
                     .active
                     .as_ref()
@@ -1165,21 +1314,30 @@ impl<'a> TrialCoordinator<'a> {
                     std::env::var_os("SystemRoot").ok_or_else(|| refused("missing SystemRoot"))?;
                 let mut environment =
                     legacy_launch::private_environment(Path::new(&system), scratch.path())?;
-                merge_profile_environment(
-                    &mut environment,
-                    &snapshot,
-                    scratch.path(),
-                    snapshot.job_scratch_root(),
-                )?;
-                if let Some(git_root) = discover_git_root(program)? {
-                    legacy_launch::add_git_environment(
-                        &mut environment,
-                        Path::new(&system),
-                        &git_root,
-                        program,
-                        workspace,
-                    )?;
+                merge_profile_environment(&mut environment, &snapshot, scratch.path())?;
+                if !environment
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("ComSpec"))
+                {
+                    environment.push((
+                        "ComSpec".into(),
+                        crate::system_command_interpreter()?.into_os_string(),
+                    ));
                 }
+                let git_root = discover_git_root(program)?;
+                legacy_launch::add_command_environment(
+                    &mut environment,
+                    Path::new(&system),
+                    program,
+                    workspace,
+                    git_root.as_deref(),
+                    snapshot
+                        .declaration()
+                        .identity
+                        .inherit_environment
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case("PATH")),
+                )?;
                 crate::legacy_access::worker_may_launch(token.as_handle(), program, workspace)?;
                 let limits = TrialLimits::from_snapshot(
                     &snapshot,
@@ -1192,12 +1350,6 @@ impl<'a> TrialCoordinator<'a> {
                 };
                 reaped = false;
                 let launch = receipt.launch(&environment, OsStr::new(&desktop.selector));
-                let limits = CaptureLimits {
-                    wall: limits.wall,
-                    stdout: limits.stdout,
-                    stderr: limits.stderr,
-                    combined: limits.output,
-                };
                 if request.interactive {
                     return crate::legacy_run_guard::capture_terminal_job(
                         &job,
@@ -1237,7 +1389,14 @@ impl<'a> TrialCoordinator<'a> {
         })();
         drop(job);
         let failure = |error| TrialFailure::Other(error, queue_duration);
-        let pending_shared_cleanup = self.leave(reaped).map_err(failure)?;
+        let retain_lease = result.as_ref().is_ok_and(|captured| {
+            matches!(
+                captured.status,
+                crate::legacy_run_guard::CapturedExit::Exited(0)
+            )
+        }) && control_error.is_none()
+            && !stopped();
+        let pending_shared_cleanup = self.leave(reaped, retain_lease).map_err(failure)?;
         let captured = result.map_err(failure)?;
         if let Some(error) = control_error {
             return Err(failure(error));
@@ -1258,50 +1417,49 @@ fn merge_profile_environment(
     values: &mut Vec<(OsString, OsString)>,
     snapshot: &PolicySnapshot,
     scratch: &Path,
-    scratch_root: &Path,
 ) -> io::Result<()> {
     let Some(task) = snapshot.task_policy() else {
         return Ok(());
     };
     for (key, value) in &task.environment {
-        let name = key.to_string_lossy();
-        if values
-            .iter()
-            .any(|(existing, current)| existing.eq_ignore_ascii_case(key) && current == value)
+        let previous = values
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key));
+        if previous
+            .as_ref()
+            .is_some_and(|(_, current)| current == value)
         {
             continue;
         }
-        match name.to_ascii_uppercase().as_str() {
-            "APPDATA" | "HOME" | "LOCALAPPDATA" | "TEMP" | "TMP" | "USERPROFILE" => {
-                // The compiler binds SANDBOX_TMP to the root; launch uses a job-private child.
-                if same_private_root(value, scratch, scratch_root) {
-                    continue;
-                }
-                if !crate::legacy_file_plan::local_path_within(Path::new(value), snapshot.workspace_root())? {
-                    return Err(refused("Legacy directory override requires a workspace-local path"));
-                }
-                if let Some((_, current)) = values.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(key)) {
-                    *current = legacy_launch::environment_path(Path::new(value))?;
-                }
-                continue;
-            }
-            "SYSTEMROOT" | "PATH" | "PATHEXT" => {
-                return Err(refused("Legacy profile environment conflicts with a reserved system key"));
-            }
-            _ => {}
-        }
-        if let Some((_, current)) = values
+        if legacy_launch::PRIVATE_DIRECTORIES
             .iter()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            .any(|name| key.eq_ignore_ascii_case(name))
         {
-            if current == value {
+            // The compiler binds SANDBOX_TMP to the root. The launch has a
+            // separate private child unless the profile selects workspace state.
+            let path = Path::new(value);
+            if same_private_root(value, scratch, snapshot.job_scratch_root()) {
                 continue;
             }
+            if !crate::legacy_file_plan::local_path_within(path, snapshot.workspace_root())? {
+                return Err(refused(
+                    "Legacy directory override requires a workspace-local path",
+                ));
+            }
+            if let Some((_, current)) = previous {
+                *current = legacy_launch::environment_path(path)?;
+            }
+        } else if key.eq_ignore_ascii_case("SYSTEMROOT") {
+            return Err(refused(
+                "Legacy profile environment conflicts with a reserved system key",
+            ));
+        } else if previous.is_some() {
             return Err(refused(
                 "Legacy profile environment repeats an application key with a different value",
             ));
+        } else {
+            values.push((key.clone(), value.clone()));
         }
-        values.push((key.clone(), value.clone()));
     }
     Ok(())
 }
@@ -1449,6 +1607,29 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
     }
 
     #[test]
+    fn broker_applies_command_denials_to_both_directory_link_paths() {
+        let source = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let (base, _) = source.split_once("[exec_rules]").unwrap();
+        let policy = format!(
+            r#"{base}[exec_rules]
+default = "allow"
+denylist = [['C:\fixture\payload.exe', "alias"], ['D:\tools\payload.exe', "target"]]
+"#
+        );
+        let declaration = PolicyDeclaration::parse(&policy).unwrap();
+        let mut request = crate::legacy_run_request::test_request();
+        request.submitted_program = Some("payload".into());
+        request.resolved_image = Some(r"D:\tools\payload.exe".into());
+        for argument in ["ok", "alias", "target"] {
+            request.args = vec![argument.into()];
+            assert_eq!(
+                AuthorizedRun::checked_argv(&request, &declaration).is_ok(),
+                argument == "ok"
+            );
+        }
+    }
+
+    #[test]
     fn inspection_allows_unlimited_output_without_relaxing_execution() {
         use crate::backend::WindowsLegacyBackend;
         use hypershell_core::{
@@ -1578,37 +1759,37 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let source = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let context = CompileContext {
+            workspace: workspace.clone(),
+            job_scratch: root.clone(),
+            agent_root: root.clone(),
+            uid: 0,
+        };
         let compile = |source: &str| {
             PolicyCompiler::new(None)
-                .compile_source(
-                    "windows-legacy",
-                    source,
-                    &CompileContext {
-                        workspace: workspace.clone(),
-                        job_scratch: root.clone(),
-                        agent_root: root.clone(),
-                        uid: 0,
-                    },
-                    None,
-                )
+                .compile_source("windows-legacy", source, &context, None)
                 .unwrap()
         };
         let snapshot = compile(source);
         let another = compile(source);
         assert_ne!(snapshot.job_scratch_root(), another.job_scratch_root());
         assert_eq!(LeasePolicy::new(&snapshot), LeasePolicy::new(&another));
+        let reservation = workspace.join(".agents");
+        std::fs::create_dir(&reservation).unwrap();
+        let observes_reservation = LeasePolicy::new(&compile(source));
+        assert_ne!(LeasePolicy::new(&snapshot), observes_reservation);
+        assert!(LeasePolicy::new(&snapshot).can_share(&observes_reservation));
+        std::fs::remove_dir(reservation).unwrap();
         let task = root.join("task-fixture");
         std::fs::create_dir_all(&task).unwrap();
         let system = std::env::var_os("SystemRoot").unwrap();
-        let mut environment =
-            legacy_launch::private_environment(Path::new(&system), &task).unwrap();
-        merge_profile_environment(
-            &mut environment,
-            &snapshot,
-            &task,
-            snapshot.job_scratch_root(),
-        )
-        .unwrap();
+        let environment_for = |snapshot: &PolicySnapshot| {
+            let mut environment =
+                legacy_launch::private_environment(Path::new(&system), &task).unwrap();
+            merge_profile_environment(&mut environment, snapshot, &task)?;
+            Ok::<_, io::Error>(environment)
+        };
+        let environment = environment_for(&snapshot).unwrap();
         let temp = environment
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("TEMP"))
@@ -1617,19 +1798,37 @@ denylist = [['C:\fixture\payload.exe', "blocked"]]
         assert_eq!(temp, task);
         let state = workspace.join("state");
         std::fs::create_dir_all(&state).unwrap();
-        let host = source.replace("[identity.environment]", "[identity.environment]\nHOME = \"${WORKSPACE}/state\"");
+        let host = source.replace(
+            "[identity.environment]",
+            "[identity.environment]\nHOME = \"${WORKSPACE}/state\"",
+        );
         let (before, after) = host.split_once("[network]").unwrap();
         let after = after.split_once("[resources]").unwrap().1;
-        let host = format!("{before}[resources]{after}").replace(", \"windows.legacy.direct_network\"", "");
+        let host = format!("{before}[resources]{after}")
+            .replace(", \"windows.legacy.direct_network\"", "");
         let host_snapshot = compile(&host);
         assert!(host_snapshot.declaration().legacy_host_network());
-        let mut environment = legacy_launch::private_environment(Path::new(&system), &task).unwrap();
-        merge_profile_environment(&mut environment, &host_snapshot, &task, host_snapshot.job_scratch_root()).unwrap();
-        let home = environment.iter().find(|(key, _)| key.eq_ignore_ascii_case("HOME")).unwrap();
+        let environment = environment_for(&host_snapshot).unwrap();
+        let home = environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("HOME"))
+            .unwrap();
         assert!(crate::legacy_file_plan::same_local_path(Path::new(&home.1), &state).unwrap());
         let invalid = host.replace("${WORKSPACE}/state", r"C:/outside");
         let invalid = compile(&invalid);
-        assert!(merge_profile_environment(&mut environment, &invalid, &task, invalid.job_scratch_root()).is_err());
+        assert!(environment_for(&invalid).is_err());
+        let system_override = source.replace(
+            "[identity.environment]",
+            "[identity.environment]\nSystemRoot = \"C:/invalid\"",
+        );
+        let error = environment_for(&compile(&system_override)).unwrap_err();
+        assert!(error.to_string().contains("reserved system key"));
+        let paths = source.replace(
+            "[identity.environment]",
+            "[identity.environment]\nPATH = \"C:/first\"\nPath = \"C:/second\"",
+        );
+        let error = environment_for(&compile(&paths)).unwrap_err();
+        assert!(error.to_string().contains("different value"));
         let custom = source.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
         let custom = format!("# private-source-marker\n{custom}");
         let enabled = compile(&custom);

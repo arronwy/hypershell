@@ -100,6 +100,8 @@ macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记�
 
 ### 授权与拒绝规则
 
+显式 `default` 对模板列出的工具安装目录授予只读访问。工作区和任务临时目录可写。项目可将持久缓存保存在工作区。
+
 在 `windows.mxc` 后端，Profile 定义基线授权。Job 可以收窄只读和读写授权，并通过 `filesystem.deny` 追加拒绝规则。HyperShell 合并两者的拒绝规则，为本次任务生成一份 MXC 文件系统策略。
 
 直接填写路径时，已存在的拒绝目标须为目录。使用 [glob 拒绝规则](policy.md#windows-glob-拒绝规则)时，可以匹配文件和目录。拒绝目录会覆盖其子树。只要配置了拒绝规则，宿主就必须支持 MXC 原生 deny-path。HyperShell 在展开 glob 之前检查该能力。
@@ -124,14 +126,14 @@ macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记�
 
 ### 授权裁剪与准备报告
 
-HyperShell 检查每条显式只读和读写授权的声明路径及其解析后的路径。只要其中一条路径落在 glob 拒绝范围内，HyperShell 就会从提交给 MXC 的规则中移除该授权。例如，`${WORKSPACE}/**` 中的 `**` 可以匹配零层路径，因此会命中工作区根目录。整个工作区的授权都会被移除，任务可能无法启动。
+HyperShell 检查每条显式只读和读写授权的声明路径及其解析后的路径。两种路径拼写均按 Windows 路径语义比较。只要其中一条落在直接或 glob 拒绝范围内，HyperShell 就会从提交给 MXC 的规则中移除该授权。例如，`${WORKSPACE}/**` 中的 `**` 可以匹配零层路径，因此会命中工作区根目录。整个工作区的授权都会被移除，任务可能无法启动。
 
 配置 glob 后，可在 `policy explain` 的 `preparation.details` 中查看以下字段。
 
 | 字段 | 含义 |
 |---|---|
 | `filesystem_deny_globs` | 各模式的 `pattern` 和匹配数 `matches`，包括零匹配的模式 |
-| `filesystem_deny_glob_removed_grants` | `read_only` 和 `read_write` 分别记录因 glob 移除的显式授权条数，未移除时为零。统计在添加 Python 运行时授权之前完成 |
+| `filesystem_deny_glob_removed_grants` | `read_only` 和 `read_write` 分别记录因拒绝规则移除的显式授权条数，未移除时为零。统计在添加 Python 运行时授权之前完成 |
 | `filesystem_deny_glob_warnings` | 仅在发现可写祖先目录时出现，每个任务最多记录一条此类告警 |
 
 `windows.mxc` 计算 `policy_hash` 时采用最终提交给 MXC 的文件系统规则，已移除的授权不再影响摘要。升级后，旧版生成的 MXC 策略摘要可能与新版不同。

@@ -23,6 +23,9 @@ pub(crate) enum Delivery {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunV2 {
     pub(crate) program: String,
+    /// The local executable reached through a directory link in `program`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_image: Option<String>,
     /// Original relative argv[0] for command rules; never used to locate the image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) submitted_program: Option<String>,
@@ -105,6 +108,14 @@ fn validate(intent: &RunV2) -> io::Result<()> {
             ));
         }
     }
+    if let Some(resolved) = &intent.resolved_image {
+        use std::path::Path;
+        if !valid_abs_path(resolved)
+            || Path::new(&intent.program).file_name() != Path::new(resolved).file_name()
+        {
+            return Err(invalid("invalid Legacy executable directory link target"));
+        }
+    }
     if intent.args.len() > MAX_ARGS
         || intent.args.iter().any(|arg| arg.contains('\0'))
         || intent
@@ -120,9 +131,9 @@ fn validate(intent: &RunV2) -> io::Result<()> {
     if !valid_abs_path(&intent.program)
         || !valid_abs_path(&intent.workspace)
         || (intent.interactive && (intent.stdin_length != 0 || intent.output != Delivery::Replay))
-        || intent.terminal_size.is_some_and(|size| {
-            !intent.interactive || !crate::terminal::valid_size(size)
-        })
+        || intent
+            .terminal_size
+            .is_some_and(|size| !intent.interactive || !crate::terminal::valid_size(size))
         || intent.stdin_length as usize > MAX_INPUT
         || intent.timeout_ms == Some(0)
         || intent.max_output_bytes == Some(0)
@@ -173,6 +184,7 @@ pub(crate) fn encode(intent: &RunV2) -> io::Result<Vec<u8>> {
 pub(crate) fn test_request() -> RunV2 {
     RunV2 {
         program: r"C:\fixture\payload.exe".into(),
+        resolved_image: None,
         submitted_program: None,
         args: vec![
             "".into(),
@@ -255,6 +267,22 @@ mod tests {
                 ..test_request()
             };
             assert_eq!(encode(&request).is_ok(), valid, "{name}");
+        }
+    }
+
+    #[test]
+    fn executable_directory_link_target_must_keep_the_filename() {
+        for (target, valid) in [
+            (r"D:\tools\payload.exe", true),
+            (r"D:\tools\other.exe", false),
+            (r"\\server\share\payload.exe", false),
+            (r"tools\payload.exe", false),
+        ] {
+            let request = RunV2 {
+                resolved_image: Some(target.into()),
+                ..test_request()
+            };
+            assert_eq!(encode(&request).is_ok(), valid, "{target}");
         }
     }
 

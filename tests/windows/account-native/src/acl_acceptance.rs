@@ -65,12 +65,14 @@ pub(crate) fn plan(
             expected: legacy_acl::FileIdentity::inspect(&allowed)?,
             file: allowed,
             access: legacy_acl::ExactAccess::ReadWrite,
+            original_path: None,
         },
         legacy_acl::ExactTarget {
             _parent_pins: Vec::new(),
             expected: legacy_acl::FileIdentity::inspect(&protected)?,
             file: protected,
             access: legacy_acl::ExactAccess::ReadOnly,
+            original_path: None,
         },
     ];
     legacy_acl::plan_exact_files(targets, &owner, &account_bytes, words)

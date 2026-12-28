@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::Pat
 
 mod compiler;
 pub(crate) use compiler::random_id;
+pub use compiler::{read_user_profile, resolve_named_profile};
 mod digest;
 #[cfg(windows)]
 pub use hypershell_policy::exec_rules::{Action as ExecAction, RuleSource as ExecRuleSource};
@@ -19,6 +20,70 @@ pub const DEFAULT_PROFILE: &str = "python-code";
 pub const DEFAULT_PROFILE: &str = "macos-tool-execution";
 #[cfg(windows)]
 pub const DEFAULT_PROFILE: &str = "windows-tool-execution";
+pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
+    #[cfg(target_os = "linux")]
+    ("default", include_str!("../../../profiles/default.toml")),
+    #[cfg(target_os = "macos")]
+    (
+        "default",
+        include_str!("../../../profiles/macos/default.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        "default",
+        include_str!("../../../profiles/windows/default.toml"),
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/python-code.toml"),
+    ),
+    #[cfg(target_os = "macos")]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/macos/tool-execution.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        DEFAULT_PROFILE,
+        include_str!("../../../profiles/windows/tool-execution.toml"),
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "agent-base",
+        include_str!("../../../profiles/agent-base.toml"),
+    ),
+    #[cfg(target_os = "linux")]
+    ("hermes", include_str!("../../../profiles/hermes.toml")),
+    #[cfg(target_os = "linux")]
+    ("openclaw", include_str!("../../../profiles/openclaw.toml")),
+    #[cfg(target_os = "linux")]
+    (
+        "linux-network-proxy",
+        include_str!("../../../profiles/linux-network-proxy.toml"),
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "jiuwenswarm",
+        include_str!("../../../profiles/jiuwenswarm.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        "windows-network-host",
+        include_str!("../../../profiles/windows/network-host.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        "windows-network-proxy",
+        include_str!("../../../profiles/windows/network-proxy.toml"),
+    ),
+    #[cfg(windows)]
+    (
+        "windows-legacy",
+        include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+    ),
+];
+
 /// Validate a profile registry name using the exact rules the compiler applies
 /// (non-empty, at most 128 bytes, ASCII alphanumeric / '-' / '_'). CLI tooling
 /// such as `profile init` shares this so it cannot create a name that later
@@ -455,6 +520,15 @@ impl PolicyCompiler {
         }
     }
 
+    /// Load the bundled profiles for a native CLI or serve runtime.
+    pub fn with_builtin_profiles(user_dir: Option<PathBuf>) -> Result<Self, PolicyError> {
+        let mut compiler = Self::new(user_dir);
+        for &(name, source) in BUILTIN_PROFILES {
+            compiler.register_builtin(name, source)?;
+        }
+        Ok(compiler)
+    }
+
     pub fn register_builtin(&mut self, name: &str, source: &str) -> Result<(), PolicyError> {
         validate_profile_name(name).map_err(invalid)?;
         PolicyDeclaration::parse(source)?;
@@ -483,8 +557,17 @@ impl PolicyCompiler {
         project_source: Option<&str>,
         cli_source: Option<&str>,
     ) -> Result<PolicySnapshot, PolicyError> {
-        let source = self.load(selector)?;
-        self.compile_source_with_overrides(selector, &source, context, project_source, cli_source)
+        if project_source.is_some() || cli_source.is_some() {
+            return Err(invalid("v1 accepts a single complete trusted policy"));
+        }
+        let declaration = self.load(selector)?;
+        self.prepare(
+            selector,
+            &declaration,
+            context,
+            0,
+            &JobRestrictions::default(),
+        )
     }
 
     pub fn compile_source(

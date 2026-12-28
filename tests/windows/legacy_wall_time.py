@@ -8,7 +8,7 @@ import time
 
 from hypershell.client import Client
 from hypershell.result import Result
-from legacy_deletion import fixture_parent, powershell_args, wait_for_marker
+from legacy_deletion import fixture_parent, release_before_cleanup, powershell_args, wait_for_marker
 
 
 def start(client, workspace, source, script, **options):
@@ -108,7 +108,10 @@ def main():
             check_queue(runtime, root, source)
         print(f"PASS: Legacy {args.wall_time} wall time, queue test={args.queue}")
     finally:
-        shutil.rmtree(root)
+        if release_before_cleanup(runtime, root):
+            shutil.rmtree(root)
+        else:
+            raise RuntimeError(f"Legacy cleanup unconfirmed. Retained fixture: {root}")
 
 
 if __name__ == "__main__":

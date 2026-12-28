@@ -318,6 +318,68 @@ fn register(client: &mut Client, fixture: &Fixture) -> Registration {
         "profile":"python-code", "workspace":fixture.root})))
 }
 
+#[test]
+fn named_registration_and_cli_share_user_profile_precedence() {
+    let fixture = Fixture::new();
+    let path = fixture
+        .root
+        .join("config/hypershell/profiles/python-code.toml");
+    let validate = || {
+        let result = fixture
+            .command()
+            .args(["profile", "validate", "python-code", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let builtin = validate();
+    assert_eq!(builtin["origin"], "builtin");
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let user = PROFILE.replace("name = \"python-code\"", "name = \"narrow-user-copy\"");
+    fs::write(&path, &user).unwrap();
+    let cli = validate();
+    assert_eq!(cli["origin"], "user");
+    assert_ne!(cli["document_hash"], builtin["document_hash"]);
+
+    let mut server = Server::stdio(&fixture);
+    let client = server.client();
+    expect_type(&client.hello(), "hello_ok");
+    let register_named = |client: &mut Client| {
+        client.request(json!({"type": "policy.register", "profile": "python-code"}))
+    };
+    for response in [
+        register_named(client),
+        client.request(json!({"type": "policy.register"})),
+        client.request(json!({"type": "policy.register", "source": user})),
+    ] {
+        expect_type(&response, "policy_ok");
+        assert_eq!(response["document_hash"], cli["document_hash"]);
+    }
+
+    fs::write(&path, "not a valid policy").unwrap();
+    expect_type(&register_named(client), "error");
+
+    fs::remove_file(&path).unwrap();
+    let outside = fixture.root.join("outside.toml");
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    expect_error(&register_named(client), "policy_rejected"); // Dangling override.
+    fs::write(&outside, PROFILE).unwrap();
+    expect_error(&register_named(client), "policy_rejected"); // Escaping override.
+
+    fs::remove_file(path).unwrap();
+    let response = register_named(client);
+    expect_type(&response, "policy_ok");
+    assert_eq!(response["document_hash"], builtin["document_hash"]);
+    server.client.take();
+    assert!(server.wait().success(), "{}", server.diagnostics());
+}
+
 struct Started {
     id: String,
     policy_hash: String,

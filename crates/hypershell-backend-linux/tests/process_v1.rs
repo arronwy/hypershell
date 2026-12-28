@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const DEFAULT_PROFILE: &str = include_str!("../../../profiles/default.toml");
+const BASE_PROFILE: &str = include_str!("../../../profiles/python-code.toml");
 
 struct Fixture {
     workspace: PathBuf,
@@ -51,7 +51,7 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join(", ");
         let mut in_filesystem = false;
-        DEFAULT_PROFILE
+        BASE_PROFILE
             .lines()
             .map(|line| {
                 if line.starts_with('[') {
@@ -1019,7 +1019,7 @@ fn writable_root_access_outside_workspace_is_scoped_to_the_profile() {
     let outside = fixture.root.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("original"), b"fixture").unwrap();
-    let with_root = DEFAULT_PROFILE.replacen("read_write = [", r#"read_write = ["/", "#, 1);
+    let with_root = BASE_PROFILE.replacen("read_write = [", r#"read_write = ["/", "#, 1);
     let code = r#"
 from pathlib import Path
 import errno
@@ -1039,9 +1039,9 @@ else:
         raise AssertionError('default profile wrote outside the workspace')
 "#;
     for (source, expected) in [
-        (DEFAULT_PROFILE, "deny"),
+        (BASE_PROFILE, "deny"),
         (with_root.as_str(), "allow"),
-        (DEFAULT_PROFILE, "deny"),
+        (BASE_PROFILE, "deny"),
     ] {
         let snapshot = fixture.snapshot_from_source(source).unwrap();
         let argv = [

@@ -568,8 +568,9 @@ rules = [{ id = "home", endpoint = "example-https", methods = ["GET"], paths = [
                                     for e in result.execution["network_proxy_audit"]):
                     raise RuntimeError(result.execution)
         else:
+            options = ["--profile", profile] if profile is not None else []
             result = subprocess.run([runtime, "run", "--workspace", workspace,
-                                     "--profile", profile, "--", *argv],
+                                     *options, "--", *argv],
                                     capture_output=True, timeout=150)
         status = result.exit_code if use_sdk else result.returncode
         if status != 0:
@@ -607,9 +608,14 @@ function Check-Blocked($address, $port) {
         v6.listen()
         ports = (v4.getsockname()[1], v6.getsockname()[1])
         for use_sdk in ([False, True] if sdk else [False]):
-            for profile, expected, expect_https in [
-                    ("windows-tool-execution", "blocked", "$false"),
-                    ("windows-network-host", "connected", "$true")]:
+            profiles = [
+                ("windows-tool-execution", "blocked", "$false"),
+                ("windows-network-host", "connected", "$true"),
+                ("default", "connected", "$true"),
+            ]
+            if not use_sdk:
+                profiles.append((None, "blocked", "$false"))
+            for profile, expected, expect_https in profiles:
                 run(profile, "$checks = & { " + loopback_payload(*ports) + "}\n"
                     + f"if ($checks.Count -ne 2 -or ($checks -ne '{expected}')) {{exit 31}}\n"
                     + get + f"if (($LASTEXITCODE -eq 0) -ne {expect_https}) {{exit 32}}\nexit 0", use_sdk)
@@ -921,6 +927,19 @@ def main() -> int:
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
         cli = [str(runtime), "run", "--workspace", str(workspace)]
+        if selector in ("windows-tool-execution", "windows-legacy"):
+            comspec = subprocess.run(
+                [*cli, *explicit, "--", *shell, """
+$expected = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+if ($env:ComSpec -ne $expected) { throw "Unexpected ComSpec: $env:ComSpec" }
+& $env:ComSpec /d /c 'exit 0'
+exit $LASTEXITCODE
+"""],
+                cwd=workspace, capture_output=True, timeout=30,
+            )
+            if comspec.returncode:
+                sys.stderr.buffer.write(comspec.stderr)
+                parser.exit(1, "FAIL: the sandbox did not provide a working system ComSpec\n")
         if args.resource_limits:
             verify_resource_limits([*cli, *explicit], workspace, shell)
             if args.sdk and not profile.is_file():
