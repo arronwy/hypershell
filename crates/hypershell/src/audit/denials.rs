@@ -98,10 +98,16 @@ struct Record<'a> {
     category: &'static str,
     scope: &'static str,
     job_id: JobId,
+    event_type: &'static str,
+    payload: Payload<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct Payload<'a> {
     policy_hash: &'a str,
     source: &'static str,
-    event: &'static str,
-    data: &'a DenialEvent,
+    #[serde(flatten)]
+    event: &'a DenialEvent,
 }
 
 impl Output {
@@ -120,10 +126,12 @@ impl Output {
                 category: "diagnostic",
                 scope: "run",
                 job_id: *job,
-                policy_hash: hash,
-                source: "syscall-denials",
-                event: event.event_name(),
-                data: &event,
+                event_type: event.event_name(),
+                payload: Payload {
+                    policy_hash: hash,
+                    source: "syscall-denials",
+                    event: &event,
+                },
             },
         );
         let mut line = Vec::new();

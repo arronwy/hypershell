@@ -128,9 +128,9 @@ fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
         audit
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|event| event["event"] == "SandboxExited"
-                && event["exit_code"] == 0
-                && event["reaped"] == false),
+            .any(|event| event["event_type"] == "SandboxExited"
+                && event["payload"]["exit_code"] == 0
+                && event["payload"]["reaped"] == false),
         "{audit}"
     );
 }

@@ -52,27 +52,26 @@ static HOSTNAME: LazyLock<Option<&str>> = LazyLock::new(system::hostname);
 #[derive(Serialize)]
 pub struct Envelope<T> {
     schema: u8,
-    module: Module,
-    #[serde(rename = "type")]
-    kind: EventType,
+    component: Module,
+    record_type: EventType,
     timestamp_ms: u64,
-    hypershell_pid: u32,
+    pid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    hostname: Option<&'static str>,
+    host_name: Option<&'static str>,
     #[serde(flatten)]
-    payload: T,
+    body: T,
 }
 
 impl<T> Envelope<T> {
-    pub fn new(module: Module, kind: EventType, timestamp_ms: u64, payload: T) -> Self {
+    pub fn new(module: Module, kind: EventType, timestamp_ms: u64, body: T) -> Self {
         Self {
             schema: 1,
-            module,
-            kind,
+            component: module,
+            record_type: kind,
             timestamp_ms,
-            hypershell_pid: std::process::id(),
-            hostname: *HOSTNAME,
-            payload,
+            pid: std::process::id(),
+            host_name: *HOSTNAME,
+            body,
         }
     }
 }
@@ -83,11 +82,11 @@ impl<T: Serialize> Envelope<T> {
         if encode_line(buf, self, redact, limit)? {
             return Ok(true);
         }
-        let Some(hostname) = self.hostname.take() else {
+        let Some(hostname) = self.host_name.take() else {
             return Ok(false);
         };
         let result = encode_line(buf, self, redact, limit);
-        self.hostname = Some(hostname);
+        self.host_name = Some(hostname);
         result
     }
 }
@@ -130,8 +129,8 @@ impl AuditWriter {
     pub fn try_record(&self, event: ModuleEvent<'_>) -> Result<(), SubmitError> {
         #[derive(Serialize)]
         struct Body<'a> {
-            event: &'a str,
-            data: &'a serde_json::Value,
+            event_type: &'a str,
+            payload: &'a serde_json::Value,
         }
         let ModuleEvent { kind, event, data } = event;
         if self.module == Module::Sandbox
@@ -144,7 +143,15 @@ impl AuditWriter {
         {
             return Err(SubmitError::Invalid);
         }
-        let mut record = Envelope::new(self.module, kind, timestamp_ms(), Body { event, data });
+        let mut record = Envelope::new(
+            self.module,
+            kind,
+            timestamp_ms(),
+            Body {
+                event_type: event,
+                payload: data,
+            },
+        );
         let mut line = Vec::new();
         match record.encode(&mut line, self.redact, MAX_RECORD_BYTES - SEQUENCE_SPACE) {
             Ok(true) => (self.submit)(line),
@@ -157,12 +164,15 @@ impl AuditWriter {
 /// null, including events emitted before policy selection or job acceptance.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Context<'a> {
+    // The base record carries these two fields outside its payload.
+    #[serde(skip)]
     scope: &'a str,
+    #[serde(skip)]
+    job_id: Option<JobId>,
     profile: Option<&'a str>,
     generation: Option<u64>,
     document_hash: Option<&'a str>,
     policy_hash: Option<&'a str>,
-    job_id: Option<JobId>,
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_setup: Option<&'a serde_json::Value>,
@@ -231,7 +241,7 @@ pub enum Resource {
 /// `SandboxStarted` is emitted only after a confirmed successful exec handshake;
 /// its record always carries `enforcement_installed: true`.
 #[derive(Debug, Clone, Copy, Serialize)]
-#[serde(tag = "event")]
+#[serde(untagged)]
 pub enum AuditEvent<'a> {
     ProbeResult {
         probe: &'a BackendProbe,
@@ -262,6 +272,19 @@ pub enum AuditEvent<'a> {
         reaped: bool,
         elapsed_ms: u64,
     },
+}
+
+impl AuditEvent<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ProbeResult { .. } => "ProbeResult",
+            Self::PolicyApplied { .. } => "PolicyApplied",
+            Self::ExpansionApplied { .. } => "ExpansionApplied",
+            Self::SandboxStarted => "SandboxStarted",
+            Self::ResourceLimit { .. } => "ResourceLimit",
+            Self::SandboxExited { .. } => "SandboxExited",
+        }
+    }
 }
 
 /// A synchronous control-plane observer. Callers must handle errors before
@@ -337,6 +360,13 @@ pub fn encode_base(
     #[derive(Serialize)]
     struct Base<'a, 'b> {
         category: &'static str,
+        scope: &'a str,
+        job_id: Option<JobId>,
+        event_type: &'static str,
+        payload: Payload<'a, 'b>,
+    }
+    #[derive(Serialize)]
+    struct Payload<'a, 'b> {
         #[serde(flatten)]
         context: Context<'a>,
         #[serde(flatten)]
@@ -352,10 +382,16 @@ pub fn encode_base(
         timestamp_ms(),
         Base {
             category: "base",
-            system: matches!(event, AuditEvent::ProbeResult { .. }).then(|| system::info(revision)),
-            context,
-            event,
-            enforcement_installed: matches!(event, AuditEvent::SandboxStarted).then_some(true),
+            scope: context.scope,
+            job_id: context.job_id,
+            event_type: event.name(),
+            payload: Payload {
+                system: matches!(event, AuditEvent::ProbeResult { .. })
+                    .then(|| system::info(revision)),
+                context,
+                event,
+                enforcement_installed: matches!(event, AuditEvent::SandboxStarted).then_some(true),
+            },
         },
     );
     let mut line = Vec::new();
@@ -363,10 +399,10 @@ pub fn encode_base(
     if record.encode(&mut line, redact, limit)? {
         return Ok(line);
     }
-    if record.payload.system.take().is_some() && record.encode(&mut line, redact, limit)? {
+    if record.body.payload.system.take().is_some() && record.encode(&mut line, redact, limit)? {
         return Ok(line);
     }
-    if record.payload.context.audit_detail.take().is_none()
+    if record.body.payload.context.audit_detail.take().is_none()
         || !record.encode(&mut line, redact, limit)?
     {
         return Err(io::Error::new(
@@ -487,16 +523,21 @@ mod tests {
     #[test]
     fn optional_hostname_never_displaces_the_original_record() {
         for module in [Module::Sandbox, Module::Gateway, Module::Credential] {
-            let mut row = Envelope::new(module, EventType::Audit, 0, AuditEvent::SandboxStarted);
-            row.hostname = None;
+            let mut row = Envelope::new(
+                module,
+                EventType::Audit,
+                0,
+                serde_json::json!({"event_type":"Test","payload":{}}),
+            );
+            row.host_name = None;
             let mut original = Vec::new();
             assert!(row.encode(&mut original, true, MAX_RECORD_BYTES).unwrap());
-            row.hostname = Some("worker-0");
+            row.host_name = Some("worker-0");
             let mut line = Vec::new();
             assert!(row.encode(&mut line, true, original.len()).unwrap());
             assert_eq!(line, original);
             assert!(row.encode(&mut line, true, MAX_RECORD_BYTES).unwrap());
-            assert_eq!(lines(&line)[0]["hostname"], "worker-0");
+            assert_eq!(lines(&line)[0]["host_name"], "worker-0");
         }
     }
 
@@ -532,26 +573,108 @@ mod tests {
         );
         let records = lines(&writer.bytes);
         assert_eq!(
-            records[0]["reason"]["message"],
+            records[0]["payload"]["reason"]["message"],
             "quote\" newline\nslash\\ unicode中文"
         );
         assert_eq!(records[0]["schema"], 1);
         for event in &records {
-            assert_eq!(event["hypershell_pid"], std::process::id());
-            assert!(event.get("runtime_pid").is_none());
-            assert_eq!(event["module"], "sandbox");
-            assert_eq!(event["type"], "audit");
+            assert_eq!(event["pid"], std::process::id());
+            for key in [
+                "runtime_pid",
+                "hypershell_pid",
+                "hostname",
+                "type",
+                "module",
+                "event",
+                "data",
+                "profile",
+                "policy_hash",
+            ] {
+                assert!(event.get(key).is_none(), "unexpected top-level {key}");
+            }
+            assert!(event["payload"].is_object());
+            for key in ["scope", "job_id", "event", "event_type", "category"] {
+                assert!(
+                    event["payload"].get(key).is_none(),
+                    "unexpected payload.{key}"
+                );
+            }
+            assert_eq!(event["component"], "sandbox");
+            assert_eq!(event["record_type"], "audit");
             assert_eq!(event["category"], "base");
         }
         assert_eq!(records[0]["sequence"], 1);
         assert_eq!(records[1]["sequence"], 2);
         assert!(records[0]["timestamp_ms"].as_u64().unwrap() as u128 >= before);
         assert_eq!(records[0]["scope"], "check");
-        assert!(records[0]["profile"].is_null());
+        assert_eq!(records[0]["event_type"], "SandboxExited");
+        assert_eq!(records[1]["event_type"], "SandboxStarted");
+        for key in [
+            "profile",
+            "generation",
+            "policy_hash",
+            "document_hash",
+            "pid",
+        ] {
+            assert_eq!(
+                records[0]["payload"].get(key),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        assert!(records[0].get("job_id").is_some());
         assert!(records[0]["job_id"].is_null());
-        assert_eq!(records[1]["enforcement_installed"], true);
+        assert_eq!(records[1]["payload"]["enforcement_installed"], true);
         assert!(records[0].get("hash").is_none());
         assert!(records[0].get("previous_hash").is_none());
+    }
+
+    #[test]
+    fn expansion_keeps_order_and_modes_inside_the_payload() {
+        use crate::policy::AccessMode;
+        let entries = [
+            ExpansionEntry {
+                mode: AccessMode::ReadOnly,
+                path: "input".into(),
+            },
+            ExpansionEntry {
+                mode: AccessMode::ReadWrite,
+                path: "output".into(),
+            },
+        ];
+        let line = encode_base(
+            Context::new("run"),
+            AuditEvent::ExpansionApplied { entries: &entries },
+            true,
+            None,
+        )
+        .unwrap();
+        let row = &lines(&line)[0];
+        assert_eq!(row["event_type"], "ExpansionApplied");
+        assert_eq!(row["payload"]["entries"], serde_json::json!(entries));
+        assert!(row.get("entries").is_none());
+    }
+
+    #[test]
+    fn module_payload_is_an_object_and_must_fit_the_record_budget() {
+        let writer = AuditWriter::new(Module::Credential, true, |line| {
+            let row = &lines(&line)[0];
+            assert_eq!(row["record_type"], "alert");
+            assert_eq!(row["payload"], serde_json::json!({}));
+            Ok(())
+        });
+        let submit = |data: &serde_json::Value| {
+            writer.try_record(ModuleEvent {
+                kind: EventType::Alert,
+                event: "CredentialAccess",
+                data,
+            })
+        };
+        assert_eq!(submit(&serde_json::json!({})), Ok(()));
+        assert_eq!(submit(&serde_json::json!([])), Err(SubmitError::Invalid));
+        assert_eq!(
+            submit(&serde_json::json!({"text":"x".repeat(MAX_RECORD_BYTES)})),
+            Err(SubmitError::Invalid)
+        );
     }
 
     #[test]
@@ -566,7 +689,7 @@ mod tests {
         let writer = sink.into_inner();
         assert!(writer.writes > 1);
         assert_eq!(writer.flushes, 1);
-        assert_eq!(lines(&writer.bytes)[0]["event"], "SandboxStarted");
+        assert_eq!(lines(&writer.bytes)[0]["event_type"], "SandboxStarted");
     }
 
     #[test]
@@ -679,8 +802,8 @@ mod tests {
         sink.record(Context::new("run"), AuditEvent::SandboxStarted)
             .unwrap();
         let records = lines(&sink.into_inner());
-        assert_eq!(records[0]["event"], "SandboxStarted");
-        assert!(records[0].get("audit_detail").is_none());
+        assert_eq!(records[0]["event_type"], "SandboxStarted");
+        assert!(records[0]["payload"].get("audit_detail").is_none());
         assert_eq!(records[1]["sequence"], 2);
     }
 
@@ -715,16 +838,17 @@ mod tests {
         .unwrap();
         let records = lines(&sink.into_inner());
         for (record, expected) in records.iter().zip(["timeout", "output", "memory", "pids"]) {
-            assert_eq!(record["resource"], expected);
-            assert_eq!(record["limit"], 1024);
-            assert!(record["observed"].is_null());
+            assert_eq!(record["payload"]["resource"], expected);
+            assert_eq!(record["payload"]["limit"], 1024);
+            assert!(record["payload"]["observed"].is_null());
         }
-        assert_eq!(records[4]["reason"]["kind"], "timeout");
-        assert_eq!(records[4]["exit_code"], 124);
-        assert_eq!(records[4]["reaped"], true);
+        assert_eq!(records[4]["payload"]["reason"]["kind"], "timeout");
+        assert_eq!(records[4]["payload"]["exit_code"], 124);
+        assert_eq!(records[4]["payload"]["reaped"], true);
         for record in records {
             for excluded in ["argv", "env", "stdin", "stdout", "stderr", "output"] {
                 assert!(record.get(excluded).is_none());
+                assert!(record["payload"].get(excluded).is_none());
             }
         }
     }
@@ -750,9 +874,12 @@ mod tests {
         assert!(!line.contains("fixture-value"));
         let actual = serde_json::from_str::<serde_json::Value>(&line).unwrap();
         for key in ["pid", "errno", "syscall", "normal", "process_name"] {
-            assert_eq!(actual["audit_detail"][key], detail[key]);
+            assert_eq!(actual["payload"]["audit_detail"][key], detail[key]);
         }
-        assert_eq!(actual["audit_detail"]["path"], "/tmp/password=***");
+        assert_eq!(
+            actual["payload"]["audit_detail"]["path"],
+            "/tmp/password=***"
+        );
         let mut raw = Vec::new();
         assert!(encode_line(&mut raw, &detail, false, MAX_RECORD_BYTES).unwrap());
         assert_eq!(

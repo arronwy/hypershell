@@ -297,8 +297,8 @@ time.sleep(90)
             expected=124,
         )
         exited = [json.loads(line) for line in audit.read_text().splitlines()
-                  if json.loads(line)["event"] == "SandboxExited"]
-        assert exited[-1]["reaped"] is True
+                  if json.loads(line)["event_type"] == "SandboxExited"]
+        assert exited[-1]["payload"]["reaped"] is True
         pid = int((workspace / "forest.pid").read_text())
         kernel = ctypes.windll.kernel32
         kernel.OpenProcess.restype = ctypes.c_void_p

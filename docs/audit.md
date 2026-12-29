@@ -42,33 +42,42 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 `--audit-log PATH` 指定完整文件路径。请提前创建受信任、载荷不可写的父目录。参数须在 `--` 前，缺值、空值、重复使用均返回 2。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
 
-## 信封
+## 统一日志字段
 
-每行一个 JSON 对象，以 LF 结尾。基础事件最多 64 KiB，拒绝明细最多 4 KiB，均含换行。字段中的换行按 JSON 规则转义。
+每行一个 JSON 对象，以 LF 结尾。基础事件和模块事件最多 64 KiB，拒绝明细最多 4 KiB，均含序号和换行。字段中的换行按 JSON 规则转义。
 
-| 公共字段 | 含义 |
-|---|---|
-| `schema` | 固定为 `1`。升级读取器时请同时核对 `module` 和事件名 |
-| `module` | 来源模块。沙箱用 `sandbox`，公共接口支持 `gateway` 和 `credential` |
-| `type` | 日志性质。沙箱全部使用 `audit`，未产生 `alert` |
-| `timestamp_ms` | 提交事件时的 Unix 毫秒时间，汇总为生成汇总的时间 |
-| `hypershell_pid` | HyperShell 在自身 PID 命名空间内看到的进程号，跨 Pod 可能相同 |
-| `hostname` | HyperShell 进程所在环境的主机名，三个模块共用。用于关联查询，不能据此认定 Pod UID 或用户身份 |
-| `sequence` | 同一次运行从 1 开始，按写端处理顺序递增，轮转续号。另一次调用追加到同一文件时重新从 1 开始 |
-| `event` | 具体事件名 |
+升级时请给新字段留出空间。相同字段值、序号且保留主机名时，基础事件比旧格式多 17 字节，拒绝明细和模块事件多 8 字节。原本接近上限的记录可能超限，模块事件省略主机名后仍超限时，`try_record` 返回 `SubmitError::Invalid`。
 
-| 沙箱字段 | 含义 |
-|---|---|
-| `category` | `base` 为基础事件，`diagnostic` 为系统调用拒绝明细 |
-| `scope` | CLI 使用 `run`、`policy_check`、`probe_only` |
-| `profile`、`generation`、`document_hash`、`policy_hash` | 策略来源、注册编号、声明摘要与有效策略摘要。按阶段填充，未取得的值为 null |
-| `job_id`、`pid` | 已知任务/子进程身份；未知时为 null |
+| 顶层字段 | 必填 | 含义 |
+|---|---|---|
+| `schema` | 是 | 固定为数字 `1` |
+| `component` | 是 | `sandbox`、`gateway` 或 `credential` |
+| `record_type` | 是 | `audit` 或 `alert`。沙箱只写 `audit` |
+| `event_type` | 是 | 事件名，例如 `PolicyApplied`、`SyscallDenied` |
+| `timestamp_ms` | 是 | 提交事件时的 Unix 毫秒时间，汇总取生成汇总的时间 |
+| `sequence` | 是 | 同一次运行从 1 开始，按写端处理顺序递增，轮转续号。另一次调用追加到同一文件时重新从 1 开始 |
+| `payload` | 是 | 组件业务字段组成的一个 JSON 对象 |
+| `host_name` | 否 | 主机名，供检索展示，不能据此认定 Pod UID 或用户身份 |
+| `pid` | 否 | 本机写入器自动填写 HyperShell 进程号，不同 PID 命名空间中可能相同 |
+| `category` | 仅沙箱必写 | `base` 为基础事件，`diagnostic` 为系统调用拒绝明细 |
+| `scope` | 仅沙箱必写 | CLI 使用 `run`、`policy_check`、`probe_only` |
+| `job_id` | 仅沙箱必写 | 运行内的任务编号，未知时保留键并写 `null` |
+
+基础事件的 `payload` 保留 `profile`、`generation`、`document_hash`、`policy_hash` 和负载 `pid`，未知时为 `null`。拒绝明细的 `payload` 内，`policy_hash`、`source="syscall-denials"` 和调用详情同级。若顶层 `pid=132`、`payload.pid=3122`、`payload.tid=3133`，表示 HyperShell 进程 132 记录了进程 3122 中线程 3133 的操作。操作目标另见 `payload.target`。
+
+**升级采集器**　`module`、`type`、`event`、`hostname`、`hypershell_pid` 分别改为 `component`、`record_type`、`event_type`、`host_name`、`pid`。原顶层业务字段和原 `data` 内的字段迁至 `payload`，不增加 `payload.data` 层。写入器只输出新格式。两版的 `schema` 都为 1，请同步切换读取器，按字段结构区分新旧记录。旧文件不自动迁移，旧格式卷仍可能占用默认目录额度。升级前请归档旧日志，显式路径宜另选新文件。
+
+按同一次运行筛选沙箱拒绝记录并查看进程、调用与次数：
+
+```bash
+jq -c 'select(.component=="sandbox" and (.event_type=="SyscallDenied" or .event_type=="SyscallDeniedSummary")) | [.sequence, .pid, .payload.pid, .payload.tid, .payload.syscall, .payload.count]' hypershell_log.jsonl
+```
 
 公共写入入口首次使用时从系统读取并缓存主机名。Unix 使用 `uname` 的 `nodename`，Windows 使用系统 DNS 主机名。载荷的私有主机名和环境变量不参与取值。无需访问 Kubernetes API、读取服务账号文件或增加权限。
 
-仅沙箱 `base` 类的 `ProbeResult` 附带 `system`。同一启动中的其他事件通过 `hostname`、`hypershell_pid` 和时间范围关联。
+仅沙箱 `base` 类的 `ProbeResult` 附带 `payload.system`。同一启动中的其他事件通过 `host_name`、`pid` 和时间范围关联。
 
-| `system` 字段 | 含义及来源 |
+| `payload.system` 字段 | 含义及来源 |
 |---|---|
 | `os`、`architecture` | 操作系统和架构，如 `linux`、`x86_64`。Unix 优先取 `uname` 的架构，否则用构建目标 |
 | `distribution`、`distribution_version` | Linux 读取当前环境 `/etc/os-release` 的 `NAME`、`VERSION_ID`，打开失败时尝试 `/usr/lib/os-release`。容器中表示镜像的发行版 |
@@ -81,7 +90,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ## 事件事实
 
-| 事件 | 主要字段与触发条件 |
+| 基础事件 | `payload` 内的主要字段与触发条件 |
 |---|---|
 | `ProbeResult` | `probe` 为本次实际探测报告，`system` 为运行环境信息。此时尚不能确认隔离已安装 |
 | `PolicyApplied` | `preparation`、`limits`、编译/安装/执行布尔和可选 `error`。记录准备判定，包括拒绝 |
@@ -112,8 +121,8 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 - 基础事件和明细共用写端。普通创建、写入或刷新失败时，首次告警并尝试把当前整行及后续事件写到 stderr。任务继续，业务输出和退出码沿用原逻辑。显式非法目标仍会拒绝启动，业务 I/O 错误、策略拒绝和监听器故障保持原处理。
 - 临时故障至少间隔 1 秒，有新事件才重试。恢复后提示一次，沿用原序号，不回放旧记录。半行、刷新结果不明或目标身份变化时停止使用该文件。本次调用无法确定安全默认路径时不再选址。
 - stderr 可能混有载荷错误输出。阻塞、不可用或与 stdout 共用目标时可能丢失降级记录，Windows 不向管道执行阻塞式降级。退出码为 0 不能证明审计完整。取消仍按 SIGINT/SIGTERM 返回 130/143。
-- 发生降级时，退出时尝试向 stderr 输出统一的 `audit fallback` 汇总。`records` 为尝试转写的行数，`undelivered` 为其中未成功交付的行数。一行可汇总多次拒绝，核对拒绝次数请按 `data.count` 求和。
-- 单行大小包含末尾换行。超限时先尝试省略该行的 `hostname`。探测事件仍过大时去掉 `system`，优先保留原事件。基础事件仍超过 64 KiB 时再省略附加详情。仍超限时，自动选址会告警并跳过该条，序号留下缺口，显式路径保留编码失败处理。
+- 发生降级时，退出时尝试向 stderr 输出统一的 `audit fallback` 汇总。`records` 为尝试转写的行数，`undelivered` 为其中未成功交付的行数。一行可汇总多次拒绝，核对拒绝次数请按 `payload.count` 求和。
+- 单行大小包含末尾换行。超限时先尝试省略该行的 `host_name`。探测事件仍过大时去掉 `payload.system`，优先保留原事件。基础事件仍超过 64 KiB 时再省略附加详情。仍超限时，自动选址会告警并跳过该条，序号留下缺口，显式路径保留编码失败处理。
 
 `redact_secrets=true` 时，主日志、明细和降级副本共用编码规则。文本值出现 `password=`、`passwd=`、`token=`、`Cookie:`、`Authorization:` 等标记时，将该值中标记后的内容替换为 `***`，不区分大小写。无标记的字符串可能无法识别。关闭脱敏不增加采集内容。业务自己的 stdout、stderr 和检查报告不经过审计脱敏。
 
@@ -121,7 +130,7 @@ core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后�
 
 ## Linux 运行时拒绝审计
 
-Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默认尝试使用 Seccomp Notify。若内核无法安装带监听器的过滤器，HyperShell 必须成功安装原有过滤器才能启动任务。只关闭 `record_denied` 时，主日志仍记录任务状态和入口错误，`error` 可能包含规则来源及下标，`audit_detail` 不再附加结构化入口拒绝详情。
+Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默认尝试使用 Seccomp Notify。若内核无法安装带监听器的过滤器，HyperShell 必须成功安装原有过滤器才能启动任务。只关闭 `record_denied` 时，主日志仍记录任务状态和入口错误，`error` 可能包含规则来源及下标，`payload.audit_detail` 不再附加结构化入口拒绝详情。
 
 > **启用前请注意任务中断风险。** Seccomp Notify 是 Linux 的系统调用通知机制。命中下表中指定拒绝规则时，内核暂停发起调用的线程，等待 HyperShell 的 `hs-denials` 监听线程应答 `EPERM`。切换到 Notify 后，监听器交接失败会阻止任务启动。运行中监听线程异常退出，或有待应答请求且约 250 毫秒没有处理进展时，HyperShell 会终止并回收当前任务。250 毫秒是故障检测窗口，任务退出还需要时间。
 
@@ -129,11 +138,11 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 
 启动时加 `--no-seccomp-notify` 可保留主审计和原有内核直接拒绝，但不再生成这些调用的拒绝明细。运行中无法切换。
 
-主日志仍使用上述六类事件。可选的 `audit_detail` 补充入口拒绝来源和规则下标（从零开始）、文件授权摘要、输出超限来源、准备和排队耗时及清理结果。输出限制同时命中多个边界时，来源可为空。若附加字段导致单行超限，优先写原事件。
+主日志仍使用上述六类事件。可选的 `payload.audit_detail` 补充入口拒绝来源和规则下标（从零开始）、文件授权摘要、输出超限来源、准备和排队耗时及清理结果。输出限制同时命中多个边界时，来源可为空。若附加字段导致单行超限，优先写原事件。
 
-`SandboxStarted` 和 `SandboxExited` 的 `audit_detail.seccomp_notify` 中，`requested=true` 仅表示启动时未传 `--no-seccomp-notify`。`active=true` 表示监听器已成功启动，不能据此判断明细已落盘。传入该参数时，`requested=false`、`active=false`、`error=null`。仅关闭 `record_denied` 时，`requested=true`、`active=false`、`error="disabled by audit policy"`。
+`SandboxStarted` 和 `SandboxExited` 的 `payload.audit_detail.seccomp_notify` 中，`requested=true` 仅表示启动时未传 `--no-seccomp-notify`。`active=true` 表示监听器已成功启动，不能据此判断明细已落盘。传入该参数时，`requested=false`、`active=false`、`error=null`。仅关闭 `record_denied` 时，`requested=true`、`active=false`、`error="disabled by audit policy"`。
 
-在 `PolicyApplied` 中，`audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `preparation.details.process_cleanup.session`。
+在 `PolicyApplied` 中，`payload.audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `payload.preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `payload.preparation.details.process_cleanup.session`。
 
 监听器仅接收主 seccomp 过滤器中下列原本返回 `EPERM` 的拒绝。允许规则、其他错误码和终止动作保持原样。独立监督进程的保护过滤器由内核直接执行。例如启用 `fcntl_setown` 例外后，若主过滤器允许对普通描述符执行 `F_SETOWN`，但目标是独立监督进程本身，保护过滤器仍会拒绝。即使 `active=true`，这次拒绝也不产生 `SyscallDenied` 明细，不计入监听器应答次数。
 
@@ -149,7 +158,7 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 
 上表最多覆盖 27 个调用名。内核支持基础 Notify 即可记录新增的 10 项。信号保护标志只影响等待应答时的信号处理，上述 `EINTR` 风险同样适用于新增项。沿用原有准入门槛，主过滤器不超过 4,060 条指令时，27 项共用一条通知返回指令，审计尾部共 30 条指令。超出门槛或监听器安装失败时，回退到原有内核过滤器。
 
-扩展项的 `data.target` 只记录以下参数，不读取进程内存或解析描述符指向的资源。
+扩展项的 `payload.target` 只记录以下参数，不读取进程内存或解析描述符指向的资源。
 
 | 调用 | 目标字段 |
 |---|---|
@@ -160,20 +169,20 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 | fcntl | `fd`、`command`。仅 F_SETFL 增加 `async` 表示是否设置 O_ASYNC |
 | ioctl | `fd`、`request`，不记录请求参数指针 |
 
-内置 `async_signal_owner` 默认拒绝 fcntl 的 F_SETOWN、F_SETSIG、F_SETOWN_EX、带 O_ASYNC 的 F_SETFL，以及 ioctl 的 TIOCSTI、TIOCLINUX、FIOASYNC、FIOSETOWN、SIOCSPGRP。命中 [`allow_from_default` 例外](linux-seccomp.md) 而获准的调用不产生拒绝明细。若 Job 或 profile 另行禁止整个调用，按追加规则记录，Job 优先。启动器也会使用 fcntl，排查时结合调用进程和 `workload_executed` 判断业务是否已启动。内核自身报错及外层过滤器先行拒绝均不产生上述明细。
+内置 `async_signal_owner` 默认拒绝 fcntl 的 F_SETOWN、F_SETSIG、F_SETOWN_EX、带 O_ASYNC 的 F_SETFL，以及 ioctl 的 TIOCSTI、TIOCLINUX、FIOASYNC、FIOSETOWN、SIOCSPGRP。命中 [`allow_from_default` 例外](linux-seccomp.md) 而获准的调用不产生拒绝明细。若 Job 或 profile 另行禁止整个调用，按追加规则记录，Job 优先。启动器也会使用 `fcntl`。排查时请先确认发起调用的进程，再按同一次运行的 `job_id` 关联 `SandboxStarted` 事件，判断业务是否已启动。任务结束后，可查看 `SandboxExited` 中的 `payload.audit_detail.workload_executed` 确认执行状态。内核自身报错及外层过滤器先行拒绝均不产生上述明细。
 
-四类 `diagnostic` 事件取代原顶层 `event=decision`。基础事件中的 `PolicyApplied.audit_detail.decision` 保留原义。
+以下四类 `diagnostic` 事件按 `event_type` 区分。`PolicyApplied` 的 `payload.audit_detail.decision` 保留原义。
 
 | 事件 | 含义 | 计入成功拒绝次数 |
 |---|---|---|
-| `SyscallDenied` | 内核接受了本次拒绝应答 | `data.count` |
-| `SyscallDeniedSummary` | 重复或分组溢出汇总，即使仅重复一次也生成汇总 | `data.count`，不再加 `overflow` |
+| `SyscallDenied` | 内核接受了本次拒绝应答 | `payload.count` |
+| `SyscallDeniedSummary` | 重复或分组溢出汇总，即使仅重复一次也生成汇总 | `payload.count`，不再加 `overflow` |
 | `SyscallReplyFailed` | 拒绝应答失败，无法据此确认操作结果 | 0 |
 | `SyscallCancelled` | 通知请求已失效 | 0 |
 
-`data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。信号引起系统调用重启时，一次业务调用可能产生多次通知。`sent` 按内核接受的拒绝应答计数，`written` 按写入文件的拒绝次数计数，两者都可能与业务调用次数不同。
+`payload` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。拒绝明细的 `payload.pid` 标识发起调用的进程，可能与 `SandboxStarted` 的任务入口 PID 不同。关联同一次运行的任务请使用 `job_id`。进程名可能缺失或被进程自行更改。仅 `payload.reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。信号引起系统调用重启时，一次业务调用可能产生多次通知。`sent` 按内核接受的拒绝应答计数，`written` 按写入文件的拒绝次数计数，两者都可能与业务调用次数不同。
 
-`process_name` 是发起方名称，`target_process_name` 是可选的目标程序名。例如 Python 对 Bash 子进程调用 `setpgid` 被拒时，前者可为 `python3`，后者为 `bash`，`target.pid` 仍保留调用方传入的值。
+`process_name` 是发起方名称，`target_process_name` 是可选的目标程序名。例如 Python 对 Bash 子进程调用 `setpgid` 被拒时，前者可为 `python3`，后者为 `bash`，`payload.target.pid` 仍保留调用方传入的值。
 
 - `setsid`、`setpgid(0, …)` 等按调用语义指向自身时，复用发起方名称。
 - 指定正 PID 或 TID 时，监听线程在应答前从调用方的进程视图读取目标可执行文件名，以区分同一 PID 在 `exec` 前后的程序。即使重复记录被归并，每次这类拒绝仍会多一次 `readlink`。名称仅用于诊断，不参与策略判断。
@@ -190,7 +199,7 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 - `run` 的写线程在策略准备期间预核算。即使 6,144 份 16 KiB 日志恰好占满 96 MiB，预核算也不删除文件。默认根目录链接数达到 1,024 时，首条基础事件提交前最多等候预核算 200 ms，完成即继续。显式路径不经过这一步。大量历史目录首次核算时，若负载过高或存储过慢，仍可能超时并降级到 stderr。只采集文件的系统会漏掉这部分事件。
 - 显式路径仅管理本次运行，保留当前卷和最多两卷历史。已有内容计入大小，混有启动前数据的卷不自动删除。跨调用复用路径时，首条记录写入前封存的旧卷使用 `run.0-0.jsonl`。序号范围重名时，在扩展名前追加本卷的 inode 号，例如 `run.0-0.12345.jsonl`，仍禁止覆盖。多个运行目录、外部副本和读取器仍持有的文件另计。每次运行宜指定独立目录。
 - 外部程序可移走显式路径的已封卷日志，父目录身份不变时跳过缺失卷，不计入 `pruned_bytes`。请勿移走正在写入的文件。`tmpfs size=0` 等不报告块数的文件系统仍遵守容量上限。
-- 退出时用 `sent = written + unwritten` 对账。仅按上表两类成功拒绝记录的 `data.count` 求和，不按行数统计。`fallback_written` 是 `unwritten` 中已写到 stderr 的拒绝次数。`SandboxExited` 中的 `rotations` 和 `pruned_bytes` 分别统计本次运行的轮转次数和清理字节数，包含写入这条退出记录触发的轮转和清理。已清理的记录仍计入累计写入量。
+- 退出时用 `sent = written + unwritten` 对账。仅按上表两类成功拒绝记录的 `payload.count` 求和，不按行数统计。`fallback_written` 是 `unwritten` 中已写到 stderr 的拒绝次数。`SandboxExited` 中的 `rotations` 和 `pruned_bytes` 分别统计本次运行的轮转次数和清理字节数，包含写入这条退出记录触发的轮转和清理。已清理的记录仍计入累计写入量。
 - 明细单行超过 4 KiB 时跳过该条，继续处理后续记录。对应拒绝次数计入 `unwritten`，`error` 只保留首次异常。
 - 确认当前卷被替换或长度异常时，本次运行停止使用该文件，后续明细尝试写入 stderr。历史卷校验失败时保留文件，不计入已释放额度。
 - 退出时最多等待写线程 100 ms。默认目录的额度锁在本次申请和写入结束后即释放，不跨记录持有。扫描用完等待时间的三分之二时停止核算，尝试将剩余记录写入 stderr。
@@ -226,7 +235,13 @@ fn credential(writer: &AuditWriter) -> Result<(), SubmitError> {
 }
 ```
 
-仅传 `kind`、`event` 和 JSON 对象 `data`。公共组件补齐来源、格式、时间、进程号和序号，统一脱敏和写入。模块不打开文件，也不传入凭据值。示例将错误交还调用方处理。
+接口仍传 `kind`、`event` 和 JSON 对象 `data`，依次写成 `record_type`、`event_type` 和 `payload`。直接传业务对象，勿再包一层 `payload`。对象内部的同名键不影响顶层字段。模块无需打开文件或传入沙箱字段，不应传入凭据值。公共组件负责补齐公共字段、脱敏和写入。
+
+上例网关调用对应的一行示例：
+
+```json
+{"schema":1,"component":"gateway","record_type":"audit","timestamp_ms":1798162661450,"pid":4210,"host_name":"vm-node-01","event_type":"ConnectionDenied","payload":{"rule":"example","port":443},"sequence":7}
+```
 
 | 返回值 | 调用方处理 |
 |---|---|

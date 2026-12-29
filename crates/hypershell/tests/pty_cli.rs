@@ -384,7 +384,7 @@ fn disconnected_terminal_preserves_exit_audit() {
     assert_eq!(child.0.wait().unwrap().code(), Some(125));
     let data = fs::read_to_string(audit).unwrap();
     let exit: serde_json::Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
-    assert_eq!(exit["event"], "SandboxExited");
-    assert_eq!(exit["reaped"], true);
+    assert_eq!(exit["event_type"], "SandboxExited");
+    assert_eq!(exit["payload"]["reaped"], true);
     fixture.no_scratch();
 }

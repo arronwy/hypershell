@@ -470,7 +470,7 @@ mod tests {
         )
         .unwrap();
         let writer = audit.writer_for(Module::Gateway);
-        let payload = json!({"sequence": 99, "module":"sandbox", "name":"中文\n\"引号\""});
+        let payload = json!({"sequence": 99, "component":"sandbox", "type":"request", "pid":-1, "event":"inner", "payload":[{"data":null}], "name":"中文\n\"引号\""});
         let record = |event| ModuleEvent {
             kind: EventType::Audit,
             event,
@@ -509,14 +509,19 @@ mod tests {
             let row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(row["sequence"], i + 1);
             assert_eq!(
-                row["hostname"],
-                *hostname.get_or_insert_with(|| row["hostname"].clone())
+                row["host_name"],
+                *hostname.get_or_insert_with(|| row["host_name"].clone())
             );
-            assert!(row["hostname"].is_string());
-            assert!(row.get("system").is_none());
-            assert!(ids.insert((row["module"].clone(), row["event"].clone())));
-            if row["module"] != "sandbox" {
-                assert_eq!(row["data"], payload);
+            assert!(row["host_name"].is_string());
+            assert!(row["payload"].get("system").is_none());
+            assert_eq!(row["pid"], std::process::id());
+            assert_eq!(row["record_type"], "audit");
+            assert!(ids.insert((row["component"].clone(), row["event_type"].clone())));
+            if row["component"] != "sandbox" {
+                assert_eq!(row["payload"], payload);
+                for key in ["category", "scope", "job_id", "policy_hash", "data"] {
+                    assert!(row.get(key).is_none());
+                }
             }
         }
         assert_eq!(ids.len(), 201);
@@ -598,10 +603,10 @@ mod tests {
         let mut output = Output::open(Err(io::ErrorKind::PermissionDenied.into())).unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         output.receiver = Some(tx);
-        output.write(b"{\"event\":\"SyscallDenied\"}\n".to_vec(), Some(1));
+        output.write(b"{\"event_type\":\"SyscallDenied\"}\n".to_vec(), Some(1));
         assert_eq!(
             rx.try_recv().unwrap(),
-            b"{\"event\":\"SyscallDenied\",\"sequence\":1}\n"
+            b"{\"event_type\":\"SyscallDenied\",\"sequence\":1}\n"
         );
         assert_eq!(
             output.stats.problem.get().unwrap(),
@@ -624,7 +629,7 @@ mod tests {
                 } else {
                     "SyscallDeniedSummary"
                 };
-                let data = json!({"event":event,"data":{"process_name":"token=example","count":n}});
+                let data = json!({"event_type":event,"payload":{"process_name":"token=example","count":n}});
                 assert!(
                     hypershell_core::audit::encode_line(&mut line, &data, redact, 4096).unwrap()
                 );
