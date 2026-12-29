@@ -135,7 +135,7 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 
 在 `PolicyApplied` 中，`audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `preparation.details.process_cleanup.session`。
 
-监听器仅接收主 seccomp 过滤器中下列原本返回 `EPERM` 的拒绝。允许规则、其他错误码和终止动作保持原样。独立监督进程的保护过滤器由内核直接执行。即使 `active=true`，该过滤器拒绝的调用也可能没有 `SyscallDenied` 明细。
+监听器仅接收主 seccomp 过滤器中下列原本返回 `EPERM` 的拒绝。允许规则、其他错误码和终止动作保持原样。独立监督进程的保护过滤器由内核直接执行。例如启用 `fcntl_setown` 例外后，若主过滤器允许对普通描述符执行 `F_SETOWN`，但目标是独立监督进程本身，保护过滤器仍会拒绝。即使 `active=true`，这次拒绝也不产生 `SyscallDenied` 明细，不计入监听器应答次数。
 
 | 类别 | 系统调用 |
 |---|---|
@@ -143,6 +143,24 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 | 信号 | kill、tkill、tgkill、rt_sigqueueinfo、rt_tgsigqueueinfo、pidfd_send_signal |
 | 调度与限制 | sched_setparam、sched_setscheduler、sched_setaffinity、sched_setattr、prlimit64、setpriority、ioprio_set |
 | 套接字 | socket、socketpair |
+| 命名空间与文件描述符（扩展） | setns、pidfd_getfd |
+| 隔离、缺页处理与挂载（扩展） | unshare、userfaultfd、mount、umount2、chroot、pivot_root |
+| 描述符与终端控制（扩展） | fcntl、ioctl |
+
+上表最多覆盖 27 个调用名。内核支持基础 Notify 即可记录新增的 10 项。信号保护标志只影响等待应答时的信号处理，上述 `EINTR` 风险同样适用于新增项。沿用原有准入门槛，主过滤器不超过 4,060 条指令时，27 项共用一条通知返回指令，审计尾部共 30 条指令。超出门槛或监听器安装失败时，回退到原有内核过滤器。
+
+扩展项的 `data.target` 只记录以下参数，不读取进程内存或解析描述符指向的资源。
+
+| 调用 | 目标字段 |
+|---|---|
+| setns、pidfd_getfd | 分别记录 `fd`、`nstype` 和 `pidfd`、`target_fd` |
+| unshare、mount | `flags_low32` 为标志低 32 位 |
+| userfaultfd、umount2 | `flags` 为 32 位标志 |
+| chroot、pivot_root | 空对象。路径不参与分组，同一程序和线程的不同目标路径可能合并 |
+| fcntl | `fd`、`command`。仅 F_SETFL 增加 `async` 表示是否设置 O_ASYNC |
+| ioctl | `fd`、`request`，不记录请求参数指针 |
+
+内置 `async_signal_owner` 默认拒绝 fcntl 的 F_SETOWN、F_SETSIG、F_SETOWN_EX、带 O_ASYNC 的 F_SETFL，以及 ioctl 的 TIOCSTI、TIOCLINUX、FIOASYNC、FIOSETOWN、SIOCSPGRP。命中 [`allow_from_default` 例外](linux-seccomp.md) 而获准的调用不产生拒绝明细。若 Job 或 profile 另行禁止整个调用，按追加规则记录，Job 优先。启动器也会使用 fcntl，排查时结合调用进程和 `workload_executed` 判断业务是否已启动。内核自身报错及外层过滤器先行拒绝均不产生上述明细。
 
 四类 `diagnostic` 事件取代原顶层 `event=decision`。基础事件中的 `PolicyApplied.audit_detail.decision` 保留原义。
 
@@ -153,7 +171,7 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 | `SyscallReplyFailed` | 拒绝应答失败，无法据此确认操作结果 | 0 |
 | `SyscallCancelled` | 通知请求已失效 | 0 |
 
-`data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。
+`data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。信号引起系统调用重启时，一次业务调用可能产生多次通知。`sent` 按内核接受的拒绝应答计数，`written` 按写入文件的拒绝次数计数，两者都可能与业务调用次数不同。
 
 `process_name` 是发起方名称，`target_process_name` 是可选的目标程序名。例如 Python 对 Bash 子进程调用 `setpgid` 被拒时，前者可为 `python3`，后者为 `bash`，`target.pid` 仍保留调用方传入的值。
 

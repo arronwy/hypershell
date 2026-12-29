@@ -8,6 +8,7 @@
 use hypershell_backend_linux::capabilities::{self, ProbeReport};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -510,6 +511,292 @@ with subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE) as 
     );
     assert_ne!(target["process_name"], name);
     assert!(data("kill").get("target_process_name").is_none());
+    fixture.cleaned();
+}
+
+// Install only on a disposable thread and its children.
+fn filter_syscall(nr: libc::c_long, action: u32) {
+    use libc::{SYS_seccomp, SECCOMP_SET_MODE_FILTER};
+
+    let op = |code: u32, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let mut filter = [
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, nr as u32),
+        op(libc::BPF_RET, 0, action),
+        op(libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // The kernel copies the filter before returning.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let installed = libc::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program);
+        assert_eq!(installed, 0);
+    }
+}
+
+// Native kernel tests require full coverage. In restricted environments a
+// listenerless notification probes inherited ERRNO rules without executing the call.
+fn outer_filter_denies(nr: libc::c_long, args: [i32; 3]) -> bool {
+    if std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_some()
+        || unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } == 0
+    {
+        return false;
+    }
+    std::thread::spawn(move || {
+        filter_syscall(nr, libc::SECCOMP_RET_USER_NOTIF);
+        unsafe {
+            let [a, b, c] = args.map(libc::c_long::from);
+            let result = libc::syscall(nr, a, b, c, 0, 0, 0);
+            assert_eq!(result, -1);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOSYS) => false,
+            Some(libc::EPERM) => true,
+            errno => panic!("unexpected probe error for syscall {nr}: {errno:?}"),
+        }
+    })
+    .join()
+    .unwrap()
+}
+
+fn check_denials(events: &[Value], rule: &str, expected: BTreeMap<(&str, i64), u64>) {
+    launch_evidence(events);
+    let mut counts = BTreeMap::new();
+    let mut first = BTreeMap::new();
+    let exit = named(events, "SandboxExited");
+    let stats = &exit["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["active"], true);
+    assert_eq!(stats["cancelled"], 0);
+    assert_eq!(stats["sent"], expected.values().sum::<u64>());
+    assert_eq!(stats["written"], stats["sent"]);
+    for row in events.iter().filter(|e| e["category"] == "diagnostic") {
+        assert_eq!(row["job_id"], exit["job_id"]);
+        assert_eq!(row["policy_hash"], exit["policy_hash"]);
+        let d = &row["data"];
+        assert_eq!(d["rule"], rule);
+        assert_eq!(d["reply_status"], "sent");
+        assert_eq!(d["errno"], libc::EPERM);
+        let name = d["syscall"].as_str().unwrap();
+        let target = &d["target"];
+        let selector = match name {
+            "fcntl" | "ioctl" => {
+                assert_eq!(target["fd"], -1);
+                let field = if name == "fcntl" {
+                    "command"
+                } else {
+                    "request"
+                };
+                let cmd = target[field].as_i64().unwrap();
+                if name == "fcntl" && cmd == i64::from(libc::F_SETFL) {
+                    assert_eq!(target["async"], true);
+                }
+                cmd
+            }
+            _ => 0,
+        };
+        let key = (name, selector);
+        let start = d["first_ms"].as_u64().unwrap();
+        let n = d["count"].as_u64().unwrap();
+        if d["summary"] == true {
+            assert_eq!(row["event"], "SyscallDeniedSummary");
+            assert_eq!(first.remove(&key), Some(start));
+            assert!(n > 0);
+        } else {
+            assert_eq!(row["event"], "SyscallDenied");
+            assert_eq!(n, 1);
+            first.insert(key, start);
+        }
+        *counts.entry(key).or_insert(0u64) += n;
+    }
+    assert_eq!(counts, expected);
+}
+
+#[test]
+fn outer_seccomp_denial_is_not_attributed_to_the_listener() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let mut command = fixture.run();
+    let script = r#"
+import ctypes, errno, sys
+call = ctypes.CDLL(None, use_errno=True).syscall
+assert call(int(sys.argv[1]), 0x40000000) == -1 and ctypes.get_errno() == errno.EPERM
+"#;
+    command
+        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", script])
+        .arg(libc::SYS_userfaultfd.to_string());
+    let output = std::thread::spawn(move || {
+        filter_syscall(
+            libc::SYS_userfaultfd,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        );
+        bounded_output(command)
+    })
+    .join()
+    .unwrap();
+    code(&output, 0);
+    check_denials(&fixture.events(), "fixed_deny", BTreeMap::new());
+    fixture.cleaned();
+}
+
+#[test]
+fn supervisor_setown_denial_is_not_attributed_to_the_listener() {
+    if !probe().landlock_ok || probe().abi < Some(3) {
+        eprintln!("SKIP external user/mount mode requires Landlock ABI 3");
+        return;
+    }
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let profile = fs::read_to_string(&fixture.profile)
+        .unwrap()
+        .replace("\"isolation\", ", "")
+        .replace("\"unprivileged\"", "\"inherit\"")
+        .replace("\"private\"", "\"inherit\"")
+        .replace("[isolation]", "[isolation]\nuser_mount_mode = 'external'")
+        .replace("devices_default = \"allow\"", "devices_default = 'all'")
+        .replace("TMPDIR = \"${SANDBOX_TMP}\"", "")
+        .replace(", \"${SANDBOX_TMP}\"", "")
+        .replace("read_only = [", "read_only = ['/proc', ")
+        .replace(
+            "[syscalls]",
+            "[syscalls]\nallow_from_default = ['setsid', 'fcntl_setown']",
+        );
+    fs::write(&fixture.profile, profile).unwrap();
+    let script = r#"
+import errno, fcntl, os
+fd, _ = os.pipe()
+assert fd >= 3 and os.getppid() > 1
+assert fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid()) == 0
+try:
+    fcntl.fcntl(fd, fcntl.F_SETOWN, os.getppid())
+except OSError as error:
+    assert error.errno == errno.EPERM
+else:
+    raise AssertionError("supervisor was not protected")
+"#;
+    let mut command = fixture.run();
+    command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+    code(&bounded_output(command), 0);
+    let events = fixture.events();
+    assert_eq!(
+        named(&events, "PolicyApplied")["preparation"]["details"]["process_cleanup"]["scope"],
+        "task-subreaper"
+    );
+    check_denials(&events, "async_signal_owner", BTreeMap::new());
+    fixture.cleaned();
+}
+
+#[test]
+fn denial_audit_records_fixed_rules_on_all_notify_kernels() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let calls = [
+        ("tkill", libc::SYS_tkill, -1),
+        ("setns", libc::SYS_setns, -1),
+        ("pidfd_getfd", libc::SYS_pidfd_getfd, -1),
+        ("unshare", libc::SYS_unshare, 1),
+        ("userfaultfd", libc::SYS_userfaultfd, 0x40000000),
+        ("mount", libc::SYS_mount, 0),
+        ("umount2", libc::SYS_umount2, 0),
+        ("chroot", libc::SYS_chroot, 0),
+        ("pivot_root", libc::SYS_pivot_root, 0),
+    ];
+    let targets = calls
+        .into_iter()
+        .filter(|&(_, nr, arg)| !outer_filter_denies(nr, [arg, 0, 0]))
+        .map(|(name, _, _)| ((name, 0), 5))
+        .collect();
+    let script = r#"
+import ctypes, errno, sys
+call = ctypes.CDLL(None, use_errno=True).syscall
+args = iter(map(int, sys.argv[1:]))
+for nr, arg in zip(args, args):
+    for _ in range(5):
+        assert call(nr, ctypes.c_long(arg), 0, 0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
+sys.exit(17)
+"#;
+    let run = |mut command: Command| {
+        command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+        for (_, nr, arg) in calls {
+            command.arg(nr.to_string()).arg(arg.to_string());
+        }
+        code(&bounded_output(command), 17);
+    };
+    run(fixture.run());
+    check_denials(&fixture.events(), "fixed_deny", targets);
+    fixture.cleaned();
+
+    let disabled = Fixture::external("1MiB", false).unwrap();
+    let mut command = disabled.run();
+    command.arg("--no-seccomp-notify");
+    run(command);
+    let events = disabled.events();
+    assert!(!events.iter().any(|r| r["source"] == "syscall-denials"));
+    assert_eq!(
+        named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"]["active"],
+        false
+    );
+    disabled.cleaned();
+}
+
+#[test]
+fn denial_audit_distinguishes_fd_control_requests() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let script = r#"
+import ctypes, errno, os, sys
+args = iter(map(int, sys.argv[1:]))
+fcntl, ioctl = next(args), next(args)
+call = ctypes.CDLL(None, use_errno=True).syscall
+fd, writer = os.pipe()
+assert call(fcntl, fd, 1, 0) >= 0
+assert call(fcntl, fd, 4, os.O_NONBLOCK) == 0
+assert call(ioctl, fd, 0x541b, ctypes.byref(ctypes.c_int())) == 0
+for nr, cmd in [(fcntl, 1), (ioctl, 0x541b)]:
+    assert call(nr, -1, cmd, 0) == -1 and ctypes.get_errno() == errno.EBADF
+assert call(ioctl, fd, 0, 0) == -1 and ctypes.get_errno() == errno.ENOTTY
+for nr, cmd, flags in zip(args, args, args, strict=True):
+    for _ in range(3):
+        assert call(nr, ctypes.c_long(-1), cmd, flags, 0, 0, 0) == -1
+        assert ctypes.get_errno() == errno.EPERM
+sys.exit(17)
+"#;
+    let (fcntl, ioctl) = (libc::SYS_fcntl, libc::SYS_ioctl);
+    let mut command = fixture.run();
+    command
+        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", script])
+        .args([fcntl.to_string(), ioctl.to_string()]);
+    let mut targets = BTreeMap::new();
+    for (nr, cmd, flags) in [
+        (fcntl, libc::F_SETOWN, 0),
+        (fcntl, 10, 0), // F_SETSIG
+        (fcntl, 15, 0), // F_SETOWN_EX
+        (fcntl, libc::F_SETFL, libc::O_ASYNC),
+        (ioctl, 0x5412, 0),
+        (ioctl, 0x541c, 0),
+        (ioctl, 0x5452, 0),
+        (ioctl, 0x8901, 0),
+        (ioctl, 0x8902, 0),
+    ] {
+        command.args([nr.to_string(), cmd.to_string(), flags.to_string()]);
+        if !outer_filter_denies(nr, [-1, cmd, flags]) {
+            let name = if nr == fcntl { "fcntl" } else { "ioctl" };
+            targets.insert((name, i64::from(cmd)), 3);
+        }
+    }
+    code(&bounded_output(command), 17);
+    check_denials(&fixture.events(), "async_signal_owner", targets);
     fixture.cleaned();
 }
 

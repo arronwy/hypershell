@@ -210,7 +210,11 @@ pub(crate) fn audited_rules() -> impl Iterator<Item = (u32, &'static str, &'stat
         .filter(|(rule, _)| {
             matches!(
                 *rule,
-                "noninteractive" | "signal_target" | "sched_self_only" | "socket_family_type"
+                "noninteractive"
+                    | "signal_target"
+                    | "sched_self_only"
+                    | "socket_family_type"
+                    | "async_signal_owner"
             )
         })
         .flat_map(|&(rule, names)| names.iter().map(move |&name| (name, rule)))
@@ -218,6 +222,14 @@ pub(crate) fn audited_rules() -> impl Iterator<Item = (u32, &'static str, &'stat
             ("setsid", "session_control"),
             ("tkill", "fixed_deny"),
             ("pidfd_send_signal", "fixed_deny"),
+            ("setns", "fixed_deny"),
+            ("pidfd_getfd", "fixed_deny"),
+            ("unshare", "fixed_deny"),
+            ("userfaultfd", "fixed_deny"),
+            ("mount", "fixed_deny"),
+            ("umount2", "fixed_deny"),
+            ("chroot", "fixed_deny"),
+            ("pivot_root", "fixed_deny"),
         ])
         .filter_map(move |(name, rule)| Some((abi?.number(name)?, name, rule)))
 }

@@ -507,20 +507,30 @@ fn build_with_plan(
 /// Route only EPERM returns through a common tail. Reload nr because
 /// argument predicates leave an argument in the accumulator. All jumps in
 /// the original filter keep their offsets, including the ABI kill guards.
-pub(super) fn with_denial_audit(program: &[libc::sock_filter]) -> Vec<libc::sock_filter> {
-    let mut audited = program.to_vec();
+pub(super) fn with_denial_audit(program: &[libc::sock_filter]) -> Option<Vec<libc::sock_filter>> {
+    // Preserve the admission threshold of the original 17-rule filter.
+    const LEGACY_TAIL: usize = 1 + 17 * 2 + 1;
     let tail = program.len();
+    if tail > 4096 - LEGACY_TAIL {
+        return None;
+    }
+    let mut audited = Vec::with_capacity(tail + LEGACY_TAIL);
+    audited.extend_from_slice(program);
     for (index, op) in audited.iter_mut().enumerate() {
         if op.code == RETURN && op.k == DENY {
             *op = instruction(JUMP, 0, 0, (tail - index - 1) as u32);
         }
     }
     audited.push(instruction(LOAD, 0, 0, 0));
-    for (number, _, _) in crate::syscalls::audited_rules() {
-        deny_syscall(&mut audited, number, libc::SECCOMP_RET_USER_NOTIF);
+    let first = audited.len();
+    audited.extend(crate::syscalls::audited_rules().map(|(nr, _, _)| instruction(EQUAL, 0, 0, nr)));
+    // A match skips the remaining comparisons and the final unconditional denial.
+    for (index, op) in audited[first..].iter_mut().rev().enumerate() {
+        op.jt = u8::try_from(index + 1).ok()?;
     }
     audited.push(instruction(RETURN, 0, 0, DENY));
-    audited
+    audited.push(instruction(RETURN, 0, 0, libc::SECCOMP_RET_USER_NOTIF));
+    Some(audited)
 }
 
 /// Append explicitly selected socket restrictions after the existing denials.
@@ -791,10 +801,57 @@ mod tests {
     fn audit_tail_preserves_non_selected_actions_and_allows() {
         for net in [NetMode::None, NetMode::Proxy, NetMode::Host] {
             let original = build(net, UnixMode::Deny, 2, 1234);
-            let audited = with_denial_audit(&original);
-            let selected: std::collections::BTreeSet<_> =
-                crate::syscalls::audited_rules().map(|r| r.0).collect();
-            assert_eq!(selected.len(), 17);
+            let audited = with_denial_audit(&original).unwrap();
+            let selected = std::collections::BTreeSet::from(
+                [
+                    libc::SYS_setsid,
+                    libc::SYS_setpgid,
+                    libc::SYS_kill,
+                    libc::SYS_tkill,
+                    libc::SYS_tgkill,
+                    libc::SYS_rt_sigqueueinfo,
+                    libc::SYS_rt_tgsigqueueinfo,
+                    libc::SYS_pidfd_send_signal,
+                    libc::SYS_sched_setparam,
+                    libc::SYS_sched_setscheduler,
+                    libc::SYS_sched_setaffinity,
+                    libc::SYS_sched_setattr,
+                    libc::SYS_setpriority,
+                    libc::SYS_ioprio_set,
+                    libc::SYS_prlimit64,
+                    libc::SYS_socket,
+                    libc::SYS_socketpair,
+                    libc::SYS_setns,
+                    libc::SYS_pidfd_getfd,
+                    libc::SYS_unshare,
+                    libc::SYS_userfaultfd,
+                    libc::SYS_mount,
+                    libc::SYS_umount2,
+                    libc::SYS_chroot,
+                    libc::SYS_pivot_root,
+                    libc::SYS_fcntl,
+                    libc::SYS_ioctl,
+                ]
+                .map(|n| n as u32),
+            );
+            assert_eq!(
+                selected,
+                crate::syscalls::audited_rules().map(|r| r.0).collect()
+            );
+            assert_eq!(selected.len(), 27);
+            for (nr, requests) in [
+                (libc::SYS_fcntl, &[8, 10, 15, 4][..]),
+                (
+                    libc::SYS_ioctl,
+                    &[0x5412, 0x541c, 0x5452, 0x8901, 0x8902][..],
+                ),
+            ] {
+                for &cmd in requests {
+                    let args = [0, cmd, libc::O_ASYNC as u64, 0, 0, 0];
+                    assert_eq!(action(&original, nr, args), DENY);
+                    assert_eq!(action(&audited, nr, args), libc::SECCOMP_RET_USER_NOTIF);
+                }
+            }
             for nr in (0..550).chain([u32::MAX, 0x40000001]) {
                 for args in [
                     [0; 6],
@@ -818,6 +875,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn audit_tail_covers_all_rules_at_the_legacy_limit() {
+        let deny = instruction(RETURN, 0, 0, DENY);
+        let filter = with_denial_audit(&vec![deny; 4060]).unwrap();
+        assert_eq!(filter.len(), 4060 + 1 + 27 + 2);
+        for (nr, name, _) in crate::syscalls::audited_rules() {
+            assert_eq!(
+                evaluate(&filter, AUDIT_ARCH_NATIVE, nr, [0; 6]),
+                libc::SECCOMP_RET_USER_NOTIF,
+                "{name}"
+            );
+        }
+        assert_eq!(action(&filter, libc::SYS_read, [0; 6]), DENY);
+        assert!(with_denial_audit(&vec![deny; 4061]).is_none());
     }
 
     #[test]
@@ -963,6 +1036,8 @@ mod tests {
                     plan.effective_digest(false)
                 );
                 let program = external_filter(&plan);
+                let audited = with_denial_audit(&program).unwrap();
+                assert_eq!(action(&audited, nr, [a, b, c, 0, 0, 0]), ALLOW, "{grant}");
                 for (other, _, number, x, y, z) in cases {
                     assert_eq!(
                         action(&program, number, [x, y, z, 0, 0, 0]),
@@ -1029,6 +1104,20 @@ mod tests {
             })
             .unwrap();
             bind_guard_pid(&mut guard, 4343).unwrap();
+            // Only the main filter routes EPERM to the listener.
+            let audited = with_denial_audit(&program).unwrap();
+            let owner = |filter: &[libc::sock_filter], pid| {
+                action(filter, libc::SYS_fcntl, [3, 8, pid, 0, 0, 0])
+            };
+            let runtime = if deny == DENY {
+                libc::SECCOMP_RET_USER_NOTIF
+            } else {
+                KILL
+            };
+            assert_eq!(owner(&audited, 4242), runtime);
+            assert_eq!(owner(&guard.filter, 4242), ALLOW);
+            assert_eq!(owner(&audited, 4343), ALLOW);
+            assert_eq!(owner(&guard.filter, 4343), deny);
             for high in [0, 0xffff_ffff_0000_0000_u64] {
                 let call = |nr, a: u64, b: u64, c: u64| {
                     let args = [high | a, high | b, high | c, 0, 0, 0];

@@ -183,7 +183,7 @@ For x86_64, macOS, offline builds, system dependencies, permission checks and op
 
 - [CLI](docs/cli.md), [Python SDK](docs/python-sdk.md), [protocol](docs/protocol.md), [policy](docs/policy.md)
 - [Security and vulnerability reports](SECURITY.md), [enforcement](docs/enforcement.md), [lifecycle](docs/lifecycle.md)
-- [Filesystem](docs/filesystem.md), [network](docs/network.md), [PTY](docs/pty.md), [audit](docs/audit.md), [learn](docs/learn.md)
+- [Filesystem](docs/filesystem.md), [network](docs/network.md), [PTY](docs/pty.md), [audit and Linux denial coverage](docs/audit.md), [learn](docs/learn.md)
 - [Agent delegation](docs/agent-delegation.md), [cgroup delegation](docs/cgroup-delegate.md), [Zygote template](docs/zygote-template.md), [architecture](docs/architecture.md)
 - [Deployment and packaging](docs/deployment.md), [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md)
 

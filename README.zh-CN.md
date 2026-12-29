@@ -183,7 +183,7 @@ x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEM
 
 - [CLI](docs/cli.md)、[Python SDK](docs/python-sdk.md)、[协议](docs/protocol.md)、[策略](docs/policy.md)
 - [安全与漏洞报告](SECURITY.md)、[隔离机制](docs/enforcement.md)、[生命周期](docs/lifecycle.md)
-- [文件系统](docs/filesystem.md)、[网络](docs/network.md)、[PTY](docs/pty.md)、[审计](docs/audit.md)、[learn](docs/learn.md)
+- [文件系统](docs/filesystem.md)、[网络](docs/network.md)、[PTY](docs/pty.md)、[审计与 Linux 拒绝记录范围](docs/audit.md)、[learn](docs/learn.md)
 - [智能体委托链](docs/agent-delegation.md)、[cgroup 委托](docs/cgroup-delegate.md)、[Zygote 模板](docs/zygote-template.md)、[架构](docs/architecture.md)
 - [部署与打包](docs/deployment.md)、[贡献指南](CONTRIBUTING.md)、[变更记录](CHANGELOG.md)
 

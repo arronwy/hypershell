@@ -2,7 +2,6 @@
 //! policy. No user pointers, emulation, descriptor injection or CONTINUE.
 use super::{launcher, seccomp, LaunchPlan};
 use serde::Serialize;
-use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs, io,
@@ -62,7 +61,7 @@ enum Decision {
         syscall: &'static str,
         mechanism: &'static str,
         rule: &'static str,
-        target: Value,
+        target: Target,
         #[serde(skip_serializing_if = "Option::is_none")]
         target_process_name: Option<String>,
         errno: i32,
@@ -115,10 +114,8 @@ impl Handoff {
         {
             return Err(io::Error::other("unsupported notification ABI"));
         }
-        let filter = seccomp::with_denial_audit(&plan.seccomp);
-        if filter.len() > 4096 {
-            return Err(io::Error::other("filter size limit"));
-        }
+        let filter = seccomp::with_denial_audit(&plan.seccomp)
+            .ok_or_else(|| io::Error::other("filter size limit"))?;
         let (parent, child) =
             launcher::socketpair_type(libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK)?;
         Ok(Self {
@@ -217,7 +214,87 @@ struct Key {
     program: Option<String>,
     target_program: Option<String>,
     name: &'static str,
-    args: [i32; 3],
+    target: Target,
+}
+
+// Group by exactly the fields we serialize, without allocating JSON in the listener.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum Target {
+    Caller {
+        #[serde(rename = "self")]
+        caller: bool,
+    },
+    Empty {},
+    FlagsLow {
+        flags_low32: u32,
+    },
+    Flags {
+        flags: u32,
+    },
+    SetFlags {
+        fd: i32,
+        command: i32,
+        r#async: bool,
+    },
+    Fcntl {
+        fd: i32,
+        command: i32,
+    },
+    Ioctl {
+        fd: i32,
+        request: u32,
+    },
+    Group {
+        pid: i32,
+        pgid: i32,
+    },
+    Socket {
+        family: i32,
+        r#type: i32,
+        protocol: i32,
+    },
+    Namespace {
+        fd: i32,
+        nstype: i32,
+    },
+    GetFd {
+        pidfd: i32,
+        target_fd: i32,
+    },
+    FdSignal {
+        pidfd: i32,
+        signal: i32,
+    },
+    ThreadSignal {
+        tid: i32,
+        signal: i32,
+    },
+    Signal {
+        pid: i32,
+        signal: i32,
+    },
+    GroupSignal {
+        pid: i32,
+        tid: i32,
+        signal: i32,
+    },
+    Priority {
+        which: i32,
+        who: i32,
+        priority: i32,
+    },
+    Limit {
+        pid: i32,
+        resource: i32,
+    },
+    Scheduler {
+        pid: i32,
+        policy: i32,
+    },
+    Process {
+        pid: i32,
+    },
 }
 
 fn executable_name(path: String) -> Option<String> {
@@ -244,12 +321,60 @@ fn target_id(name: &str, [a, b, _]: [i32; 3]) -> Option<i32> {
 impl Key {
     fn new(tid: u32, name: &'static str, raw: [u64; 6]) -> Self {
         let [a, b, c, ..] = raw.map(|v| v as i32);
-        let args = match name {
-            "setsid" => [0; 3],
-            "sched_setparam" | "sched_setattr" | "sched_setaffinity" => [a, 0, 0],
-            "tgkill" | "rt_tgsigqueueinfo" | "setpriority" | "ioprio_set" | "socket"
-            | "socketpair" => [a, b, c],
-            _ => [a, b, 0],
+        let target = match name {
+            "setsid" => Target::Caller { caller: true },
+            "mount" => Target::FlagsLow {
+                flags_low32: raw[3] as u32,
+            },
+            "unshare" => Target::FlagsLow {
+                flags_low32: a as u32,
+            },
+            "umount2" => Target::Flags { flags: b as u32 },
+            "userfaultfd" => Target::Flags { flags: a as u32 },
+            "fcntl" if b == libc::F_SETFL => Target::SetFlags {
+                fd: a,
+                command: b,
+                r#async: c & libc::O_ASYNC != 0,
+            },
+            "fcntl" => Target::Fcntl { fd: a, command: b },
+            "ioctl" => Target::Ioctl {
+                fd: a,
+                request: b as u32,
+            },
+            "setpgid" => Target::Group { pid: a, pgid: b },
+            "socket" | "socketpair" => Target::Socket {
+                family: a,
+                r#type: b,
+                protocol: c,
+            },
+            "setns" => Target::Namespace { fd: a, nstype: b },
+            "pidfd_getfd" => Target::GetFd {
+                pidfd: a,
+                target_fd: b,
+            },
+            "pidfd_send_signal" => Target::FdSignal {
+                pidfd: a,
+                signal: b,
+            },
+            "tkill" => Target::ThreadSignal { tid: a, signal: b },
+            "kill" | "rt_sigqueueinfo" => Target::Signal { pid: a, signal: b },
+            "tgkill" | "rt_tgsigqueueinfo" => Target::GroupSignal {
+                pid: a,
+                tid: b,
+                signal: c,
+            },
+            "setpriority" | "ioprio_set" => Target::Priority {
+                which: a,
+                who: b,
+                priority: c,
+            },
+            "prlimit64" => Target::Limit {
+                pid: a,
+                resource: b,
+            },
+            "sched_setscheduler" => Target::Scheduler { pid: a, policy: b },
+            "sched_setparam" | "sched_setattr" | "sched_setaffinity" => Target::Process { pid: a },
+            _ => Target::Empty {},
         };
         // exec can preserve the TID. Sample the program before replying, even
         // on a repeated denial. Never use this best-effort name for enforcement.
@@ -260,7 +385,7 @@ impl Key {
         });
         // The argument belongs to the caller's PID namespace. Never fall
         // back to the same number in the listener's /proc.
-        let target_program = match target_id(name, args) {
+        let target_program = match target_id(name, [a, b, c]) {
             Some(0) => program.clone(),
             Some(id) => executable_name(format!("/proc/{tid}/root/proc/{id}/exe")),
             None => None,
@@ -270,24 +395,7 @@ impl Key {
             program,
             target_program,
             name,
-            args,
-        }
-    }
-
-    fn target(&self) -> Value {
-        let [a, b, c] = self.args;
-        match self.name {
-            "setsid" => json!({"self":true}),
-            "setpgid" => json!({"pid":a,"pgid":b}),
-            "socket" | "socketpair" => json!({"family":a,"type":b,"protocol":c}),
-            "pidfd_send_signal" => json!({"pidfd":a,"signal":b}),
-            "tkill" => json!({"tid":a,"signal":b}),
-            "kill" | "rt_sigqueueinfo" => json!({"pid":a,"signal":b}),
-            "tgkill" | "rt_tgsigqueueinfo" => json!({"pid":a,"tid":b,"signal":c}),
-            "setpriority" | "ioprio_set" => json!({"which":a,"who":b,"priority":c}),
-            "prlimit64" => json!({"pid":a,"resource":b}),
-            "sched_setscheduler" => json!({"pid":a,"policy":b}),
-            _ => json!({"pid":a}),
+            target,
         }
     }
 }
@@ -331,7 +439,7 @@ impl<'a> Groups<'a> {
             syscall: key.name,
             mechanism: "seccomp",
             rule,
-            target: key.target(),
+            target: key.target,
             target_process_name: key.target_program.clone(),
             errno: libc::EPERM,
             first_ms: SystemTime::now()
@@ -562,6 +670,7 @@ impl Drop for Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
     use std::sync::Mutex;
 
     #[derive(Debug, Default)]
@@ -622,9 +731,80 @@ mod tests {
             ("ioprio_set", 1, 7, Some(7)),
             ("ioprio_set", 2, 7, None),
             ("pidfd_send_signal", 7, 0, None),
+            ("pidfd_getfd", 7, 1, None),
+            ("setns", 7, 0, None),
             ("socket", 2, 3, None),
         ] {
             assert_eq!(target_id(name, [a, b, 0]), expected, "{name}({a}, {b})");
+        }
+    }
+
+    #[test]
+    fn original_targets_keep_their_json_fields() {
+        for (name, expected) in [
+            ("setsid", json!({"self":true})),
+            ("setpgid", json!({"pid":7,"pgid":8})),
+            ("socket", json!({"family":7,"type":8,"protocol":9})),
+            ("tkill", json!({"tid":7,"signal":8})),
+            ("kill", json!({"pid":7,"signal":8})),
+            ("tgkill", json!({"pid":7,"tid":8,"signal":9})),
+            ("setpriority", json!({"which":7,"who":8,"priority":9})),
+            ("prlimit64", json!({"pid":7,"resource":8})),
+            ("sched_setscheduler", json!({"pid":7,"policy":8})),
+            ("sched_setattr", json!({"pid":7})),
+        ] {
+            let key = Key::new(std::process::id(), name, [7, 8, 9, 0, 0, 0]);
+            assert_eq!(json!(key.target), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn descriptor_targets_keep_the_selector_without_resolving_a_pid() {
+        for (name, expected) in [
+            ("pidfd_send_signal", json!({"pidfd":7, "signal":8})),
+            ("pidfd_getfd", json!({"pidfd":7, "target_fd":8})),
+            ("setns", json!({"fd":7, "nstype":8})),
+            ("fcntl", json!({"fd":7, "command":8})),
+            ("ioctl", json!({"fd":7, "request":8})),
+        ] {
+            let key = |b| Key::new(std::process::id(), name, [7, b, 0, 0, 0, 0]);
+            assert_eq!(json!(key(8).target), expected);
+            assert!(key(8) != key(9));
+            assert!(key(8).target_program.is_none());
+            assert!(key(8) != Key::new(std::process::id(), name, [6, 8, 0, 0, 0, 0]));
+        }
+    }
+
+    #[test]
+    fn denial_targets_ignore_pointers_and_unused_arguments() {
+        for (name, slot, value, expected) in [
+            ("mount", 3, 7, json!({"flags_low32":7})),
+            ("umount2", 1, 7, json!({"flags":7})),
+            ("unshare", 0, 7, json!({"flags_low32":7})),
+            ("userfaultfd", 0, 7, json!({"flags":7})),
+            ("chroot", 5, 0, json!({})),
+            ("pivot_root", 5, 0, json!({})),
+        ] {
+            let key = |fill| {
+                let mut raw = [fill; 6];
+                raw[slot] = value;
+                Key::new(std::process::id(), name, raw)
+            };
+            assert_eq!(json!(key(0).target), expected);
+            assert!(key(0) == key(u64::MAX));
+            assert!(key(0).target_program.is_none());
+        }
+        let flags = |bits| {
+            Key::new(
+                std::process::id(),
+                "fcntl",
+                [7, libc::F_SETFL as u64, bits, 0, 0, 0],
+            )
+        };
+        assert!(flags(0) == flags(libc::O_NONBLOCK as u64));
+        assert!(flags(0) != flags(libc::O_ASYNC as u64));
+        for bits in [0, libc::O_ASYNC] {
+            assert_eq!(json!(flags(bits as u64).target)["async"], bits != 0);
         }
     }
 
@@ -647,6 +827,28 @@ mod tests {
         assert_eq!(rows[2]["process_name"], "python3");
         assert_eq!(rows[2]["summary"], true);
         assert_eq!(rows[2]["count"], 1);
+    }
+
+    #[test]
+    fn aggregation_restarts_after_the_window() {
+        let sink = Sink::default();
+        let mut groups = Groups::new(&sink, "test");
+        for n in 0..5 {
+            if n == 3 {
+                groups.start -= Duration::from_secs(5);
+                groups.rotate();
+            }
+            let key = Key::new(std::process::id(), "fcntl", [3, 8, 0, 0, 0, 0]);
+            let first = groups.first(&key, "async_signal_owner");
+            groups.record(key, first, ReplyStatus::Sent, None);
+        }
+        drop(groups);
+        let rows = sink.0.lock().unwrap();
+        let counts: Vec<_> = rows
+            .iter()
+            .map(|row| (row["summary"] == true, row["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(counts, [(false, 1), (true, 2), (false, 1), (true, 1)]);
     }
 
     #[test]
