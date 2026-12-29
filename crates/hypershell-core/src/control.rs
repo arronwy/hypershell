@@ -5,8 +5,7 @@
 
 use crate::{
     execution::{
-        ExecutionBackend, ExecutionError, JobHandle, JobSpec, JobState, PythonJob, Runtime,
-        TerminationReason,
+        ExecutionError, JobHandle, JobSpec, JobState, PythonJob, Runtime, TerminationReason,
     },
     policy::{
         random_id, CompileContext, ExpansionEntry, JobRestrictions, PolicyCompiler,

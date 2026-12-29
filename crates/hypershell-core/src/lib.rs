@@ -7,3 +7,6 @@ mod credential;
 pub mod execution;
 pub mod policy;
 pub mod protocol;
+
+#[cfg(unix)]
+pub mod unix_capture;

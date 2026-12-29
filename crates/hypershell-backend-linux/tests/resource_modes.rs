@@ -3,7 +3,7 @@
 use hypershell_backend_linux::{capabilities, LinuxBackend};
 use hypershell_core::{
     backend::BackendRegistry,
-    execution::{ExecutionBackend, JobSpec, PythonJob, Runtime, TerminationReason},
+    execution::{JobSpec, PythonJob, Runtime, TerminationReason},
     policy::{CompileContext, PolicyCompiler},
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};

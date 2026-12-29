@@ -2,7 +2,6 @@
 
 #[path = "support/inherited.rs"]
 mod support;
-use hypershell_core::execution::ExecutionBackend;
 use std::{fs, process::Command};
 
 #[test]

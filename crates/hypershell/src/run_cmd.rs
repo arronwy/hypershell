@@ -20,7 +20,7 @@ use std::{
 use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context},
     backend::{BackendProbe, JobTerminal},
-    execution::{ExecutionBackend, ExecutionError, JobHandle, JobSpec, Runtime, TerminationReason},
+    execution::{ExecutionError, JobHandle, JobSpec, Runtime, TerminationReason},
 };
 
 use crate::{

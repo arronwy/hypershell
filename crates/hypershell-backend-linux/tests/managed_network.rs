@@ -3,10 +3,10 @@
 use hypershell_backend_linux::{capabilities, LinuxBackend};
 use hypershell_core::{
     backend::BackendRegistry,
-    execution::{JobSpec, Runtime, TerminationReason},
+    execution::{JobResult, JobSpec, Runtime, TerminationReason},
     policy::{
         CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
-        PolicyDeclaration,
+        PolicyDeclaration, PolicySnapshot,
     },
 };
 use serde_json::Value;
@@ -297,7 +297,7 @@ fn snapshot_with_profile(
     root: &Path,
     profile: &str,
     restrictions: Option<&JobRestrictions>,
-) -> Arc<hypershell_core::policy::PolicySnapshot> {
+) -> Arc<PolicySnapshot> {
     snapshot_with_agent_root(root, Path::new(""), profile, restrictions)
 }
 
@@ -306,7 +306,7 @@ fn snapshot_with_agent_root(
     agent_root: &Path,
     profile: &str,
     restrictions: Option<&JobRestrictions>,
-) -> Arc<hypershell_core::policy::PolicySnapshot> {
+) -> Arc<PolicySnapshot> {
     let workspace = root.join("work");
     let scratch = root.join("scratch");
     let context = CompileContext {
@@ -330,7 +330,7 @@ fn snapshot_with_agent_root(
     )
 }
 
-fn snapshot(root: &Path, port: u16) -> Arc<hypershell_core::policy::PolicySnapshot> {
+fn snapshot(root: &Path, port: u16) -> Arc<PolicySnapshot> {
     snapshot_with_profile(root, &managed_profile(port), None)
 }
 
@@ -619,16 +619,8 @@ fn managed_proxy_enforces_policy_for_agent_process_tree() {
     runtime.shutdown().unwrap();
 }
 
-#[test]
-fn managed_proxy_audits_request_aborted_during_job_timeout() {
-    let Some(runtime) = runtime() else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let target = HangingHttpTarget::start();
-    let snapshot = snapshot(&fixture.0, target.port);
-    let target_port = target.port.to_string();
-    let mut job = JobSpec::new(
+fn proxy_probe_job(snapshot: Arc<PolicySnapshot>, port: u16) -> JobSpec {
+    JobSpec::new(
         snapshot,
         [
             "/usr/bin/python3",
@@ -636,61 +628,17 @@ fn managed_proxy_audits_request_aborted_during_job_timeout() {
             "-S",
             "-c",
             PROBE,
-            target_port.as_str(),
+            &port.to_string(),
         ],
-    );
-    job.timeout = Some(Duration::from_secs(2));
-
-    let result = runtime.run(job).unwrap();
-    assert_eq!(result.reason, TerminationReason::Timeout);
-    assert_eq!(target.requests(), vec!["GET /public HTTP/1.1".to_string()]);
-
-    let audit = result.execution["network_proxy_audit"]
-        .as_array()
-        .expect("network_proxy_audit must be an array");
-    assert!(
-        audit.iter().any(|entry| {
-            entry["action"] == "deny"
-                && entry["reason"] == "request_aborted"
-                && entry["url_path"] == "/public"
-        }),
-        "missing aborted request audit: {audit:?}"
-    );
-    assert_eq!(
-        result.execution["network_proxy_audit_errors"],
-        serde_json::json!([])
-    );
-    runtime.shutdown().unwrap();
+    )
 }
 
-#[test]
-fn managed_proxy_mitmdump_audits_request_aborted_during_job_timeout() {
-    if std::env::var_os("HYPERSHELL_MITMDPUMP_BIN").is_none() {
-        eprintln!("SKIP reason=HYPERSHELL_MITMDPUMP_BIN not set");
-        return;
-    }
-    let Some(runtime) = runtime() else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let target = HangingHttpTarget::start();
-    let snapshot = snapshot_with_profile(
-        &fixture.0,
-        &managed_profile_with_mitmdump(target.port),
-        None,
-    );
-    let target_port = target.port.to_string();
-    let mut job = JobSpec::new(
-        snapshot,
-        [
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            PROBE,
-            target_port.as_str(),
-        ],
-    );
+fn assert_proxy_timeout(
+    runtime: &Runtime,
+    snapshot: Arc<PolicySnapshot>,
+    target: &HangingHttpTarget,
+) {
+    let mut job = proxy_probe_job(snapshot, target.port);
     job.timeout = Some(Duration::from_secs(2));
 
     let result = runtime.run(job).unwrap();
@@ -713,7 +661,54 @@ fn managed_proxy_mitmdump_audits_request_aborted_during_job_timeout() {
         serde_json::json!([]),
         "audit={audit:?}"
     );
+}
+
+#[test]
+fn managed_proxy_audits_request_aborted_during_job_timeout() {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let target = HangingHttpTarget::start();
+    let snapshot = snapshot(&fixture.0, target.port);
+    assert_proxy_timeout(&runtime, snapshot, &target);
     runtime.shutdown().unwrap();
+}
+
+#[test]
+fn managed_proxy_mitmdump_audits_request_aborted_during_job_timeout() {
+    if std::env::var_os("HYPERSHELL_MITMDPUMP_BIN").is_none() {
+        eprintln!("SKIP reason=HYPERSHELL_MITMDPUMP_BIN not set");
+        return;
+    }
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let target = HangingHttpTarget::start();
+    let snapshot = snapshot_with_profile(
+        &fixture.0,
+        &managed_profile_with_mitmdump(target.port),
+        None,
+    );
+    assert_proxy_timeout(&runtime, snapshot, &target);
+    runtime.shutdown().unwrap();
+}
+
+fn run_ca_probe(runtime: &Runtime, snapshot: Arc<PolicySnapshot>, port: u16) -> JobResult {
+    let result = runtime.run(proxy_probe_job(snapshot, port)).unwrap();
+    assert_eq!(
+        result.reason,
+        TerminationReason::Exited { code: 0 },
+        "exit_code={} stdout={} stderr={}",
+        result.exit_code,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    let observed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(observed["allow"], 200);
+    assert_ca_runtime(&observed, &result.enforcement.details);
+    result
 }
 
 #[test]
@@ -735,33 +730,10 @@ fn managed_proxy_ca_projection_does_not_depend_on_scratch_or_policy_grant() {
         &managed_profile_without_scratch(target.port),
         Some(&restrictions),
     );
-    let target_port = target.port.to_string();
 
     let mut policy_hash = None;
     for _ in 0..2 {
-        let job = JobSpec::new(
-            Arc::clone(&snapshot),
-            [
-                "/usr/bin/python3",
-                "-I",
-                "-S",
-                "-c",
-                PROBE,
-                target_port.as_str(),
-            ],
-        );
-        let result = runtime.run(job).unwrap();
-        assert_eq!(
-            result.reason,
-            TerminationReason::Exited { code: 0 },
-            "exit_code={} stdout={} stderr={}",
-            result.exit_code,
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr),
-        );
-        let observed: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(observed["allow"], 200);
-        assert_ca_runtime(&observed, &result.enforcement.details);
+        let result = run_ca_probe(&runtime, Arc::clone(&snapshot), target.port);
         if let Some(expected) = &policy_hash {
             assert_eq!(*expected, result.profile_hash);
         } else {
@@ -789,30 +761,7 @@ fn managed_proxy_ca_carveout_survives_writable_tmp_grant() {
         "read_write = [\"${WORKSPACE}\", \"/tmp\"]",
     );
     let snapshot = snapshot_with_profile(&fixture.0, &profile, None);
-    let target_port = target.port.to_string();
-    let job = JobSpec::new(
-        snapshot,
-        [
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            PROBE,
-            target_port.as_str(),
-        ],
-    );
-    let result = runtime.run(job).unwrap();
-    assert_eq!(
-        result.reason,
-        TerminationReason::Exited { code: 0 },
-        "exit_code={} stdout={} stderr={}",
-        result.exit_code,
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr),
-    );
-    let observed: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(observed["allow"], 200);
-    assert_ca_runtime(&observed, &result.enforcement.details);
+    run_ca_probe(&runtime, snapshot, target.port);
     runtime.shutdown().unwrap();
 }
 
@@ -826,29 +775,6 @@ fn managed_proxy_ca_carveout_survives_tmp_deny_without_parent_grant() {
     let profile = managed_profile_without_scratch(target.port)
         .replace("\ndeny = []\n", "\ndeny = [\"/tmp\"]\n");
     let snapshot = snapshot_with_profile(&fixture.0, &profile, None);
-    let target_port = target.port.to_string();
-    let job = JobSpec::new(
-        snapshot,
-        [
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            PROBE,
-            target_port.as_str(),
-        ],
-    );
-    let result = runtime.run(job).unwrap();
-    assert_eq!(
-        result.reason,
-        TerminationReason::Exited { code: 0 },
-        "exit_code={} stdout={} stderr={}",
-        result.exit_code,
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr),
-    );
-    let observed: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(observed["allow"], 200);
-    assert_ca_runtime(&observed, &result.enforcement.details);
+    run_ca_probe(&runtime, snapshot, target.port);
     runtime.shutdown().unwrap();
 }

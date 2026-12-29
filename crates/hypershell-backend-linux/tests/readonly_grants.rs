@@ -2,9 +2,8 @@
 
 #[path = "support/inherited.rs"]
 mod support;
-use hypershell_core::{
-    execution::ExecutionBackend,
-    policy::{JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration},
+use hypershell_core::policy::{
+    JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
 };
 use std::time::Duration;
 

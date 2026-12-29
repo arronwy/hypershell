@@ -1,12 +1,10 @@
-use crate::{
-    capture::{Readiness, drain, nonblocking},
-    seatbelt::LaunchPlan,
-};
+use crate::seatbelt::LaunchPlan;
 use hypershell_core::{
     backend::{
         CapturedStream, OutputStream, Stage, TaskControl, TaskOutcome, TaskSignal, TaskStop,
     },
     execution::{ExecutionError, TerminationReason},
+    unix_capture::{Readiness, drain, nonblocking},
 };
 use serde_json::json;
 use std::{

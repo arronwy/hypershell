@@ -1,7 +1,6 @@
 //! Native macOS Seatbelt installation and process-group lifecycle.
 #![cfg(target_os = "macos")]
 
-mod capture;
 mod compiled;
 mod input;
 mod launcher;

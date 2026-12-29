@@ -7,7 +7,7 @@ use hypershell_backend_linux::{
 };
 use hypershell_core::{
     backend::{Backend, BackendRegistry, ControlSupport, EXPANSION_CONTROL},
-    execution::{ExecutionBackend, JobSpec, Runtime},
+    execution::{JobSpec, Runtime},
     policy::{
         CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
         PolicyDeclaration,

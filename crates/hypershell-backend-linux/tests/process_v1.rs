@@ -2,14 +2,13 @@
 
 use hypershell_backend_linux::{
     capabilities::{self, NetMode, ProbeReport},
-    enforcement::{
-        LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
-    },
+    enforcement::{LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage},
 };
 use hypershell_core::policy::{
     CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
     PolicySnapshot,
 };
+use hypershell_core::{backend::TaskControl, execution::DEFAULT_MAX_OUTPUT_BYTES};
 use std::{
     fs,
     io::{Read, Write},
@@ -181,7 +180,11 @@ os.rename('ordinary', 'output')
         serde_json::json!([fixture.work("project/.ssh")])
     );
     assert_eq!(evidence["warnings"], serde_json::json!([]));
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(4)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)
@@ -260,7 +263,11 @@ if expanded:
         let plan = LaunchPlan::prepare(snapshot, LaunchSpec::new(argv))
             .and_then(|plan| plan.compile_enforcement(&probe))
             .unwrap();
-        let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+        let control = Arc::new(TaskControl::new(
+            Some(Duration::from_secs(4)),
+            DEFAULT_MAX_OUTPUT_BYTES as usize,
+            false,
+        ));
         let outcome = Launcher::new()
             .unwrap()
             .execute_controlled(plan, control)
@@ -324,7 +331,11 @@ fn explicit_upgrade_of_a_narrowed_readonly_child_is_writable() {
     let plan = LaunchPlan::prepare(snapshot, LaunchSpec::new(argv))
         .and_then(|plan| plan.compile_enforcement(&probe))
         .unwrap();
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(4)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)
@@ -425,7 +436,11 @@ assert not Path('/sbin').exists(), 'an undeclared top-level alias was installed'
         .filesystem_read_only_if_exists
         .skipped_missing
         .contains(&missing.display().to_string()));
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(4)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)
@@ -892,7 +907,11 @@ exec /usr/bin/bash "$@"
     let launcher = Launcher::new().unwrap();
     let result = thread::scope(|scope| {
         let executing = scope.spawn(|| {
-            let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(8)), None));
+            let control = Arc::new(TaskControl::new(
+                Some(Duration::from_secs(8)),
+                DEFAULT_MAX_OUTPUT_BYTES as usize,
+                false,
+            ));
             launcher.execute_controlled(plan, control).unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1157,7 +1176,11 @@ Path('readonly/output/result').write_bytes(b'exception')
     let Some(plan) = root_test_plan(snapshot, launch, &probe) else {
         return;
     };
-    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None));
+    let control = Arc::new(TaskControl::new(
+        Some(Duration::from_secs(5)),
+        DEFAULT_MAX_OUTPUT_BYTES as usize,
+        false,
+    ));
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(plan, control)

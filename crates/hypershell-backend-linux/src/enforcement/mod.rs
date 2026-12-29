@@ -3,11 +3,9 @@
 //! Execution requires namespace/seccomp compilation, with optional Landlock. Unsupported
 //! policy features fail closed until their work packages are implemented.
 
-mod capture;
 mod cgroup;
 mod child;
 mod command;
-mod control;
 pub(crate) mod denial_audit;
 mod input;
 pub use command::LaunchSpec;
@@ -25,7 +23,6 @@ mod supervisor;
 mod terminal;
 
 pub use cgroup::{CgroupEvents, CgroupResourceLimits};
-pub use control::{LaunchControl, LaunchStopReason, DEFAULT_MAX_OUTPUT_BYTES};
 pub use launcher::Launcher;
 pub use plan::{
     CgroupTarget, DirectoryGrantReport, FilesystemAliasReport, KernelEnforcementReport,

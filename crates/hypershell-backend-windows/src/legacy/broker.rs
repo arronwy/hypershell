@@ -843,7 +843,7 @@ denylist = [['C:\fixture\payload.exe', "alias"], ['D:\tools\payload.exe', "targe
         use crate::legacy::backend::WindowsLegacyBackend;
         use hypershell_core::{
             backend::{Backend, BackendDescriptor, BackendProbe, BackendRegistry, PreparedTask},
-            execution::{ExecutionBackend, ExecutionError, Runtime},
+            execution::{ExecutionError, Runtime},
         };
         use std::sync::Arc;
 
