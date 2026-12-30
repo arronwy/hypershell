@@ -352,17 +352,20 @@ fn refresh_exit(line: &[u8], (rotations, pruned): (u64, u64)) -> io::Result<Opti
     let Ok(mut row) = serde_json::from_slice::<Value>(line) else {
         return Ok(None);
     };
-    if row["module"] != "sandbox" || row["event"] != "SandboxExited" {
+    if row["component"] != "sandbox" || row["event_type"] != "SandboxExited" {
         return Ok(None);
     }
-    let Some(status) = row.pointer_mut("/audit_detail/seccomp_notify") else {
+    let Some(status) = row.pointer_mut("/payload/audit_detail/seccomp_notify") else {
         return Ok(None);
     };
     status["rotations"] = rotations.into();
     status["pruned_bytes"] = pruned.into();
     let mut bytes = Vec::new();
     if !hypershell_core::audit::encode_line(&mut bytes, &row, false, MAX_RECORD_BYTES)? {
-        row.as_object_mut().unwrap().remove("audit_detail");
+        row["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_detail");
         if !hypershell_core::audit::encode_line(&mut bytes, &row, false, MAX_RECORD_BYTES)? {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -511,16 +514,17 @@ impl Segment {
             || !serde_json::from_slice::<Value>(&first).is_ok_and(|v| {
                 v["schema"] == 1
                     && v["sequence"].as_u64().is_some_and(|n| n > 0)
-                    && v["hypershell_pid"].as_u64().is_some_and(|p| p > 0)
+                    && v["pid"].as_u64().is_some_and(|p| p > 0)
                     && v["timestamp_ms"].is_u64()
-                    && v["event"].as_str().is_some_and(|s| !s.is_empty())
-                    && matches!(v["type"].as_str(), Some("audit" | "alert"))
-                    && match v["module"].as_str() {
+                    && v["event_type"].as_str().is_some_and(|s| !s.is_empty())
+                    && matches!(v["record_type"].as_str(), Some("audit" | "alert"))
+                    && v["payload"].is_object()
+                    && match v["component"].as_str() {
                         Some("sandbox") => {
-                            v["type"] == "audit"
+                            v["record_type"] == "audit"
                                 && matches!(v["category"].as_str(), Some("base" | "diagnostic"))
                         }
-                        Some("gateway" | "credential") => v["data"].is_object(),
+                        Some("gateway" | "credential") => true,
                         _ => false,
                     }
             })
@@ -825,7 +829,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     struct Temp(PathBuf);
     impl Temp {
@@ -859,10 +863,54 @@ mod tests {
     }
 
     fn padded_line(i: u64, size: u64) -> Vec<u8> {
-        let mut bytes=format!(r#"{{"schema":1,"module":"sandbox","type":"audit","category":"base","event":"PolicyApplied","hypershell_pid":1,"timestamp_ms":1,"sequence":{i}}}"#).into_bytes();
+        let mut bytes=format!(r#"{{"schema":1,"component":"sandbox","record_type":"audit","category":"base","event_type":"PolicyApplied","payload":{{}},"pid":1,"timestamp_ms":1,"sequence":{i}}}"#).into_bytes();
         bytes.resize(size as usize - 1, b' ');
         bytes.push(b'\n');
         bytes
+    }
+
+    #[test]
+    fn retired_volumes_must_have_a_recognizable_first_record() {
+        let temp = Temp::new();
+        let path = temp.target(1, true).path;
+        let stats = Stats::default();
+        let remove = |record: Value| {
+            fs::write(&path, format!("{record}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            Segment {
+                path: path.clone(),
+                meta,
+            }
+            .remove(&stats)
+            .unwrap()
+        };
+        let mut row: Value = serde_json::from_slice(&line(1)).unwrap();
+        for (component, category) in [
+            ("sandbox", "base"),
+            ("sandbox", "diagnostic"),
+            ("gateway", ""),
+            ("credential", ""),
+        ] {
+            row["component"] = component.into();
+            if component == "sandbox" {
+                row["category"] = category.into();
+            } else {
+                row.as_object_mut().unwrap().remove("category");
+                row["record_type"] = "alert".into();
+            }
+            assert!(remove(row.clone()) > 0);
+        }
+        row["payload"] = Value::Null;
+        assert_eq!(remove(row), 0);
+        assert_eq!(
+            remove(
+                json!({"schema":1,"module":"sandbox","type":"audit","category":"base",
+            "event":"PolicyApplied","hypershell_pid":1,"timestamp_ms":1,"sequence":1})
+            ),
+            0
+        );
+        assert!(path.exists());
     }
 
     #[test]
@@ -1264,8 +1312,6 @@ mod tests {
 
     #[test]
     fn private_file_checks_apply_to_rotation_and_managed_recovery() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = Temp::new();
         let dest = temp.target(1, true);
         let file = storage::create_private_file(&dest.path).unwrap();
@@ -1422,17 +1468,18 @@ mod tests {
             .set(Instant::now() + Duration::from_secs(1))
             .unwrap();
         let mut exit: Value = serde_json::from_slice(&line(4)).unwrap();
-        exit["event"] = "SandboxExited".into();
-        exit["exit_code"] = 17.into();
-        exit["audit_detail"] = json!({"seccomp_notify":{"rotations":2,"pruned_bytes":0,"sent":8}});
+        exit["event_type"] = "SandboxExited".into();
+        exit["payload"]["exit_code"] = 17.into();
+        exit["payload"]["audit_detail"] =
+            json!({"seccomp_notify":{"rotations":2,"pruned_bytes":0,"sent":8}});
         writer
             .write_line(4, format!("{exit}\n").as_bytes())
             .unwrap();
         let bytes = fs::read(&dest.path).unwrap();
         assert_eq!(bytes.len() as u64, writer.bytes);
         assert!(bytes.ends_with(b"\n"));
-        exit["audit_detail"]["seccomp_notify"]["rotations"] = 3.into();
-        exit["audit_detail"]["seccomp_notify"]["pruned_bytes"] = 4096.into();
+        exit["payload"]["audit_detail"]["seccomp_notify"]["rotations"] = 3.into();
+        exit["payload"]["audit_detail"]["seccomp_notify"]["pruned_bytes"] = 4096.into();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), exit);
     }
 

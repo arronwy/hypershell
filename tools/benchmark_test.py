@@ -202,27 +202,51 @@ class Sampling(unittest.TestCase):
 
 class CommandAndReport(unittest.TestCase):
     def test_guard_audit_requires_real_installed_and_reaped_lifecycle(self):
-        common = dict(schema=1, hypershell_pid=123, module="sandbox", type="audit", scope="run", profile="python-code", job_id=1,
-                      generation=1, profile_hash="a" * 64)
-        records = [dict(common, sequence=1, event="ProbeResult", probe=dict(abi=4, landlock_ok=True,
-                    nnp_ok=True, seccomp_ok=True, cgroup_writable=True)),
-                   dict(common, sequence=2, event="PolicyApplied", policy_compiled=True,
-                        execution_policy_compiled=True, error=None,
-                        assessment=dict(status="Ready", degradations=[], blockers=[])),
-                   dict(common, sequence=3, event="SandboxStarted", pid=124, enforcement_installed=True),
-                   dict(common, sequence=4, event="SandboxExited", pid=124, reaped=True, exit_code=0,
-                        reason=dict(kind="exited", code=0))]
+        def record(seq, event, **details):
+            payload = dict(profile="python-code", generation=1, document_hash="a" * 64,
+                           policy_hash="b" * 64, **details)
+            return dict(schema=1, sequence=seq, component="sandbox", record_type="audit",
+                        category="base", scope="run", job_id=1, pid=123, timestamp_ms=42,
+                        event_type=event, payload=payload)
+
+        records = [record(1, "ProbeResult", probe=dict(blockers=[], details=dict(abi=4, landlock_ok=True,
+                          nnp_ok=True, seccomp_ok=True, cgroup_writable=True))),
+                   record(2, "PolicyApplied", policy_compiled=True, execution_policy_compiled=True, error=None,
+                          preparation=dict(details=dict(enforced_abi=3, assessment=dict(
+                              status="Ready", degradations=[], blockers=[])))),
+                   record(3, "SandboxStarted", pid=124, enforcement_installed=True),
+                   record(4, "SandboxExited", pid=124, reaped=True, exit_code=0, reason=dict(kind="exited", code=0))]
         encode = lambda rows: ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
         self.assertEqual(bench.guard_audit(encode(records), 123), records)
-        for index, change in ((0, dict(hypershell_pid=125)), (1, dict(error="failed")),
-                              (2, dict(enforcement_installed=False)), (3, dict(reaped=False)),
-                              (3, dict(job_id=99)), (3, dict(sequence=7))):
-            changed = [dict(row) for row in records]
-            changed[index].update(change)
-            with self.subTest(change=change), self.assertRaises(bench.BenchmarkError):
+        with bench.trusted_configuration() as work, patch.object(bench.subprocess, "Popen") as start:
+            state = Path(bench.os.environ["XDG_STATE_HOME"])
+            self.assertNotIn(work, state.parents)
+            runtime = start.return_value
+            runtime.pid, runtime.returncode = 123, 0
+            runtime.communicate.return_value = (b"", b"")
+            with self.assertRaises(bench.BenchmarkError):
+                bench.subprocess_sample([], audit={})
+            path = state / "hypershell/logs/run-123-1/hypershell_log.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(encode(records))
+            audit = {}
+            bench.subprocess_sample([], audit=audit)
+            self.assertEqual(audit["first_run_records"], records)
+        for index, field, value in ((0, "pid", 125), (1, "payload.error", "failed"),
+                                    (0, "payload.probe", {"blockers": [], "details": {"abi": None}}),
+                                    (1, "payload.preparation", {"details": {"enforced_abi": 3}}),
+                                    (2, "payload.enforcement_installed", False), (3, "payload.reaped", False),
+                                    (3, "payload.pid", 123), (3, "payload.policy_hash", "other"),
+                                    (3, "job_id", 99), (3, "sequence", 7)):
+            changed = json.loads(json.dumps(records))
+            if field.startswith("payload."):
+                changed[index]["payload"][field.split(".")[1]] = value
+            else:
+                changed[index][field] = value
+            with self.subTest(field=field), self.assertRaises(bench.BenchmarkError):
                 bench.guard_audit(encode(changed), 123)
 
-    def test_guard_non_json_stderr_and_incomplete_audit_fail(self):
+    def test_guard_non_json_and_incomplete_audit_fail(self):
         for value in (b"", b"warning: not audit\n", b"{}\n", b"\xff"):
             with self.subTest(value=value), self.assertRaises(bench.BenchmarkError):
                 bench.guard_audit(value, 123)

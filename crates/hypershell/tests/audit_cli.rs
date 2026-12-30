@@ -216,7 +216,7 @@ fn code(output: &Output, expected: i32) {
 fn named<'a>(events: &'a [Value], name: &str) -> &'a Value {
     let matches: Vec<_> = events
         .iter()
-        .filter(|event| event["event"] == name)
+        .filter(|event| event["event_type"] == name)
         .collect();
     assert_eq!(matches.len(), 1, "expected one {name}: {events:#?}");
     matches[0]
@@ -224,25 +224,40 @@ fn named<'a>(events: &'a [Value], name: &str) -> &'a Value {
 
 fn absent(events: &[Value], name: &str) {
     assert!(
-        events.iter().all(|event| event["event"] != name),
+        events.iter().all(|event| event["event_type"] != name),
         "unexpected {name}: {events:#?}"
     );
 }
 
 fn envelope(events: &[Value], scope: &str) {
     assert!(!events.is_empty());
-    let hypershell_pid = events[0]["hypershell_pid"].as_u64().expect("runtime PID");
+    let hypershell_pid = events[0]["pid"].as_u64().expect("runtime PID");
     assert!(hypershell_pid > 0);
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event["schema"], 1);
         assert_eq!(event["sequence"], (index + 1) as u64);
-        assert_eq!(event["module"], "sandbox");
-        assert_eq!(event["type"], "audit");
-        assert!(event.get("runtime_pid").is_none());
+        assert_eq!(event["component"], "sandbox");
+        assert_eq!(event["record_type"], "audit");
+        assert!(event["payload"].is_object());
+        assert!(event.get("job_id").is_some());
+        assert!(event.get("event_type").is_some_and(Value::is_string));
+        for key in [
+            "module",
+            "type",
+            "event",
+            "runtime_pid",
+            "hypershell_pid",
+            "hostname",
+            "data",
+            "source",
+            "policy_hash",
+        ] {
+            assert!(event.get(key).is_none(), "unexpected top-level {key}");
+        }
         assert_eq!(event["scope"], scope);
         assert_eq!(
             event["category"],
-            if event["source"] == "syscall-denials" {
+            if event["payload"]["source"] == "syscall-denials" {
                 "diagnostic"
             } else {
                 "base"
@@ -252,7 +267,7 @@ fn envelope(events: &[Value], scope: &str) {
             .as_u64()
             .expect("wall-clock milliseconds");
         assert!(current > 0);
-        assert_eq!(event["hypershell_pid"], hypershell_pid);
+        assert_eq!(event["pid"], hypershell_pid);
     }
 }
 
@@ -266,16 +281,28 @@ fn launch_evidence(events: &[Value]) {
     assert!(sequence(policy) < sequence(started));
     assert!(sequence(started) < sequence(exited));
     for event in [policy, started, exited] {
-        assert!(event["generation"].as_u64().is_some_and(|value| value >= 1));
-        assert_eq!(event["generation"], policy["generation"]);
-        assert!(event["policy_hash"]
+        assert!(event["payload"]["generation"]
+            .as_u64()
+            .is_some_and(|value| value >= 1));
+        assert_eq!(
+            event["payload"]["generation"],
+            policy["payload"]["generation"]
+        );
+        assert!(event["payload"]["policy_hash"]
             .as_str()
             .is_some_and(|value| !value.is_empty()));
-        assert_eq!(event["policy_hash"], policy["policy_hash"]);
+        assert_eq!(
+            event["payload"]["policy_hash"],
+            policy["payload"]["policy_hash"]
+        );
     }
     assert!(!started["job_id"].is_null());
     assert_eq!(started["job_id"], exited["job_id"]);
-    assert!(started["pid"].as_u64().is_some_and(|value| value > 0));
+    assert!(started["payload"]["pid"]
+        .as_u64()
+        .is_some_and(|value| value > 0));
+    assert_ne!(started["payload"]["pid"], started["pid"]);
+    assert_eq!(started["payload"]["pid"], exited["payload"]["pid"]);
 }
 
 const HANDLED_DENIAL: &str = r#"
@@ -300,14 +327,14 @@ fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
     launch_evidence(&events);
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     for event in &events {
-        assert_eq!(event["hostname"], hostname.trim_end());
+        assert_eq!(event["host_name"], hostname.trim_end());
         assert_eq!(
-            event.get("system").is_some(),
-            event["event"] == "ProbeResult"
+            event["payload"].get("system").is_some(),
+            event["event_type"] == "ProbeResult"
         );
     }
     let exit = named(&events, "SandboxExited");
-    assert_eq!(exit["exit_code"], 0);
+    assert_eq!(exit["payload"]["exit_code"], 0);
     fixture.cleaned();
     exit.clone()
 }
@@ -322,8 +349,8 @@ fn denial_audit_keeps_policy_evidence_without_creating_an_empty_log() {
     code(&bounded_output(command), 0);
     let events = fixture.events();
     let policy = named(&events, "PolicyApplied");
-    let report = &policy["preparation"]["details"];
-    let detail = &policy["audit_detail"];
+    let report = &policy["payload"]["preparation"]["details"];
+    let detail = &policy["payload"]["audit_detail"];
     let summary = &detail["filesystem"];
     assert_eq!(detail["decision"], "prepared");
     assert_eq!(summary["isolation"], report["filesystem_isolation"]);
@@ -343,7 +370,7 @@ fn denial_audit_keeps_policy_evidence_without_creating_an_empty_log() {
         assert!(summary.get(key).is_none(), "{key}");
     }
     assert!(detail.get("session").is_none());
-    let stats = &named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"];
+    let stats = &named(&events, "SandboxExited")["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["active"], true);
     assert_eq!(stats["sent"], 0);
     assert!(stats["error"].is_null());
@@ -367,7 +394,7 @@ fn audit_policy_matrix() {
             fs::write(&fixture.profile, profile.to_string()).unwrap();
             if enabled {
                 let exit = run_denial(&fixture, &[]);
-                let stats = &exit["audit_detail"]["seccomp_notify"];
+                let stats = &exit["payload"]["audit_detail"]["seccomp_notify"];
                 assert_eq!(stats["requested"], true);
                 assert_eq!(stats["active"], denied);
                 if !denied {
@@ -385,7 +412,7 @@ fn audit_policy_matrix() {
                     fixture
                         .events()
                         .iter()
-                        .any(|r| r["event"] == "SyscallDenied"),
+                        .any(|r| r["event_type"] == "SyscallDenied"),
                     denied
                 );
             }
@@ -416,10 +443,10 @@ fn audit_preserves_existing_events() {
         let events = fixture.events();
         launch_evidence(&events);
         assert_eq!(
-            named(&events, "PolicyApplied")["audit_detail"]["decision"],
+            named(&events, "PolicyApplied")["payload"]["audit_detail"]["decision"],
             "prepared"
         );
-        assert_eq!(named(&events, "SandboxExited")["exit_code"], 7);
+        assert_eq!(named(&events, "SandboxExited")["payload"]["exit_code"], 7);
         fs::remove_file(&fixture.audit).unwrap();
         profile["audit"][flag] = toml_edit::value(old);
     }
@@ -431,7 +458,7 @@ fn denial_audit_correlates_a_handled_rejection_with_the_job() {
         return;
     };
     let exit = run_denial(&fixture, &[]);
-    let stats = &exit["audit_detail"]["seccomp_notify"];
+    let stats = &exit["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["requested"], true);
     assert_eq!(stats["active"], true, "{stats}");
     assert_eq!(stats["sent"], 1);
@@ -445,12 +472,16 @@ fn denial_audit_correlates_a_handled_rejection_with_the_job() {
     );
     let records = fixture.events();
     let decision = named(&records, "SyscallDenied");
-    assert_eq!(decision["source"], "syscall-denials");
+    assert_eq!(decision["payload"]["source"], "syscall-denials");
     assert!(decision["sequence"].as_u64().unwrap() < exit["sequence"].as_u64().unwrap());
-    for key in ["hypershell_pid", "job_id", "policy_hash"] {
+    for key in ["pid", "job_id"] {
         assert_eq!(decision[key], exit[key], "{key}");
     }
-    let data = &decision["data"];
+    let data = &decision["payload"];
+    assert_eq!(data["policy_hash"], exit["payload"]["policy_hash"]);
+    // HANDLED_DENIAL runs on Python's main thread, possibly below a PID namespace supervisor.
+    assert_eq!(data["pid"], data["tid"]);
+    assert_ne!(data["pid"], decision["pid"]);
     assert!(data["tid"].as_u64().is_some_and(|tid| tid > 0));
     assert_eq!(data["mechanism"], "seccomp");
     assert_eq!(data["syscall"], "setpgid");
@@ -496,8 +527,8 @@ with subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE) as 
     let data = |name: &str| {
         &records
             .iter()
-            .find(|r| r["data"]["syscall"] == name)
-            .unwrap()["data"]
+            .find(|r| r["payload"]["syscall"] == name)
+            .unwrap()["payload"]
     };
     let target = data("setpgid");
     assert_eq!(target["target"]["pid"], child);
@@ -572,15 +603,15 @@ fn check_denials(events: &[Value], rule: &str, expected: BTreeMap<(&str, i64), u
     let mut counts = BTreeMap::new();
     let mut first = BTreeMap::new();
     let exit = named(events, "SandboxExited");
-    let stats = &exit["audit_detail"]["seccomp_notify"];
+    let stats = &exit["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["active"], true);
     assert_eq!(stats["cancelled"], 0);
     assert_eq!(stats["sent"], expected.values().sum::<u64>());
     assert_eq!(stats["written"], stats["sent"]);
     for row in events.iter().filter(|e| e["category"] == "diagnostic") {
         assert_eq!(row["job_id"], exit["job_id"]);
-        assert_eq!(row["policy_hash"], exit["policy_hash"]);
-        let d = &row["data"];
+        let d = &row["payload"];
+        assert_eq!(d["policy_hash"], exit["payload"]["policy_hash"]);
         assert_eq!(d["rule"], rule);
         assert_eq!(d["reply_status"], "sent");
         assert_eq!(d["errno"], libc::EPERM);
@@ -606,11 +637,11 @@ fn check_denials(events: &[Value], rule: &str, expected: BTreeMap<(&str, i64), u
         let start = d["first_ms"].as_u64().unwrap();
         let n = d["count"].as_u64().unwrap();
         if d["summary"] == true {
-            assert_eq!(row["event"], "SyscallDeniedSummary");
+            assert_eq!(row["event_type"], "SyscallDeniedSummary");
             assert_eq!(first.remove(&key), Some(start));
             assert!(n > 0);
         } else {
-            assert_eq!(row["event"], "SyscallDenied");
+            assert_eq!(row["event_type"], "SyscallDenied");
             assert_eq!(n, 1);
             first.insert(key, start);
         }
@@ -688,7 +719,8 @@ else:
     code(&bounded_output(command), 0);
     let events = fixture.events();
     assert_eq!(
-        named(&events, "PolicyApplied")["preparation"]["details"]["process_cleanup"]["scope"],
+        named(&events, "PolicyApplied")["payload"]["preparation"]["details"]["process_cleanup"]
+            ["scope"],
         "task-subreaper"
     );
     check_denials(&events, "async_signal_owner", BTreeMap::new());
@@ -741,9 +773,11 @@ sys.exit(17)
     command.arg("--no-seccomp-notify");
     run(command);
     let events = disabled.events();
-    assert!(!events.iter().any(|r| r["source"] == "syscall-denials"));
+    assert!(!events
+        .iter()
+        .any(|r| r["payload"]["source"] == "syscall-denials"));
     assert_eq!(
-        named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"]["active"],
+        named(&events, "SandboxExited")["payload"]["audit_detail"]["seccomp_notify"]["active"],
         false
     );
     disabled.cleaned();
@@ -826,7 +860,7 @@ finally:
     command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
     code(&bounded_output(command), 0);
     let events = fixture.events();
-    let stats = &named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"];
+    let stats = &named(&events, "SandboxExited")["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["active"], true, "{stats}");
     // A restarted syscall can produce more than one notification.
     assert!(stats["sent"].as_u64().unwrap() >= 256, "{stats}");
@@ -841,7 +875,7 @@ fn denial_audit_opt_out_keeps_kernel_denial_and_main_audit() {
         return;
     };
     let exit = run_denial(&fixture, &["--no-seccomp-notify"]);
-    let stats = &exit["audit_detail"]["seccomp_notify"];
+    let stats = &exit["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["requested"], false);
     assert_eq!(stats["active"], false);
     assert!(stats["error"].is_null());
@@ -857,7 +891,7 @@ fn denial_audit_leaves_legacy_file_untouched() {
     let path = fixture.root.join("diagnostics.jsonl");
     fs::write(&path, b"previous run\n").unwrap();
     let exit = run_denial(&fixture, &[]);
-    let stats = &exit["audit_detail"]["seccomp_notify"];
+    let stats = &exit["payload"]["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["active"], true, "{stats}");
     assert_eq!(stats["sent"], 1);
     assert_eq!(stats["written"], 1);
@@ -882,7 +916,7 @@ fn fast_success_has_ordered_correlated_audit_without_payload_or_secrets() {
     assert_eq!(output.stderr, b"payload-err");
     let events = fixture.events();
     launch_evidence(&events);
-    assert_eq!(named(&events, "SandboxExited")["exit_code"], 0);
+    assert_eq!(named(&events, "SandboxExited")["payload"]["exit_code"], 0);
     let text = fs::read_to_string(&fixture.audit).unwrap();
     for secret in [
         "payload-out",
@@ -921,7 +955,7 @@ fn audit_file_appends_instead_of_truncating_previous_invocations() {
     assert!(both.starts_with(&first));
     let later = parse(&both[first.len()..]);
     launch_evidence(&later);
-    assert_eq!(named(&later, "SandboxExited")["exit_code"], 1);
+    assert_eq!(named(&later, "SandboxExited")["payload"]["exit_code"], 1);
     fixture.cleaned();
 }
 
@@ -1019,12 +1053,12 @@ fn many_prior_runs_preserve_short_task_events() {
                 assert_eq!(
                     events
                         .iter()
-                        .filter(|e| e["event"] == "SyscallDenied")
+                        .filter(|e| e["event_type"] == "SyscallDenied")
                         .count(),
                     denials
                 );
             }
-            assert_eq!(named(&events, "SandboxExited")["exit_code"], 0);
+            assert_eq!(named(&events, "SandboxExited")["payload"]["exit_code"], 0);
         }
     };
     // 6144 closed logs exhaust the live 16 KiB estimate, but 14 KiB
@@ -1151,7 +1185,7 @@ fn group_writable_state_reports_unified_fallback() {
         .collect();
     launch_evidence(&records);
     assert_eq!(
-        named(&records, "SyscallDenied")["data"]["syscall"],
+        named(&records, "SyscallDenied")["payload"]["syscall"],
         "setpgid"
     );
     let summary = format!(
@@ -1231,11 +1265,11 @@ fn probe_identifies_the_supervisor_without_environment_overrides() {
     let events = fixture.events();
     let row = named(&events, "ProbeResult");
     let kernel = |file: &str| fs::read_to_string(format!("/proc/sys/kernel/{file}")).unwrap();
-    assert_eq!(row["hostname"], kernel("hostname").trim_end());
+    assert_eq!(row["host_name"], kernel("hostname").trim_end());
     for key in ["pod_uid", "pod_name", "pod_namespace", "pod_id"] {
         assert!(row.get(key).is_none());
     }
-    let system = &row["system"];
+    let system = &row["payload"]["system"];
     assert_eq!(system["os"], "linux");
     assert_eq!(system["kernel_release"], kernel("osrelease").trim_end());
     assert_eq!(system["architecture"], std::env::consts::ARCH);
@@ -1302,8 +1336,8 @@ fn check_records_compilation_without_claiming_enforcement_or_execution() {
     let events = fixture.events();
     envelope(&events, "policy_check");
     let policy = named(&events, "PolicyApplied");
-    assert_eq!(policy["enforcement_installed"], false);
-    assert_eq!(policy["workload_executed"], false);
+    assert_eq!(policy["payload"]["enforcement_installed"], false);
+    assert_eq!(policy["payload"]["workload_executed"], false);
     absent(&events, "SandboxStarted");
     absent(&events, "SandboxExited");
     assert!(!scratch.exists());
@@ -1334,8 +1368,8 @@ fn check_preparation_failure_still_audits_the_logical_snapshot() {
     let events = fixture.events();
     envelope(&events, "policy_check");
     let policy = named(&events, "PolicyApplied");
-    assert_eq!(policy["enforcement_installed"], false);
-    assert_eq!(policy["workload_executed"], false);
+    assert_eq!(policy["payload"]["enforcement_installed"], false);
+    assert_eq!(policy["payload"]["workload_executed"], false);
     absent(&events, "SandboxStarted");
     absent(&events, "SandboxExited");
     absent(&events, "DegradeUsed");
@@ -1356,7 +1390,7 @@ fn unavailable_executable_is_never_audited_as_started() {
     envelope(&events, "run");
     named(&events, "PolicyApplied");
     absent(&events, "SandboxStarted");
-    assert_eq!(named(&events, "SandboxExited")["exit_code"], 127);
+    assert_eq!(named(&events, "SandboxExited")["payload"]["exit_code"], 127);
     fixture.cleaned();
 }
 
@@ -1380,7 +1414,7 @@ fn timeout_and_output_budget_emit_real_resource_limit_evidence() {
         let events = fixture.events();
         launch_evidence(&events);
         let limit = named(&events, "ResourceLimit");
-        assert_eq!(limit["resource"], resource);
+        assert_eq!(limit["payload"]["resource"], resource);
         assert_eq!(limit["job_id"], named(&events, "SandboxStarted")["job_id"]);
         assert!(limit["sequence"].as_u64() < named(&events, "SandboxExited")["sequence"].as_u64());
         fixture.cleaned();
@@ -1404,8 +1438,8 @@ fn disabled_stream_limits_do_not_override_audit_output_budget() {
         if let Some(expected_limit) = expected_limit {
             code(&output, 125);
             let limit = named(&events, "ResourceLimit");
-            assert_eq!(limit["resource"], "output");
-            assert_eq!(limit["limit"], expected_limit);
+            assert_eq!(limit["payload"]["resource"], "output");
+            assert_eq!(limit["payload"]["limit"], expected_limit);
             let started = named(&events, "SandboxStarted");
             assert_eq!(limit["job_id"], started["job_id"]);
             assert!(started["sequence"].as_u64() < limit["sequence"].as_u64());
@@ -1771,7 +1805,7 @@ fn check_signals_interrupt_a_full_stdout_pipe_without_changing_shared_flags() {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if fs::read_to_string(&fixture.audit)
-                .is_ok_and(|text| text.contains("\"event\":\"PolicyApplied\""))
+                .is_ok_and(|text| text.contains("\"event_type\":\"PolicyApplied\""))
             {
                 assert!(
                     !scratch.exists(),

@@ -287,7 +287,7 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
         args[2:2] = ["--audit-log", str(audit_path)]
         cli = subprocess.run(args, env=self.cli_env(), capture_output=True, timeout=5, check=True)
         audit = [json.loads(line) for line in audit_path.read_text().splitlines()]
-        applied = next(item for item in audit if item["event"] == "PolicyApplied")
+        applied = next(item for item in audit if item["event_type"] == "PolicyApplied")["payload"]
         policy = self.register(client, source=source)
         started = self.start(client, policy, command)
         result = self.done(client, started)

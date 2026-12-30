@@ -264,49 +264,56 @@ def owned_cgroups(root, runtime_pids):
     return sorted(str(path) for pid in runtime_pids for path in root.glob(f"hypershell.{pid}.*"))
 
 
-def guard_audit(stderr, runtime_pid):
-    """Validate actual default CLI audit evidence without claiming absent fields."""
+def guard_audit(raw, runtime_pid):
+    """Validate CLI audit evidence without claiming absent fields."""
     try:
-        records = [json.loads(line) for line in stderr.decode("utf-8", "strict").splitlines()]
+        records = [json.loads(line) for line in raw.decode("utf-8", "strict").splitlines()]
     except (UnicodeError, ValueError) as error:
-        raise BenchmarkError("Guard stderr is not valid audit JSONL") from error
+        raise BenchmarkError("Guard output is not valid audit JSONL") from error
     require(4 <= len(records) <= 16 and all(isinstance(row, dict) for row in records),
             "Guard audit record count/type is invalid")
     mandatory = ("ProbeResult", "PolicyApplied", "SandboxStarted", "SandboxExited")
     allowed = set(mandatory) | {"ResidualRisks"}
     for sequence, row in enumerate(records, 1):
-        require(row.get("schema") == 1 and row.get("hypershell_pid") == runtime_pid
-                and row.get("module") == "sandbox" and row.get("type") == "audit"
+        require(row.get("schema") == 1 and row.get("pid") == runtime_pid
+                and row.get("component") == "sandbox" and row.get("record_type") == "audit"
                 and row.get("sequence") == sequence and row.get("scope") == "run"
-                and row.get("profile") == "python-code" and row.get("event") in allowed,
+                and row.get("category") == "base" and isinstance(row.get("payload"), dict)
+                and row["payload"].get("profile") == "python-code" and row.get("event_type") in allowed,
                 "Guard audit identity/sequence/event mismatch")
     selected = {}
     for event in mandatory:
-        found = [row for row in records if row["event"] == event]
+        found = [row for row in records if row["event_type"] == event]
         require(len(found) == 1, f"Guard audit must contain one {event}")
-        selected[event] = found[0]
-    require([row["event"] for row in records if row["event"] in mandatory] == list(mandatory),
+        selected[event] = found[0]["payload"]
+    require([row["event_type"] for row in records if row["event_type"] in mandatory] == list(mandatory),
             "Guard audit lifecycle order is invalid")
-    probe = selected["ProbeResult"].get("probe", {})
-    require(probe.get("abi", 0) >= 3 and all(probe.get(field) is True
-            for field in ("landlock_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")),
+    probe = selected["ProbeResult"].get("probe") or {}
+    details = probe.get("details") or {}
+    abi = details.get("abi")
+    require(probe.get("blockers") == [] and type(abi) is int and abi >= 3
+            and all(details.get(field) is True
+                    for field in ("landlock_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")),
             "Guard audit lacks actual kernel/delegation prerequisites")
     policy = selected["PolicyApplied"]
-    assessment = policy.get("assessment", {})
+    plan = (policy.get("preparation") or {}).get("details") or {}
+    assessment = plan.get("assessment") or {}
     require(policy.get("policy_compiled") is True and policy.get("execution_policy_compiled") is True
-            and policy.get("error") is None and assessment.get("status") == "Ready"
+            and "error" in policy and policy["error"] is None
+            and plan.get("enforced_abi") == 3 and assessment.get("status") == "Ready"
             and assessment.get("degradations") == [] and assessment.get("blockers") == [],
             "Guard audit policy preparation failed or degraded")
     started, exited = selected["SandboxStarted"], selected["SandboxExited"]
     require(started.get("enforcement_installed") is True and type(started.get("pid")) is int
-            and started["pid"] > 0, "Guard audit lacks successful confinement/exec handshake")
+            and started["pid"] > 0 and started["pid"] != runtime_pid, "Guard audit lacks successful confinement/exec handshake")
     require(exited.get("reaped") is True and exited.get("exit_code") == 0
             and exited.get("reason") == {"kind": "exited", "code": 0}
             and exited.get("pid") == started["pid"], "Guard audit lacks successful reaped exit")
-    require(started.get("job_id") is not None and all(row.get("job_id") == started["job_id"]
-            and row.get("generation") == started.get("generation")
-            and row.get("profile_hash") == started.get("profile_hash") for row in records),
-            "Guard audit job/policy identity changed")
+    identity = ("generation", "document_hash", "policy_hash")
+    job_id = records[0].get("job_id")
+    require(job_id is not None and all(started.get(key) is not None for key in identity)
+            and all(row.get("job_id") == job_id and all(row["payload"].get(key) == started[key]
+                    for key in identity) for row in records), "Guard audit job/policy identity changed")
     return records
 
 
@@ -330,12 +337,15 @@ def subprocess_sample(argv, runtime_pids=None, audit=None):
     elapsed = time.perf_counter_ns() - started
     require(process.returncode == 0 and stdout == b"",
             f"control failed: exit={process.returncode}, stdout={stdout[:512]!r}, stderr={stderr[:512]!r}")
-    if audit is None:
-        require(stderr == b"", f"no-op control produced stderr: {stderr[:512]!r}")
-    else:
-        records = guard_audit(stderr, process.pid)
+    require(stderr == b"", f"no-op control produced stderr: {stderr[:512]!r}")
+    if audit is not None:
+        root = Path(os.environ["XDG_STATE_HOME"]) / "hypershell/logs"
+        logs = list(root.glob(f"run-{process.pid}-*/hypershell_log.jsonl"))
+        require(len(logs) == 1, "Guard audit file missing or ambiguous")
+        raw = logs[0].read_bytes()
+        records = guard_audit(raw, process.pid)
         audit["validated_runs"] = audit.get("validated_runs", 0) + 1
-        audit["captured_bytes"] = audit.get("captured_bytes", 0) + len(stderr)
+        audit["captured_bytes"] = audit.get("captured_bytes", 0) + len(raw)
         audit.setdefault("first_run_records", records)
     return elapsed
 
@@ -369,16 +379,17 @@ def environment(runtime, sdk_version):
 def trusted_configuration():
     """Keep default policy selection free from caller project/config overlays."""
     previous = Path.cwd()
-    names = ("HOME", "XDG_CONFIG_HOME", "TMPDIR")
+    names = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TMPDIR")
     saved = {key: os.environ.get(key) for key in names}
     with tempfile.TemporaryDirectory(prefix="hypershell-benchmark-") as directory:
         root = Path(directory)
-        for part in ("home", "config", "temporary"):
+        for part in ("home", "config", "state", "work", "temporary"):
             (root / part).mkdir(mode=0o700)
-        os.environ.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"), TMPDIR=str(root / "temporary"))
-        os.chdir(root)
+        os.environ.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
+                          XDG_STATE_HOME=str(root / "state"), TMPDIR=str(root / "temporary"))
+        os.chdir(root / "work")
         try:
-            yield root
+            yield Path.cwd()
         finally:
             os.chdir(previous)
             for key, value in saved.items():
@@ -399,7 +410,7 @@ def new_report(args):
                        "control_total_jobs_each": 1 + args.warmup + args.control_iterations,
                        "subprocess_total_jobs": 1 + args.warmup + args.iterations,
                        "runtime_durations": "Result durations converted from seconds to rounded integer nanoseconds; wall samples use perf_counter_ns directly",
-                       "guard_cli_audit": "default stderr JSONL generation/capture included in wall time; lifecycle, ready policy, probe/delegation, installed handshake and reaped exit validated after timing. Audit has no enforced_abi/resource_limits_enforced fields; compiled check and real SDK Results supply those separate claims.",
+                       "guard_cli_audit": "default JSONL file writing included in wall time; lifecycle, policy, probe/delegation, installed handshake and reaped exit verified from the file after timing.",
                        "memory_scope": "idle retained processes after completed jobs, not transient/peak job RSS",
                        "rss_caveat": "VmRSS sums count shared/COW pages repeatedly; PSS apportions shared pages. Driver retains numeric samples, not Result objects.",
                        "comparison_caveat": "subprocess and optional Podman do not provide equivalent isolation; Guard/Sandbox use /bin/true while Executor/subprocess use Python pass",

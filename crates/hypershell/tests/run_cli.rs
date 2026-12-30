@@ -584,11 +584,11 @@ fn declared_stream_limit_truncates_output_and_reclaims() {
     let limit = events
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|value| value["event"] == "ResourceLimit")
+        .find(|value| value["event_type"] == "ResourceLimit")
         .expect("ResourceLimit audit event");
-    assert_eq!(limit["resource"], "output");
-    assert_eq!(limit["limit"], 1);
-    assert_eq!(limit["observed"], 1);
+    assert_eq!(limit["payload"]["resource"], "output");
+    assert_eq!(limit["payload"]["limit"], 1);
+    assert_eq!(limit["payload"]["observed"], 1);
 }
 
 #[test]
