@@ -17,7 +17,10 @@ use std::{
     thread,
     time::Duration,
 };
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows_sys::Win32::System::{
+    JobObjects::IsProcessInJob,
+    Threading::{GetCurrentProcess, CREATE_NO_WINDOW, DETACHED_PROCESS},
+};
 
 // Keep temporary inheritable console handles out of host commands without a handle list.
 pub(crate) static START_LOCK: Mutex<()> = Mutex::new(());
@@ -92,6 +95,17 @@ pub(crate) struct Standby(Mutex<Slot<Idle>>);
 
 impl Standby {
     fn take_and_refill(&self, limits: ResolvedResourceLimits, job: &mut Job) -> Option<Child> {
+        // A host may enroll serve after startup. Even an unlimited immediate
+        // Job can have a constrained ancestor. Never spend its quota on a spare.
+        let mut enrolled = 0;
+        // SAFETY: a null Job queries any membership for the current process.
+        let known =
+            unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut enrolled) };
+        if known == 0 || enrolled != 0 {
+            let pending = std::mem::take(&mut *self.0.lock().ok()?);
+            Self::retire_pending(pending);
+            return None;
+        }
         let ready = self.0.lock().ok()?.checkout(|tx| {
             let _ = thread::Builder::new()
                 .name("mxc-standby".into())
@@ -111,16 +125,22 @@ impl Standby {
         });
         ready?.bind(limits, job)
     }
-}
 
-impl Drop for Standby {
-    fn drop(&mut self) {
-        if let Slot::Pending(rx) = self.0.get_mut().unwrap_or_else(|e| e.into_inner()) {
+    fn retire_pending(slot: Slot<Idle>) {
+        if let Slot::Pending(rx) = slot {
             // A late refill retires its own helper when send fails.
             if let Ok(idle) = rx.recv_timeout(Duration::from_millis(100)) {
                 idle.retire();
             }
         }
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        Self::retire_pending(std::mem::take(
+            self.0.get_mut().unwrap_or_else(|e| e.into_inner()),
+        ));
     }
 }
 
