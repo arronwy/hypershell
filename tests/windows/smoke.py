@@ -746,6 +746,65 @@ def verify_limit_reports(runtime, workspace, selector, shell):
         if len(hashes) != 2:
             raise RuntimeError("policy hash omitted resource limits")
 
+        # Exercise both changed and repeated budgets on one serve connection.
+        if selector == "windows-tool-execution":
+            cmd = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
+            for limit in (4, 1, 1, 4, 4):
+                started = client.request(
+                    "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
+                    argv=[cmd, "/d", "/c", r"echo outer& %SystemRoot%\System32\cmd.exe /d /c echo nested"],
+                    cwd=str(workspace), max_processes=limit,
+                )
+                result = wait_job(client, started["job_id"])
+                code, lines = (0, [b"outer", b"nested"]) if limit > 1 else (1, [b"outer"])
+                if (not result.pid or result.reason != {"kind": "exited", "code": code}
+                        or result.exit_code != code or result.stdout.splitlines() != lines
+                        or not result.cleanup_completed):
+                    raise RuntimeError(f"max_processes={limit}: {result.reason}, {result.stdout!r}")
+
+            # Enroll an already-running serve process, possibly with an idle helper.
+            # The outer budget permits only serve, one helper and one workload.
+            with three_process_job(client):
+                for _ in range(2):
+                    started = client.request(
+                        "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
+                        argv=[cmd, "/d", "/c", "echo ok"], cwd=str(workspace),
+                    )
+                    result = wait_job(client, started["job_id"])
+                    if result.exit_code or result.stdout.strip() != b"ok" or not result.cleanup_completed:
+                        raise RuntimeError(f"outer Job quota exhausted: {result.reason}")
+
+
+@contextmanager
+def three_process_job(client):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class BasicLimits(c.Structure):
+        _fields_ = [
+            ("process_time", c.c_int64), ("job_time", c.c_int64), ("flags", w.DWORD),
+            ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", w.DWORD),
+            ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+        ]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
+    kernel.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise c.WinError(c.get_last_error())
+    try:
+        limits = BasicLimits(flags=0x8, active=3)  # JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        if not kernel.SetInformationJobObject(job, 2, c.byref(limits), c.sizeof(limits)):
+            raise c.WinError(c.get_last_error())
+        if not kernel.AssignProcessToJobObject(job, int(client._process._handle)):
+            raise c.WinError(c.get_last_error())
+        yield
+    finally:
+        kernel.CloseHandle(job)
+
 
 def verify_resource_limits(cli, workspace, shell):
     from concurrent.futures import ThreadPoolExecutor
@@ -1117,6 +1176,15 @@ exit $LASTEXITCODE
             worker = (Executor.from_file(selector, workspace=workspace) if Path(selector).is_file()
                       else Executor(profile=selector, workspace=workspace))
             with worker as executor:
+                if mxc_profile:
+                    # Verify the workload has a console with both a cold and a warm helper.
+                    for _ in range(2):
+                        console = executor.run(code=(
+                            "import ctypes; k = ctypes.windll.kernel32; "
+                            "print(bool(k.GetConsoleCP() and k.GetConsoleOutputCP()))"
+                        ))
+                        if console.exit_code or console.stdout.strip() != b"True":
+                            raise RuntimeError(f"MXC workload lost its console: {console.stderr!r}")
                 for run, expected in [
                     (executor.run(code="print('executor code')"), b"executor code"),
                     (executor.run(path=script), b"executor path"),

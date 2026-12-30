@@ -75,7 +75,11 @@ pub fn runtime_for(
 }
 
 pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
-    runtime_with_policy(None, native()?)
+    #[cfg(windows)]
+    let backend = Arc::new(hypershell_backend_windows::WindowsBackend::for_serve());
+    #[cfg(not(windows))]
+    let backend = native()?;
+    runtime_with_policy(None, backend)
 }
 
 #[cfg(target_os = "linux")]

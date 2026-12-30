@@ -478,20 +478,36 @@ impl<'a> RunCoordinator<'a> {
             }
         }
         let words = random_cap()?;
-        let namespace = super::namespace::Namespace::begin(
-            self.installed.install_root(),
-            workspace.handle(),
-            root,
-            root_id,
-            &plan.absent_optional,
-            &plan.create_scratch,
-            self.installed.worker_sid(),
-            self.installed.installation_id(),
-        )?;
+        // Plan against pinned objects only. Wait for both operations before
+        // arming the lease, applying ACLs or admitting a worker.
+        let (namespace, acl) = std::thread::scope(|scope| -> io::Result<_> {
+            let reserve = std::thread::Builder::new().spawn_scoped(scope, || {
+                super::namespace::Namespace::begin(
+                    self.installed.install_root(),
+                    workspace.handle(),
+                    root,
+                    root_id,
+                    &plan.absent_optional,
+                    &plan.create_scratch,
+                    self.installed.worker_sid(),
+                    self.installed.installation_id(),
+                )
+            })?;
+            let acl = plan_exact(
+                &receipt.workspace,
+                &extra_roots,
+                &plan,
+                &worker,
+                words,
+                &caller,
+            );
+            let namespace = reserve
+                .join()
+                .map_err(|_| io::Error::other("namespace reservation panicked"))??;
+            Ok((namespace, acl))
+        })?;
         let fenced = !snapshot.declaration().legacy_host_network();
-        let lease = self.installed.arm_lease(peer, words, fenced, |sid, cap| {
-            plan_exact(&receipt.workspace, &extra_roots, &plan, sid, cap, &caller)
-        });
+        let lease = self.installed.arm_lease(peer, words, fenced, |_, _| acl);
         let lease = match lease {
             Ok(lease) => lease,
             Err(error) => {

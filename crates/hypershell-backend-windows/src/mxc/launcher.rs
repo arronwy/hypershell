@@ -1,9 +1,10 @@
-use super::{console, spawn, LaunchRequest};
+use super::{console, spawn, standby::Slot, LaunchRequest};
 use crate::{
     job::Job,
     process::exit_status,
     terminal::{ConsoleInput, Terminal},
 };
+use hypershell_core::execution::ResolvedResourceLimits;
 use mxc_sdk::v1::WaitResult;
 use std::{
     io::{self, Read, Write},
@@ -11,12 +12,15 @@ use std::{
         io::{AsHandle, OwnedHandle},
         process::CommandExt,
     },
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::{
+    JobObjects::IsProcessInJob,
+    Threading::{GetCurrentProcess, CREATE_NO_WINDOW, DETACHED_PROCESS},
+};
 
 // Keep temporary inheritable console handles out of host commands without a handle list.
 pub(crate) static START_LOCK: Mutex<()> = Mutex::new(());
@@ -61,20 +65,90 @@ pub(crate) fn try_exit(process: &OwnedHandle) -> io::Result<Option<i32>> {
     exit_status(process.as_handle(), Duration::ZERO).map(|status| status.map(|code| code as i32))
 }
 
-pub(crate) fn start(
-    job: &Job,
-    payload: Vec<u8>,
-    stdin: &Option<Vec<u8>>,
-    interactive: bool,
-) -> io::Result<Started> {
-    check_size(payload.len())?;
-    let _start = START_LOCK.lock().unwrap();
-    if interactive {
-        return console::start_mxc(job, payload);
+#[derive(Debug)]
+struct Idle {
+    limits: ResolvedResourceLimits,
+    job: Job,
+    child: Child,
+}
+
+impl Idle {
+    fn retire(self) {
+        // Closing the Job also enforces kill-on-close if termination fails.
+        let _ = self.job.terminate_and_confirm(Duration::from_secs(1));
+        drop(self.job);
+        let _ = exit_status(self.child.as_handle(), Duration::from_secs(1));
     }
+
+    fn bind(mut self, limits: ResolvedResourceLimits, job: &mut Job) -> Option<Child> {
+        if self.limits != limits || !matches!(self.child.try_wait(), Ok(None)) {
+            self.retire();
+            return None;
+        }
+        *job = self.job;
+        Some(self.child)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Standby(Mutex<Slot<Idle>>);
+
+impl Standby {
+    fn take_and_refill(&self, limits: ResolvedResourceLimits, job: &mut Job) -> Option<Child> {
+        // A host may enroll serve after startup. Even an unlimited immediate
+        // Job can have a constrained ancestor. Never spend its quota on a spare.
+        let mut enrolled = 0;
+        // SAFETY: a null Job queries any membership for the current process.
+        let known =
+            unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut enrolled) };
+        if known == 0 || enrolled != 0 {
+            let pending = std::mem::take(&mut *self.0.lock().ok()?);
+            Self::retire_pending(pending);
+            return None;
+        }
+        let ready = self.0.lock().ok()?.checkout(|tx| {
+            let _ = thread::Builder::new()
+                .name("mxc-standby".into())
+                .spawn(move || {
+                    let Ok(job) = Job::with_limits(limits, 1) else {
+                        return;
+                    };
+                    // The idle helper only uses pipes. The SDK still creates
+                    // the workload with its own hidden console.
+                    let Ok(child) = spawn_helper(&job, DETACHED_PROCESS) else {
+                        return;
+                    };
+                    if let Err(unsent) = tx.send(Idle { limits, job, child }) {
+                        unsent.0.retire();
+                    }
+                });
+        });
+        ready?.bind(limits, job)
+    }
+
+    fn retire_pending(slot: Slot<Idle>) {
+        if let Slot::Pending(rx) = slot {
+            // A late refill retires its own helper when send fails.
+            if let Ok(idle) = rx.recv_timeout(Duration::from_millis(100)) {
+                idle.retire();
+            }
+        }
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        Self::retire_pending(std::mem::take(
+            self.0.get_mut().unwrap_or_else(|e| e.into_inner()),
+        ));
+    }
+}
+
+fn spawn_helper(job: &Job, flags: u32) -> io::Result<Child> {
+    let _start = START_LOCK.lock().unwrap();
     let mut helper = Command::new(std::env::current_exe()?)
         .arg("--__hypershell-mxc")
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,6 +158,25 @@ pub(crate) fn start(
         let _ = helper.wait();
         return Err(error);
     }
+    Ok(helper)
+}
+
+pub(crate) fn start(
+    job: &mut Job,
+    standby: Option<(Arc<Standby>, ResolvedResourceLimits)>,
+    payload: Vec<u8>,
+    stdin: &Option<Vec<u8>>,
+    interactive: bool,
+) -> io::Result<Started> {
+    check_size(payload.len())?;
+    if interactive {
+        let _start = START_LOCK.lock().unwrap();
+        return console::start_mxc(job, payload);
+    }
+    let mut helper = match standby.and_then(|(pool, limits)| pool.take_and_refill(limits, job)) {
+        Some(helper) => helper,
+        None => spawn_helper(job, CREATE_NO_WINDOW)?,
+    };
     // The helper waits for the framed request, task input and EOF before launch.
     let mut input = helper.stdin.take().expect("launcher stdin is piped");
     let stdin = stdin.clone();
@@ -228,6 +321,55 @@ pub fn run_helper() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle() -> Idle {
+        let limits = crate::job::resolve_limits(Default::default()).unwrap();
+        let job = Job::with_limits(limits, 1).unwrap();
+        let child = Command::new(std::env::var_os("ComSpec").unwrap())
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+        Idle { limits, job, child }
+    }
+
+    #[test]
+    fn matching_helper_replaces_the_prepared_job() {
+        let idle = idle();
+        let limits = idle.limits;
+        let mut job = Job::new().unwrap();
+        let child = idle.bind(limits, &mut job).unwrap();
+        assert_eq!(job.active_processes().unwrap(), 1);
+        Idle { limits, job, child }.retire();
+    }
+
+    #[test]
+    fn changed_budget_reaps_unused_helper_and_preserves_prepared_job() {
+        let idle = idle();
+        let process = idle.child.as_handle().try_clone_to_owned().unwrap();
+        let mut limits = idle.limits;
+        limits.max_processes = 1;
+        let mut job = Job::with_limits(limits, 1).unwrap();
+        assert!(idle.bind(limits, &mut job).is_none());
+        assert_eq!(job.active_processes().unwrap(), 0);
+        assert!(try_exit(&process).unwrap().is_some());
+    }
+
+    #[test]
+    fn shutdown_reaps_ready_helper_and_stops_waiting_for_busy_refill() {
+        let idle = idle();
+        let process = idle.child.as_handle().try_clone_to_owned().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(idle).unwrap();
+        drop(Standby(Mutex::new(Slot::Pending(rx))));
+        assert!(try_exit(&process).unwrap().is_some());
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        drop(Standby(Mutex::new(Slot::Pending(rx))));
+        let late = tx.send(self::idle()).unwrap_err().0;
+        late.retire();
+    }
 
     #[test]
     fn relay_flushes_each_binary_chunk_without_waiting_for_a_newline() {

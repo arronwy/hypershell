@@ -64,6 +64,7 @@ fn finish_network(managed: Option<GatewayJob>, drained: bool) -> Value {
 
 #[derive(Default)]
 pub struct WindowsBackend {
+    standby: Option<Arc<launcher::Standby>>,
     _gateway: super::peer::GatewayLease,
 }
 
@@ -284,6 +285,13 @@ struct LaunchInputs {
 }
 
 impl WindowsBackend {
+    pub fn for_serve() -> Self {
+        Self {
+            standby: Some(Arc::default()),
+            ..Self::default()
+        }
+    }
+
     fn validate_job(job: &JobSpec) -> Result<NetworkMode<'_>, ExecutionError> {
         let native = capabilities().map_err(|error| {
             io::Error::other(format!("MXC native capability probe failed: {error}"))
@@ -678,6 +686,7 @@ impl Backend for WindowsBackend {
             effective["proxy_ingress_shape"] = json!("identity-scoped");
         }
         Ok(Box::new(Prepared {
+            standby: self.standby.clone().map(|pool| (pool, resources)),
             payload,
             interactive: job.interactive_stdio,
             job: job_object,
@@ -695,6 +704,10 @@ impl Backend for WindowsBackend {
 
 #[derive(Debug)]
 struct Prepared {
+    standby: Option<(
+        Arc<launcher::Standby>,
+        hypershell_core::execution::ResolvedResourceLimits,
+    )>,
     managed_network: Option<GatewayJob>,
     payload: Vec<u8>,
     interactive: bool,
@@ -842,14 +855,20 @@ impl PreparedTask for Prepared {
             proxy.mark_launch_attempt();
         }
         let started = Instant::now();
-        let job = self.job;
+        let mut job = self.job;
         let launcher::Started {
             process,
             stdout,
             stderr,
             status,
             terminal,
-        } = match launcher::start(&job, self.payload, &self.stdin, self.interactive) {
+        } = match launcher::start(
+            &mut job,
+            self.standby,
+            self.payload,
+            &self.stdin,
+            self.interactive,
+        ) {
             Ok(started) => started,
             Err(error) => {
                 let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
