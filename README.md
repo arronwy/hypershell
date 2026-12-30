@@ -16,7 +16,7 @@ Set [memory, CPU and process limits](docs/resources.md#per-job-memory-cpu-and-pr
 | Platform | Enforcement |
 |---|---|
 | Linux AArch64 / x86_64 | User/mount namespaces, optional Landlock, seccomp, cgroup v2; static musl runtime |
-| macOS 26 arm64 | Native Seatbelt runtime |
+| macOS 26 arm64 | Native Seatbelt runtime with [opt-in CLI PTY support](docs/pty.md#macos). PTY jobs can list device names in `/dev`. |
 | Windows 11 x64 | MXC process containers with offline, host or proxy networking and Job Object supervision |
 
 Policy v1 and the controller are shared; each build links its native backend. How every platform maps the shared policy — resource modes, command rules, the Windows MXC mapping — is covered in [platform enforcement](#platform-enforcement).

@@ -26,22 +26,40 @@ pub(super) struct Scratch {
     identity: Identity,
 }
 impl Scratch {
-    pub fn pin(path: &Path) -> io::Result<Self> {
+    pub fn create(path: &Path) -> io::Result<Self> {
         let parent = open(
             libc::AT_FDCWD,
             &CString::new(path.parent().ok_or_else(invalid)?.as_os_str().as_bytes())?,
         )?;
         let name = CString::new(path.file_name().ok_or_else(invalid)?.as_bytes())?;
-        let root = open(parent.as_raw_fd(), &name)?;
-        let stat = stat_fd(root.as_raw_fd())?;
-        if stat.st_uid != unsafe { libc::geteuid() } {
+        let fd = parent.as_raw_fd();
+        if unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stat = stat_at(fd, &name)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR || stat.st_uid != unsafe { libc::geteuid() }
+        {
             return Err(invalid());
         }
+        let identity = Identity::of(&stat);
+        let root = open(fd, &name)
+            .and_then(|root| {
+                if Identity::of(&stat_fd(root.as_raw_fd())?) != identity {
+                    return Err(invalid());
+                }
+                Ok(root)
+            })
+            .or_else(|error| {
+                // Pinning can fail under FD pressure. Roll back only the
+                // original empty directory, without opening another file.
+                remove_empty(fd, &name, identity)?;
+                Err(error)
+            })?;
         Ok(Self {
             parent,
             root,
             name,
-            identity: Identity::of(&stat),
+            identity,
         })
     }
     pub fn cleanup(&self) -> io::Result<()> {
@@ -85,33 +103,19 @@ impl Scratch {
                 let completed = stack.pop().expect("current cleanup frame");
                 let name = completed.name.as_ref();
                 if let (Some(parent), Some(name)) = (stack.last(), name) {
-                    check(parent.directory.as_raw_fd(), name, completed.identity)?;
-                    if unsafe {
-                        libc::unlinkat(
-                            parent.directory.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::AT_REMOVEDIR,
-                        )
-                    } < 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
+                    remove_empty(parent.directory.as_raw_fd(), name, completed.identity)?;
                 }
             }
         }
-        check(self.parent.as_raw_fd(), &self.name, self.identity)?;
-        if unsafe {
-            libc::unlinkat(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                libc::AT_REMOVEDIR,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        remove_empty(self.parent.as_raw_fd(), &self.name, self.identity)
     }
+}
+fn remove_empty(parent: RawFd, name: &CStr, identity: Identity) -> io::Result<()> {
+    check(parent, name, identity)?;
+    if unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 fn invalid() -> io::Error {
     io::Error::other("scratch directory identity, device or owner changed; retained")
@@ -237,14 +241,27 @@ mod tests {
             Self(root)
         }
         fn lease(&self) -> Scratch {
-            fs::create_dir(self.0.join("scratch")).unwrap();
-            Scratch::pin(&self.0.join("scratch")).unwrap()
+            Scratch::create(&self.0.join("scratch")).unwrap()
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn creation_and_rollback_preserve_existing_and_replaced_roots() {
+        let f = Fixture::new();
+        let lease = f.lease();
+        let path = f.0.join("scratch");
+        assert_eq!(
+            Scratch::create(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::rename(&path, f.0.join("owned")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(remove_empty(lease.parent.as_raw_fd(), &lease.name, lease.identity).is_err());
+        assert!(path.is_dir());
     }
     #[test]
     fn cleanup_recovers_zero_permissions_and_preserves_link_targets() {

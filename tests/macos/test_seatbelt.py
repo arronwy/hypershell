@@ -1,15 +1,19 @@
 """macOS acceptance tests for native Seatbelt and the v1 fail-closed boundary."""
 
+from contextlib import contextmanager, nullcontext
 import errno
 import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 
 
@@ -55,6 +59,362 @@ class SeatbeltTests(unittest.TestCase):
         path = self.root / "policy.toml"
         path.write_text(source)
         return path, source
+
+    def pty_profile(self, *, allow_children=False):
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        if not allow_children:
+            source = source.replace("[execution]", "[execution]\nallow_child_processes = false")
+        profile = self.root / "terminal.toml"
+        profile.write_text(source + "\n[backend.macos.seatbelt]\nallow_pty = true\n")
+        return profile
+
+    @contextmanager
+    def tty_pair(self):
+        master, slave = os.openpty()
+        with os.fdopen(master, "r+b", buffering=0) as tty, os.fdopen(slave, "rb") as caller:
+            termios.tcsetwinsize(tty, (24, 80))
+            yield tty, caller
+
+    @contextmanager
+    def outer_tty(self, profile, *args, pair=None):
+        with (self.tty_pair() if pair is None else nullcontext(pair)) as (tty, caller):
+            select.select([caller], [], [], 0)
+            saved = termios.tcgetattr(caller)
+            blocking = os.get_blocking(caller.fileno())
+            command = [RUNTIME, "run", "--profile", profile, *args]
+            with subprocess.Popen(command, cwd=self.root, stdin=caller, stdout=caller,
+                                  stderr=caller) as process:
+                try:
+                    yield tty, process
+                    process.wait(timeout=5)
+                    if not tty.closed:
+                        # Darwin clears its transient PENDIN bit on the next input poll.
+                        select.select([caller], [], [], 0)
+                        self.assertEqual(termios.tcgetattr(caller), saved)
+                        self.assertEqual(os.get_blocking(caller.fileno()), blocking)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def read_tty(self, tty, process, marker=None):
+        # The test keeps the slave open to check restoration, so EOF cannot
+        # signal completion. Drain until the wrapper exits and no data remains.
+        output = bytearray()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            done = process.poll() is not None
+            if select.select([tty], [], [], 0 if done else 0.05)[0]:
+                chunk = tty.read(8192)
+                if not chunk:
+                    if marker is None:
+                        return output
+                    break
+                output.extend(chunk)
+                if marker and marker in output:
+                    return output
+            elif done:
+                if marker is None:
+                    return output
+                break
+        self.fail(f"waiting for {marker!r}, exit={process.poll()}, output={output[-512:]!r}")
+
+    def test_pty_ttyname_and_device_isolation(self):
+        profile = self.pty_profile(allow_children=True)
+        script = """
+            name=$(/usr/bin/tty) || exit 2
+            test -c "$name" && test ! -e "$1" || exit 3
+            for device in "$name" "$1"; do
+                if { : <"$device" || : >>"$device"; } 2>/dev/null; then exit 4; fi
+            done
+            echo "$name"
+        """
+        # Keep the outer PTY open: its metadata must be hidden from the job.
+        with self.tty_pair() as pair:
+            outer = os.ttyname(pair[1].fileno())
+            args = ("--", "/bin/bash", "-c", script, "bash", outer)
+            with self.outer_tty(profile, *args, pair=pair) as (tty, process):
+                output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertRegex(output.strip(), rb"^/dev/ttys[0-9]+$")
+        self.assertNotEqual(output.strip(), os.fsencode(outer))
+
+    def test_pty_foreground_interrupt_resize_and_terminal_restore(self):
+        profile = self.pty_profile(allow_children=True)
+        script = """
+            test -t 0 && test -t 1 && test -t 2 || exit 2
+            printf 'input>'
+            read -r answer
+            printf 'reply-%s>' "$answer"
+            read -r next
+            /bin/stty size
+            /bin/bash --noprofile --norc -c 'printf "busy>"; exec /bin/sleep 6'
+            printf 'resumed-%s>' "$?"
+            exit 7
+        """
+        with self.outer_tty(profile, "--timeout-ms", "5000", "--", "/bin/bash",
+                            "--noprofile", "--norc", "-i", "-c", script) as (tty, process):
+            self.read_tty(tty, process, b"input>")
+            termios.tcsetwinsize(tty, (42, 103))
+            tty.write(b"hello\r")
+            self.read_tty(tty, process, b"reply-hello>")
+            tty.write(b"go\r")
+            self.assertIn(b"42 103", self.read_tty(tty, process, b"busy>"))
+            tty.write(b"\x03")
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 7, output)
+        self.assertEqual(output.count(b"resumed-130>"), 1, output)
+
+    def pty_audit(self, path):
+        # The audit envelope moved event-specific fields under payload in !63.
+        records = map(json.loads, path.read_text().splitlines())
+        events = [(e["event_type"], e["payload"]) if "event_type" in e else (e["event"], e)
+                  for e in records]
+        self.assertEqual(events[-1][0], "SandboxExited")
+        return events[-1][1], [data for kind, data in events if kind == "ResourceLimit"]
+
+    def test_pty_tail_and_combined_budget(self):
+        profile = self.pty_profile()
+        # More than one mirror read. stderr shares the PTY and its budget.
+        script = "test -t 1 || exit 2; printf 'begin%70000s' Z; printf end >&2"
+        with self.outer_tty(profile, "--", "/bin/bash", "-c", script) as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 0, output[-512:])
+        self.assertEqual(output.count(b"begin"), 1)
+        self.assertEqual(output.count(b"begin" + b" " * 69999 + b"Zend"), 1)
+        with self.outer_tty(profile, "--max-output-bytes", "5", "--", "/bin/bash",
+                            "-c", "printf ABC; printf DE >&2") as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual((process.returncode, output), (0, b"ABCDE"))
+        for source, limit in (("aggregate", 4), ("pty", 3)):
+            audit = self.root / f"{source}.jsonl"
+            if source == "pty":
+                profile.write_text(profile.read_text().replace("1MiB", "3B"))
+            with self.outer_tty(profile, "--audit-log", audit, "--max-output-bytes", "4",
+                                "--", "/bin/bash", "-c", "printf ABC; printf DE >&2") as (tty, process):
+                output = self.read_tty(tty, process)
+            self.assertEqual(process.returncode, 125, output)
+            self.assertTrue(output.startswith(b"ABCDE"[:limit]), output)
+            self.assertNotIn(b"ABCDE"[:limit + 1], output)
+            self.assertIn(b"output_limit", output)
+            _, limits = self.pty_audit(audit)
+            self.assertEqual([(e["limit"], e["audit_detail"]["source"]) for e in limits],
+                             [(limit, source)])
+
+    def test_pty_exec_failure_precedes_output_budget(self):
+        script = self.root / "broken-script"
+        script.write_text("#!/definitely/missing\n")
+        script.chmod(0o700)
+        audit = self.root / "exec.jsonl"
+        with self.outer_tty(self.pty_profile(), "--audit-log", audit, "--max-output-bytes",
+                            "1", "--", script) as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 127, output)
+        event, limits = self.pty_audit(audit)
+        self.assertEqual(limits, [])
+        self.assertEqual(event["reason"],
+                         {"kind": "setup_failed", "stage": "Exec", "errno": errno.ENOENT})
+        self.assertTrue(event["audit_detail"]["cleanup"]["completed"])
+
+    def test_pty_closed_slave_does_not_signal_hangup(self):
+        os.mkfifo(self.root / "closed")
+        script = "exec </dev/null >/dev/null 2>&1; printf x >closed; exec /bin/sleep .5"
+        with os.fdopen(os.open(self.root / "closed", os.O_RDWR | os.O_NONBLOCK), "rb") as ready:
+            with self.outer_tty(self.pty_profile(), "--", "/bin/bash", "-c", script) as (tty, process):
+                self.assertTrue(select.select([ready], [], [], 3)[0])
+                tty.write(b"x")
+                output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 0, output)
+
+    def test_pty_keeps_different_terminals_separate(self):
+        command = [RUNTIME, "run", "--profile", self.pty_profile(), "--", "/bin/bash",
+                   "-c", "test -t 0 && exit 2; printf out; printf err >&2"]
+        with self.tty_pair() as (out, caller), self.tty_pair() as (err, other):
+            process = subprocess.run(command, cwd=self.root, stdin=caller, stdout=caller,
+                                     stderr=other, timeout=5)
+            self.assertEqual(process.returncode, 0)
+            for tty, expected in ((out, b"out"), (err, b"err")):
+                self.assertTrue(select.select([tty], [], [], 1)[0])
+                self.assertEqual(tty.read(8192), expected)
+
+    def test_pty_requires_policy_and_terminal(self):
+        profile = self.pty_profile()
+        args = ["--", "/bin/bash", "-c", "test -t 1 && exit 1; printf out; printf err >&2"]
+        redirected = self.cli("run", "--profile", profile, *args)
+        self.assertEqual((redirected.returncode, redirected.stdout, redirected.stderr),
+                         (0, b"out", b"err"))
+        default = ROOT / "profiles/macos/tool-execution.toml"
+        with self.outer_tty(default, *args) as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertIn(b"outerr", output)
+        source = self.pty_profile(allow_children=True).read_text()
+        for setting in [
+            source.replace('deny = []', 'deny = ["/dev"]'),
+            source.replace('stderr_max = "1MiB"', 'stderr_max = "512KiB"'),
+            source.replace('signal_scope = "same_sandbox"', 'signal_scope = "deny"'),
+        ]:
+            profile.write_text(setting)
+            with self.outer_tty(profile, "--", "/usr/bin/touch", "unexpected") as (tty, process):
+                output = self.read_tty(tty, process)
+            self.assertEqual(process.returncode, 126, output)
+            self.assertFalse((self.root / "unexpected").exists())
+
+    def test_pty_external_term_does_not_reach_another_session(self):
+        profile = self.pty_profile(allow_children=True)
+        command = ("--timeout-ms", "4000", "--", "/bin/bash", "-c", "printf ready; read -r line")
+        # Keep a job in a second session under the same UID. The shell and
+        # its independent background group must both survive target cleanup.
+        os.mkfifo(self.root / "resume")
+        script = """
+            exec 3<>resume
+            (printf 'peer-ready>'; read -t 5 -r value <&3 && printf 'peer-%s>' "$value") &
+            job=$!
+            read -r line
+            printf '%s\\n' "$line" >&3
+            wait "$job"
+        """
+        with self.outer_tty(profile, "--timeout-ms", "5000", "--", "/bin/bash",
+                            "--noprofile", "--norc", "-i", "-c", script) as (first, observer):
+            self.read_tty(first, observer, b"peer-ready>")
+            with self.outer_tty(profile, *command) as (second, target):
+                self.read_tty(second, target, b"ready")
+                target.terminate()
+                self.read_tty(second, target)
+            self.assertEqual(target.returncode, 143)
+            first.write(b"continue\r")
+            self.assertIn(b"peer-continue>", self.read_tty(first, observer))
+        self.assertEqual(observer.returncode, 0)
+
+    def test_pty_rejects_second_owner_until_terminal_is_released(self):
+        profile = self.pty_profile()
+        script = 'printf ready; read -r line; printf "reply-%s" "$line"'
+        other = ("--", "/bin/bash", "-c", "printf second")
+        with self.tty_pair() as pair:
+            with self.outer_tty(profile, "--timeout-ms", "5000", "--", "/bin/bash",
+                                "-c", script, pair=pair) as (tty, owner):
+                self.read_tty(tty, owner, b"ready")
+                with self.outer_tty(profile, *other, pair=pair) as (_, rejected):
+                    output = self.read_tty(tty, rejected)
+                self.assertNotEqual(rejected.returncode, 0, output)
+                self.assertIn(b"terminal is already in use", output)
+                tty.write(b"continue\r")
+                self.assertIn(b"reply-continue", self.read_tty(tty, owner))
+            self.assertEqual(owner.returncode, 0)
+            with self.outer_tty(profile, *other, pair=pair) as (tty, next_owner):
+                output = self.read_tty(tty, next_owner)
+            self.assertEqual((next_owner.returncode, output), (0, b"second"))
+
+    def test_pty_root_group_cleanup_after_shell_exits(self):
+        # A dying member of the root group can briefly cause EPERM on Darwin.
+        profile = self.pty_profile(allow_children=True)
+        with self.outer_tty(profile, "--", "/bin/bash", "--noprofile", "--norc",
+                            "-c", "/bin/sleep 1 & /bin/sleep 0.14; exit 0") as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 0, output)
+
+    def test_pty_cleanup_reaches_background_job_in_another_group(self):
+        profile = self.pty_profile(allow_children=True)
+        os.mkfifo(self.root / "hold")
+        # Foreground shell and background job have separate process groups.
+        # The latter ignores HUP and is the only writer on the event FIFO.
+        script = """
+            (trap '' HUP; printf 'background-ready'; read -t 6 -r line <> hold) 3>event &
+            read -r line
+            if [ "$line" = limit ]; then printf '%2048s' X; fi
+            exit 0
+        """
+        for mode, expected in (("exit", 0), ("timeout", 124), ("limit", 125)):
+            with self.subTest(mode=mode):
+                os.mkfifo(self.root / "event")
+                with os.fdopen(os.open(self.root / "event", os.O_RDONLY | os.O_NONBLOCK),
+                               "rb", buffering=0) as event:
+                    timeout = "800" if mode == "timeout" else "4000"
+                    audit = self.root / f"{mode}.jsonl"
+                    with self.outer_tty(profile, "--audit-log", audit, "--timeout-ms", timeout,
+                                        "--max-output-bytes", "1024", "--", "/bin/bash",
+                                        "--noprofile", "--norc", "-i", "-c", script) as (tty, process):
+                        self.read_tty(tty, process, b"background-ready")
+                        if mode != "timeout":
+                            tty.write(mode.encode() + b"\r")
+                        output = self.read_tty(tty, process)
+                    self.assertEqual(process.returncode, expected, output)
+                    self.assertTrue(select.select([event], [], [], 1)[0])
+                    self.assertEqual(event.read(1), b"")
+                    event, _ = self.pty_audit(audit)
+                    detail = event["audit_detail"]
+                    self.assertIn(detail["pty_job_cleanup"], ("attempted", "incomplete"))
+                    self.assertEqual(detail["descendant_cleanup"], "unconfirmed")
+                (self.root / "event").unlink()
+
+    def test_pty_slow_tail_cannot_extend_restore_deadline(self):
+        audit = self.root / "audit.jsonl"
+        with self.outer_tty(self.pty_profile(), "--audit-log", audit, "--", "/bin/bash",
+                            "-c", "printf '%524288s' X") as (tty, process):
+            self.assertTrue(select.select([tty], [], [], 5)[0])
+            # Make steady progress within every one-second grace period, but
+            # drain too little to finish the tail before the overall deadline.
+            deadline = time.monotonic() + 3.5
+            while process.poll() is None and time.monotonic() < deadline:
+                if select.select([tty], [], [], 0)[0]:
+                    tty.read(8192)
+                time.sleep(0.15)
+            self.assertEqual(process.poll(), 125)
+        event, _ = self.pty_audit(audit)
+        self.assertEqual(event["exit_code"], 0)
+
+    def test_pty_timeout_restores_outer_terminal(self):
+        with self.outer_tty(self.pty_profile(), "--timeout-ms", "300", "--",
+                            "/bin/bash", "-c", "printf ready; read -r line") as (tty, process):
+            output = self.read_tty(tty, process)
+        self.assertEqual(process.returncode, 124, output)
+        self.assertIn(b"ready", output)
+
+    def check_pty_hangup(self, audit, *, children):
+        event, _ = self.pty_audit(audit)
+        self.assertEqual(event["reason"], {"kind": "signaled", "signal": signal.SIGHUP})
+        self.assertFalse(event["reaped"])
+        detail = event["audit_detail"]
+        self.assertTrue(detail["pty"])
+        self.assertEqual(detail["cleanup"], {"scope": "process_group", "completed": True})
+        self.assertEqual(detail["descendant_cleanup"],
+                         "unconfirmed" if children else "not_applicable_no_fork")
+        self.assertEqual(detail["scratch_retained"], children)
+        self.assertEqual("pty_job_cleanup" in detail, children)
+
+    def test_pty_disconnect_stops_quiet_job_and_records_exit(self):
+        profile = self.pty_profile()
+        audit = self.root / "audit.jsonl"
+        with self.outer_tty(profile, "--audit-log", audit, "--timeout-ms", "5000", "--",
+                            "/bin/bash", "-c", "printf ready; exec /bin/sleep 6") as (tty, process):
+            self.read_tty(tty, process, b"ready")
+            tty.close()
+            self.assertIn(process.wait(timeout=3), (125, 129))
+        self.check_pty_hangup(audit, children=False)
+
+    def test_pty_disconnect_lets_shell_notify_background_job(self):
+        # The job holds the only writer. Expect its HUP acknowledgement and
+        # EOF, even though the launcher can only attest to root group cleanup.
+        os.mkfifo(self.root / "hold")
+        os.mkfifo(self.root / "event")
+        event = os.open(self.root / "event", os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, event)
+        script = """
+            (trap 'printf HUP >&3; exit 0' HUP
+             printf 'background-ready'
+             read -t 5 -r line <> hold) 3>event &
+            wait
+        """
+        profile = self.pty_profile(allow_children=True)
+        audit = self.root / "audit.jsonl"
+        with self.outer_tty(profile, "--audit-log", audit, "--timeout-ms", "5000", "--",
+                            "/bin/bash", "--noprofile", "--norc", "-i", "-c", script) as (tty, process):
+            self.read_tty(tty, process, b"background-ready")
+            tty.close()
+            self.assertIn(process.wait(timeout=3), (125, 129))
+        for expected in (b"HUP", b""):
+            self.assertTrue(select.select([event], [], [], 1)[0])
+            self.assertEqual(os.read(event, 3), expected)
+        self.check_pty_hangup(audit, children=True)
 
     def test_wall_time_and_job_timeout(self):
         source = (ROOT / "profiles/macos/tool-execution.toml").read_text()

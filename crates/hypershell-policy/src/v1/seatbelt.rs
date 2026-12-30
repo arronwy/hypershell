@@ -19,6 +19,8 @@ tables! {
         seatbelt: SeatbeltPolicy,
     }
     SeatbeltPolicy {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allow_pty: Option<bool>,
         #[serde(skip_serializing_if = "Filesystem::is_empty")]
         filesystem: Filesystem,
         mach: Mach, iokit: Iokit, desktop: Desktop,
@@ -70,6 +72,26 @@ mod tests {
     use crate::PolicyDocumentV1;
 
     const PROFILE: &str = include_str!("../../../../profiles/macos/tool-execution.toml");
+
+    #[test]
+    fn pty_is_an_explicit_boolean_opt_in() {
+        let profile = PolicyDocumentV1::parse(PROFILE).unwrap();
+        let native = profile.backend.unwrap().macos.unwrap().seatbelt;
+        assert_eq!(native.allow_pty, None);
+        assert!(serde_json::to_value(native)
+            .unwrap()
+            .get("allow_pty")
+            .is_none());
+        let source = format!("{PROFILE}\n[backend.macos.seatbelt]\nallow_pty = true\n");
+        let enabled = PolicyDocumentV1::parse(&source).unwrap();
+        assert_eq!(
+            enabled.backend.unwrap().macos.unwrap().seatbelt.allow_pty,
+            Some(true)
+        );
+        assert!(
+            PolicyDocumentV1::parse(&source.replace("allow_pty = true", "allow_pty = 1")).is_err()
+        );
+    }
 
     #[test]
     fn agent_profile_is_strict_and_backend_specific() {

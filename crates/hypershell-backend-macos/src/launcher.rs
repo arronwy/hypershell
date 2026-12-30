@@ -1,10 +1,10 @@
-use crate::seatbelt::LaunchPlan;
+use crate::{seatbelt::LaunchPlan, terminal::Pty};
 use hypershell_core::{
     backend::{
         CapturedStream, OutputStream, Stage, TaskControl, TaskOutcome, TaskSignal, TaskStop,
     },
     execution::{ExecutionError, TerminationReason},
-    unix_capture::{Readiness, drain, nonblocking},
+    unix_capture::{drain, nonblocking, Readiness},
 };
 use serde_json::json;
 use std::{
@@ -38,18 +38,30 @@ impl Launcher {
         let queue_duration = queued.elapsed();
         if let Some(stop) = control.stop_reason() {
             let reason = stop_reason(stop);
-            return Ok(TaskOutcome {
-                pid: None,
-                exit_code: exit_code(&reason),
-                reason,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                elapsed: Duration::ZERO,
-                queue_duration,
-                cleanup_completed: true,
-                details: json!({"enforcement_installed": false}),
-            });
+            return Ok(unstarted(reason, queue_duration));
         }
+        match Self::launch(plan, control, queue_duration) {
+            // No child to reap. LaunchPlan::execute still checks scratch cleanup.
+            Err(error) if !plan.active && plan.pty_deny.is_some() => {
+                let mut outcome = unstarted(
+                    TerminationReason::RuntimeError {
+                        message: error.to_string(),
+                    },
+                    queue_duration,
+                );
+                outcome.exit_code = error.exit_code();
+                Ok(outcome)
+            }
+            result => result,
+        }
+    }
+
+    fn launch(
+        plan: &mut LaunchPlan,
+        control: &TaskControl,
+        queue_duration: Duration,
+    ) -> Result<TaskOutcome, ExecutionError> {
+        let mut terminal = plan.open_terminal()?;
         let mut fds = [0; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error().into());
@@ -73,13 +85,18 @@ impl Launcher {
                 let mut name = std::ffi::OsString::from(super::seatbelt::TARGET_ENV_PREFIX);
                 name.push(key);
                 (name, value)
-            }))
-            .stdin(match plan.spec.stdin.as_deref() {
+            }));
+        if let Some(pty) = &mut terminal {
+            pty.redirect(&mut cmd)?;
+        } else {
+            cmd.stdin(match plan.spec.stdin.as_deref() {
                 Some(data) => Stdio::from(crate::input::stdin_file(data)?),
                 None => Stdio::null(),
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        }
+        let interactive = terminal.is_some();
         let read_fd = ready.as_raw_fd();
         let write_fd = notify.as_raw_fd();
         let umask = plan.spec.umask as libc::mode_t;
@@ -87,6 +104,14 @@ impl Launcher {
             cmd.pre_exec(move || {
                 libc::umask(umask);
                 if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Command has already mapped the private slave to 0, 1, 2.
+                // Acquire it after setsid, before the helper installs Seatbelt.
+                if interactive
+                    && (libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0
+                        || libc::tcsetpgrp(0, libc::getpid()) < 0)
+                {
                     return Err(io::Error::last_os_error());
                 }
                 libc::close(read_fd);
@@ -105,33 +130,39 @@ impl Launcher {
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
-                return Ok(TaskOutcome {
-                    pid: None,
-                    reason: TerminationReason::SetupFailed {
+                return Ok(unstarted(
+                    TerminationReason::SetupFailed {
                         stage: Stage::Chdir,
                         errno: error.raw_os_error().unwrap_or(libc::EIO),
                     },
-                    exit_code: 125,
-                    stdout: vec![],
-                    stderr: vec![],
-                    elapsed: Duration::ZERO,
                     queue_duration,
-                    cleanup_completed: true,
-                    details: json!({"enforcement_installed": false}),
-                });
+                ));
             }
         };
+        drop(cmd); // The parent must not keep a slave open.
         plan.active = true;
         drop(notify);
+        let pty = terminal.as_ref();
         let mut child = ChildGuard {
             child,
             reaped: false,
+            pty,
+            cleanup_jobs: interactive && plan.descendants_possible,
         };
         let pid = child.child.id();
-        let stdout = child.child.stdout.take().unwrap();
-        let stderr = child.child.stderr.take().unwrap();
-        nonblocking(stdout.as_raw_fd())?;
-        nonblocking(stderr.as_raw_fd())?;
+        let stdout = child.child.stdout.take();
+        let stderr = child.child.stderr.take();
+        let output_fd = match pty {
+            Some(terminal) => terminal.master_fd(),
+            None => {
+                let fd = stdout.as_ref().expect("piped stdout").as_raw_fd();
+                nonblocking(fd)?;
+                fd
+            }
+        };
+        if let Some(stderr) = &stderr {
+            nonblocking(stderr.as_raw_fd())?;
+        }
         let start = Instant::now();
         let mut handshake = Vec::new();
         let mut out = CapturedStream::default();
@@ -147,14 +178,19 @@ impl Launcher {
                     exceeded: &mut bool|
          -> io::Result<usize> {
             let mut consumed = drain(
-                stdout.as_raw_fd(),
+                output_fd,
                 limit
                     .saturating_sub(out.len() + err.len())
                     .min(stdout_max.saturating_sub(out.len())),
                 exceeded,
-                |bytes| out.append(Some(control), OutputStream::Stdout, bytes),
+                |bytes| {
+                    out.append(Some(control), OutputStream::Stdout, bytes);
+                    if let Some(terminal) = pty {
+                        terminal.mirror(bytes);
+                    }
+                },
             )?;
-            if !*exceeded {
+            if let Some(stderr) = stderr.as_ref().filter(|_| !*exceeded) {
                 consumed += drain(
                     stderr.as_raw_fd(),
                     limit
@@ -171,8 +207,8 @@ impl Launcher {
         let mut confirmed_setup_failure = false;
         let exit = super::probe::exit_notification(pid)?;
         let mut readiness = Readiness::new([
-            stdout.as_raw_fd(),
-            stderr.as_raw_fd(),
+            output_fd,
+            stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             ready.as_raw_fd(),
             exit.as_raw_fd(),
         ]);
@@ -193,6 +229,9 @@ impl Launcher {
                 if eof && handshake == b"R" {
                     control.mark_started(pid);
                     started_at = Some(Instant::now());
+                    if let Some(terminal) = pty {
+                        terminal.attach(control);
+                    }
                 } else if eof {
                     confirmed_setup_failure = handshake.len() == 6 && handshake.starts_with(b"RE");
                     break TerminationReason::SetupFailed {
@@ -205,21 +244,42 @@ impl Launcher {
                     };
                 }
             }
-            pump(&mut out, &mut err, &mut exceeded)?;
-            if exceeded {
-                break TerminationReason::OutputLimit;
+            // The PTY also carries helper diagnostics. Read the exec result
+            // first so a tiny budget cannot mask an interpreter error.
+            if !interactive || started_at.is_some() {
+                pump(&mut out, &mut err, &mut exceeded)?;
+                if exceeded {
+                    break TerminationReason::OutputLimit;
+                }
             }
             if let Some(stop) = control.stop_reason() {
                 break stop_reason(stop);
             }
-            for signal in control.take_signals() {
-                let signal = match signal {
-                    TaskSignal::Interrupt => libc::SIGINT,
-                    TaskSignal::Terminate => libc::SIGTERM,
-                    TaskSignal::WindowChanged => continue,
-                };
-                unsafe {
-                    libc::kill(-(pid as i32), signal);
+            if started_at.is_some() || !interactive {
+                for signal in control.take_signals() {
+                    let signal = match signal {
+                        TaskSignal::Interrupt => libc::SIGINT,
+                        TaskSignal::Terminate => libc::SIGTERM,
+                        TaskSignal::WindowChanged => continue, // TIOCSWINSZ notifies the PTY.
+                        TaskSignal::Hangup if interactive => {
+                            // Notify the still-owned session leader once. A shell
+                            // can relay HUP to its own jobs within the CLI grace.
+                            if !exited(pid)? {
+                                unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+                            }
+                            continue;
+                        }
+                        TaskSignal::Hangup => continue,
+                    };
+                    if let Some(terminal) = pty {
+                        if let Err(error) = terminal.signal_foreground(signal) {
+                            if !exited(pid)? {
+                                return Err(error.into());
+                            }
+                        }
+                    } else {
+                        unsafe { libc::kill(-(pid as i32), signal) };
+                    }
                 }
             }
             if started_at
@@ -243,10 +303,7 @@ impl Launcher {
                 Some(Duration::from_secs(3).saturating_sub(start.elapsed()))
             })?;
         };
-        // Signal while the unreaped leader still pins this process-group number.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+        let job_cleanup = child.stop(!matches!(reason, TerminationReason::Exited { .. }))?;
         let status = child.child.wait()?;
         child.reaped = true;
         // The group-number probe below runs after the leader is reaped and the
@@ -265,7 +322,11 @@ impl Launcher {
                     let error = io::Error::last_os_error();
                     match error.raw_os_error() {
                         Some(libc::ESRCH) => break,
-                        Some(libc::EINTR) => continue,
+                        Some(libc::EINTR) if Instant::now() < deadline => continue,
+                        // Darwin can briefly return EPERM while a PTY group
+                        // is disappearing. Retry only the signal-zero probe
+                        // under the same deadline. Only ESRCH confirms cleanup.
+                        Some(libc::EPERM) if interactive && Instant::now() < deadline => {}
                         _ => {
                             return Err(io::Error::other(format!(
                                 "process group cleanup unconfirmed; scratch retained: {error}"
@@ -316,7 +377,7 @@ impl Launcher {
             // is safe to discard.
             plan.active = false;
         }
-        Ok(TaskOutcome {
+        let mut outcome = TaskOutcome {
             pid: started_at.map(|_| pid),
             reason,
             exit_code,
@@ -340,7 +401,25 @@ impl Launcher {
                 "scratch_retained": plan.active,
                 "payload_exit_code": exit_code,
             }),
-        })
+        };
+        if let Some(status) = job_cleanup {
+            outcome.details["pty_job_cleanup"] = json!(status);
+        }
+        Ok(outcome)
+    }
+}
+
+fn unstarted(reason: TerminationReason, queue_duration: Duration) -> TaskOutcome {
+    TaskOutcome {
+        pid: None,
+        exit_code: exit_code(&reason),
+        reason,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        elapsed: Duration::ZERO,
+        queue_duration,
+        cleanup_completed: true,
+        details: json!({"enforcement_installed": false}),
     }
 }
 
@@ -369,35 +448,57 @@ fn stop_reason(stop: TaskStop) -> TerminationReason {
     }
 }
 
-pub(super) struct ChildGuard {
+pub(super) struct ChildGuard<'a> {
     pub(super) child: Child,
     pub(super) reaped: bool,
+    pub(super) pty: Option<&'a Pty>,
+    pub(super) cleanup_jobs: bool,
 }
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if !self.reaped {
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+impl ChildGuard<'_> {
+    fn stop(&self, forced: bool) -> io::Result<Option<&'static str>> {
+        // WNOWAIT keeps the session leader's ID pinned until our sole wait.
+        let pid = self.child.id();
+        if forced {
+            if let Some(pty) = self.pty {
+                let _ = pty.signal_foreground(libc::SIGKILL);
             }
+        }
+        if self.pty.is_some() {
+            exited(pid)?;
+        }
+        // Only the unreaped leader pins this fixed group. Other groups in
+        // the session may survive, so descendant cleanup stays unconfirmed.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        Ok(self.cleanup_jobs.then(|| super::session::stop_jobs(pid)))
+    }
+}
+impl Drop for ChildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.reaped && self.stop(true).is_ok() {
             let _ = self.child.wait();
         }
     }
 }
 
-fn exited(pid: u32) -> io::Result<bool> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    if unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
+pub(super) fn exited(pid: u32) -> io::Result<bool> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+        {
+            return Ok(info.si_pid != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    Ok(info.si_pid != 0)
 }
 /// Fresh helper: close inherited FDs, apply Seatbelt, then confirm target exec.
 pub fn exec_helper(argv: &[std::ffi::OsString]) -> ! {

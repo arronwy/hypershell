@@ -35,6 +35,8 @@ pub(super) fn exit_notification(pid: u32) -> io::Result<OwnedFd> {
 
 fn run_probe(command: &mut Command, timeout: Duration) -> io::Result<(ExitStatus, Vec<u8>)> {
     let mut child = ChildGuard {
+        pty: None,
+        cleanup_jobs: false,
         child: command
             .process_group(0)
             .stdin(Stdio::null())
@@ -181,6 +183,8 @@ mod tests {
     #[test]
     fn exit_notification_wakes_without_reaping_the_leader() {
         let mut child = ChildGuard {
+            pty: None,
+            cleanup_jobs: false,
             child: Command::new("/bin/sleep").arg("30").spawn().unwrap(),
             reaped: false,
         };

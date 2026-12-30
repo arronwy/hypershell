@@ -7,6 +7,8 @@ mod launcher;
 mod probe;
 mod scratch;
 mod seatbelt;
+mod session;
+mod terminal;
 
 pub use launcher::exec_helper;
 pub use probe::probe_helper;
