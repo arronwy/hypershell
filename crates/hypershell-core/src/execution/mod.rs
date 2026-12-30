@@ -46,7 +46,7 @@ pub struct JobResourceLimits {
     pub max_cpu_percent: Option<u64>,
     pub max_processes: Option<u64>,
 }
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ResolvedResourceLimits {
     pub max_memory_bytes: u64,
     pub max_cpu_percent: u64,

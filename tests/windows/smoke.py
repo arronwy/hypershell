@@ -746,6 +746,21 @@ def verify_limit_reports(runtime, workspace, selector, shell):
         if len(hashes) != 2:
             raise RuntimeError("policy hash omitted resource limits")
 
+        # Exercise both changed and repeated budgets on one serve connection.
+        if selector == "windows-tool-execution":
+            cmd = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
+            for limit in (4, 1, 1, 4, 4):
+                started = client.request(
+                    "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
+                    argv=[cmd, "/d", "/c", r"%SystemRoot%\System32\cmd.exe /d /c echo nested"],
+                    cwd=str(workspace), max_processes=limit,
+                )
+                result = wait_job(client, started["job_id"])
+                expected = limit > 1
+                if ((result.exit_code == 0) != expected or
+                        (result.stdout.strip() == b"nested") != expected or not result.cleanup_completed):
+                    raise RuntimeError(f"unexpected child process result with max_processes={limit}")
+
 
 def verify_resource_limits(cli, workspace, shell):
     from concurrent.futures import ThreadPoolExecutor
