@@ -1,6 +1,6 @@
-mod standby;
 mod gateway_protocol;
 mod network_plan;
+mod standby;
 
 #[cfg(windows)]
 mod backend;
