@@ -1132,6 +1132,15 @@ exit $LASTEXITCODE
             worker = (Executor.from_file(selector, workspace=workspace) if Path(selector).is_file()
                       else Executor(profile=selector, workspace=workspace))
             with worker as executor:
+                if mxc_profile:
+                    # Verify the workload has a console with both a cold and a warm helper.
+                    for _ in range(2):
+                        console = executor.run(code=(
+                            "import ctypes; k = ctypes.windll.kernel32; "
+                            "print(bool(k.GetConsoleCP() and k.GetConsoleOutputCP()))"
+                        ))
+                        if console.exit_code or console.stdout.strip() != b"True":
+                            raise RuntimeError(f"MXC workload lost its console: {console.stderr!r}")
                 for run, expected in [
                     (executor.run(code="print('executor code')"), b"executor code"),
                     (executor.run(path=script), b"executor path"),
