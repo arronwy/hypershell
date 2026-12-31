@@ -91,11 +91,11 @@ impl<T: Serialize> Envelope<T> {
     }
 }
 
-/// A module can supply only the event name, kind and a nested data object.
+/// Module-supplied fields use the same names as the JSONL record.
 pub struct ModuleEvent<'a> {
-    pub kind: EventType,
-    pub event: &'a str,
-    pub data: &'a serde_json::Value,
+    pub record_type: EventType,
+    pub event_type: &'a str,
+    pub payload: &'a serde_json::Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,24 +132,28 @@ impl AuditWriter {
             event_type: &'a str,
             payload: &'a serde_json::Value,
         }
-        let ModuleEvent { kind, event, data } = event;
+        let ModuleEvent {
+            record_type,
+            event_type,
+            payload,
+        } = event;
         if self.module == Module::Sandbox
-            || event.is_empty()
-            || event.len() > 128
-            || !event
+            || event_type.is_empty()
+            || event_type.len() > 128
+            || !event_type
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || !data.is_object()
+            || !payload.is_object()
         {
             return Err(SubmitError::Invalid);
         }
         let mut record = Envelope::new(
             self.module,
-            kind,
+            record_type,
             timestamp_ms(),
             Body {
-                event_type: event,
-                payload: data,
+                event_type,
+                payload,
             },
         );
         let mut line = Vec::new();
@@ -658,15 +662,20 @@ mod tests {
     fn module_payload_is_an_object_and_must_fit_the_record_budget() {
         let writer = AuditWriter::new(Module::Credential, true, |line| {
             let row = &lines(&line)[0];
+            assert_eq!(row["component"], "credential");
             assert_eq!(row["record_type"], "alert");
+            assert_eq!(row["event_type"], "CredentialAccess");
             assert_eq!(row["payload"], serde_json::json!({}));
+            for key in ["kind", "event", "data"] {
+                assert!(row.get(key).is_none());
+            }
             Ok(())
         });
-        let submit = |data: &serde_json::Value| {
+        let submit = |payload: &serde_json::Value| {
             writer.try_record(ModuleEvent {
-                kind: EventType::Alert,
-                event: "CredentialAccess",
-                data,
+                record_type: EventType::Alert,
+                event_type: "CredentialAccess",
+                payload,
             })
         };
         assert_eq!(submit(&serde_json::json!({})), Ok(()));
