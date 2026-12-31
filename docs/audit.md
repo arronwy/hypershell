@@ -216,9 +216,9 @@ use hypershell_core::audit::{AuditWriter, EventType, ModuleEvent, SubmitError};
 
 fn gateway(writer: &AuditWriter) -> Result<(), SubmitError> {
     writer.try_record(ModuleEvent {
-        kind: EventType::Audit,
-        event: "ConnectionDenied",
-        data: &serde_json::json!({"rule": "example", "port": 443}),
+        record_type: EventType::Audit,
+        event_type: "ConnectionDenied",
+        payload: &serde_json::json!({"rule": "example", "port": 443}),
     })
 }
 ```
@@ -228,14 +228,16 @@ use hypershell_core::audit::{AuditWriter, EventType, ModuleEvent, SubmitError};
 
 fn credential(writer: &AuditWriter) -> Result<(), SubmitError> {
     writer.try_record(ModuleEvent {
-        kind: EventType::Audit,
-        event: "CredentialAccess",
-        data: &serde_json::json!({"operation": "read", "result": "denied"}),
+        record_type: EventType::Audit,
+        event_type: "CredentialAccess",
+        payload: &serde_json::json!({"operation": "read", "result": "denied"}),
     })
 }
 ```
 
-接口仍传 `kind`、`event` 和 JSON 对象 `data`，依次写成 `record_type`、`event_type` 和 `payload`。直接传业务对象，勿再包一层 `payload`。对象内部的同名键不影响顶层字段。模块无需打开文件或传入沙箱字段，不应传入凭据值。公共组件负责补齐公共字段、脱敏和写入。
+`ModuleEvent` 的三个必填字段与日志同名。已有 Rust 调用方需将 `kind`、`event`、`data` 分别改为 `record_type`、`event_type`、`payload`，并重新编译。字段类型、取值及 JSONL 输出格式不变，现有日志采集端无需调整。
+
+`payload` 直接传业务 JSON 对象，勿再包一层 `payload`。对象内部的同名键不影响顶层字段。模块无需打开文件或传入沙箱字段，不应传入凭据值。公共组件负责补齐公共字段、脱敏和写入。
 
 上例网关调用对应的一行示例：
 

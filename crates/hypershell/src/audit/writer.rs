@@ -470,11 +470,16 @@ mod tests {
         )
         .unwrap();
         let writer = audit.writer_for(Module::Gateway);
-        let payload = json!({"sequence": 99, "component":"sandbox", "type":"request", "pid":-1, "event":"inner", "payload":[{"data":null}], "name":"中文\n\"引号\""});
-        let record = |event| ModuleEvent {
-            kind: EventType::Audit,
-            event,
-            data: &payload,
+        let payload = json!({
+            "sequence": 99, "component": "sandbox", "pid": -1,
+            "record_type": "alert", "event_type": "inner",
+            "type": "request", "event": "inner", "payload": [{"data": null}],
+            "name": "中文\n\"引号\""
+        });
+        let record = |event_type| ModuleEvent {
+            record_type: EventType::Audit,
+            event_type,
+            payload: &payload,
         };
         assert_eq!(writer.try_record(record("")), Err(SubmitError::Invalid));
         assert_eq!(
@@ -488,7 +493,7 @@ mod tests {
                     for i in 0..100 {
                         writer
                             .try_record(ModuleEvent {
-                                event: &format!("Message{i}"),
+                                event_type: &format!("Message{i}"),
                                 ..record("Message")
                             })
                             .unwrap();
