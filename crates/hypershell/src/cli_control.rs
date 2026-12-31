@@ -12,6 +12,8 @@ pub fn forward_signal(handle: &JobHandle, signal: i32) -> io::Result<()> {
         libc::SIGINT => TaskSignal::Interrupt,
         libc::SIGTERM => TaskSignal::Terminate,
         libc::SIGWINCH => TaskSignal::WindowChanged,
+        #[cfg(target_os = "macos")]
+        libc::SIGHUP => TaskSignal::Hangup,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

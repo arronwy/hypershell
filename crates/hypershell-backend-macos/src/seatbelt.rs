@@ -1,21 +1,18 @@
-use crate::{controls, launcher::Launcher, BACKEND, CLEANUP_SCOPE};
+use crate::{controls, launcher::Launcher, terminal::Pty, BACKEND, CLEANUP_SCOPE};
 use hypershell_core::policy::v1::{
     seatbelt::{Scope, SeatbeltPolicy},
     PolicyDocumentV1,
 };
 use hypershell_core::{
     backend::{PreparationReport, PreparedTask, TaskControl, TaskOutcome},
-    execution::{ExecutionError, JobSpec},
+    execution::{ExecutionError, JobSpec, DEFAULT_MAX_OUTPUT_BYTES},
 };
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_int, CStr, OsStr, OsString},
     fs, io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, PermissionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -61,6 +58,8 @@ pub(super) struct LaunchSpec {
 pub(super) struct LaunchPlan {
     launcher: Arc<Launcher>,
     pub spec: LaunchSpec,
+    // Bind the private device only after entering the serial launcher.
+    pub(super) pty_deny: Option<Vec<PathBuf>>,
     pub executable: PathBuf,
     pub profile: String,
     pub scratch: PathBuf,
@@ -114,7 +113,7 @@ impl LaunchPlan {
         if document.execution.process_model != "fresh" || job.python.is_some() || job.pool.is_some()
         {
             return Err(ExecutionError::Unsupported(
-                "Seatbelt supports captured fresh-process jobs only".into(),
+                "Seatbelt supports fresh-process jobs only".into(),
             ));
         }
         if !document.syscalls.additional_deny.is_empty()
@@ -195,8 +194,31 @@ impl LaunchPlan {
         deny.sort();
         deny.dedup();
         let resources = &document.resources;
+        let interactive = job.interactive_stdio && native.and_then(|p| p.allow_pty) == Some(true);
+        if interactive {
+            check_pty_path(Path::new("/dev"), &deny)?;
+            if job.stdin.is_some() {
+                return Err(invalid("stdin cannot be combined with a PTY"));
+            }
+            if resources.stdout_max != resources.stderr_max {
+                return Err(invalid(
+                    "a PTY merges output and requires equal stdout_max and stderr_max",
+                ));
+            }
+            if descendants_possible
+                && native
+                    .and_then(|p| p.process.as_ref())
+                    .and_then(|p| p.signal_scope)
+                    == Some(Scope::Deny)
+            {
+                return Err(invalid(
+                    "a multi-process PTY requires same_sandbox signal_scope",
+                ));
+            }
+        }
         let mut plan = Self {
             launcher,
+            pty_deny: None,
             spec: LaunchSpec {
                 argv: job.argv.clone(),
                 cwd: PathBuf::new(),
@@ -234,8 +256,7 @@ impl LaunchPlan {
             },
             effective_policy: Value::Null,
         };
-        fs::DirBuilder::new().mode(0o700).create(&plan.scratch)?;
-        plan.lease = Some(crate::scratch::Scratch::pin(&plan.scratch)?);
+        plan.lease = Some(crate::scratch::Scratch::create(&plan.scratch)?);
         let is_allowed = |candidate: &Path| {
             !deny.iter().any(|path| candidate.starts_with(path))
                 && readonly
@@ -362,13 +383,42 @@ impl LaunchPlan {
             "inherit_environment": identity.inherit_environment,
             "environment": policy_env,
         });
+        let mut rules = plan.profile.replace(
+            plan.scratch
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 scratch path"))?,
+            "${SANDBOX_TMP}",
+        );
+        if interactive {
+            // The policy hash must not depend on a transient device name.
+            rules += &pty_rule(Path::new("${JOB_PTY}"), &[])?;
+            plan.pty_deny = Some(deny);
+            let total = job
+                .max_output_bytes
+                .or(snapshot.limits().max_output_bytes())
+                .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+            let merged = json!(total.min(resources.stdout_max));
+            plan.report.details["pty"] = json!(true);
+            plan.report.details["resource_budget"]["pty_max"] = merged.clone();
+            plan.effective_policy["pty_max"] = merged;
+        }
         plan.effective_policy["seatbelt"] = json!({
-            "rules": plan.profile.replace(plan.scratch.to_str().ok_or_else(|| invalid("non-UTF8 scratch path"))?, "${SANDBOX_TMP}"),
+            "rules": rules,
             "wall_time_ms": resources.wall_time_ms(),
             "stdout_max": resources.stdout_max,
             "stderr_max": resources.stderr_max,
         });
         Ok(plan)
+    }
+
+    pub(super) fn open_terminal(&mut self) -> Result<Option<Pty>, ExecutionError> {
+        let Some(deny) = &self.pty_deny else {
+            return Ok(None);
+        };
+        super::session::check_reaping()?;
+        let pty = Pty::new()?;
+        self.profile += &pty_rule(pty.slave_path(), deny)?;
+        Ok(Some(pty))
     }
 
     fn cleanup(&mut self) -> Result<(), ExecutionError> {
@@ -582,6 +632,26 @@ fn validate_operations(
         }
     }
     Ok(())
+}
+
+fn check_pty_path(slave: &Path, deny: &[PathBuf]) -> Result<(), ExecutionError> {
+    if deny.iter().any(|path| slave.starts_with(path)) {
+        return Err(invalid("filesystem.deny covers the private PTY"));
+    }
+    Ok(())
+}
+
+fn pty_rule(slave: &Path, deny: &[PathBuf]) -> Result<String, ExecutionError> {
+    check_pty_path(slave, deny)?;
+    // Darwin ttyname(3) scans /dev and matches the slave by device number.
+    // The child inherits stdio. Only the parent controls the window size.
+    let slave = quoted_path(slave, "non-UTF8 PTY path")?;
+    Ok(format!(
+        "(allow file-read-data (literal \"/dev\"))\n\
+         (allow file-read-metadata (literal {slave}))\n\
+         (allow file-ioctl (require-all (literal {slave}) \
+         (ioctl-command TIOCGETA TIOCSETA TIOCSETAW TIOCSETAF TIOCGETD TIOCGPGRP TIOCSPGRP TIOCGWINSZ)))\n"
+    ))
 }
 
 fn generate_profile(
@@ -835,6 +905,23 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn pty_control_is_limited_to_the_leased_device_and_respects_deny() {
+        let slave = Path::new("/dev/ttys123");
+        for path in [Path::new("/dev"), slave] {
+            assert!(pty_rule(slave, &[path.to_owned()]).is_err());
+        }
+        let rule = pty_rule(slave, &[]).unwrap();
+        assert!(rule.contains(r#"(allow file-read-data (literal "/dev"))"#));
+        assert!(rule.contains(r#"(allow file-read-metadata (literal "/dev/ttys123"))"#));
+        assert!(!rule.contains("subpath"));
+        assert!(!rule.contains("file-read*"));
+        assert!(rule.contains(r#"(require-all (literal "/dev/ttys123") (ioctl-command "#));
+        assert!(!rule.contains("file-write"));
+        assert!(!rule.contains("TIOCSWINSZ"));
+        compile_profile(&(generated(&[], true) + &rule));
+    }
+
     #[test]
     fn named_posix_ipc_grants_compile() {
         let source = concat!(

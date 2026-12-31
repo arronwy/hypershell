@@ -1,5 +1,28 @@
 # Guard PTY / 信号
 
+## macOS
+
+在可信的 [macOS Profile](../profiles/macos/tool-execution.toml) 副本中添加以下配置。如果已有该表，只添加字段。
+
+```toml
+[backend.macos.seatbelt]
+allow_pty = true
+```
+
+在终端运行 `hypershell run --profile ./interactive.toml -- /bin/bash --noprofile --norc -i`。CLI 转发按键和窗口大小。需要终端类型的程序可在 Profile 的 `identity.inherit_environment` 中显式加入 `TERM`。
+
+- 默认关闭。仅当标准输入、输出和错误都连接同一终端时启用。重定向任一路或连接不同终端时仍走管道。交互会话不接受 `--stdin`。SDK 不转发终端。
+- 为支持 `tty` 和 `ttyname()`，交互任务可以列出 `/dev` 下的设备名，包括其他终端的名称。PTY 仅为本次分配的从设备增加元数据查询权限，不额外授予按路径打开设备进行读写的权限。
+- 同一输入终端同时只允许一个 HyperShell 交互会话。CLI 退出时恢复终端设置。任务退出后，若剩余输出连续阻塞 1 秒或回放总计超过 2 秒，CLI 停止回放并返回 125。此时终端显示可能不完整，审计保留任务本身的退出结果。
+- PTY 合并两路输出，要求 `stdout_max` 和 `stderr_max` 相等。回显和换行转换后的字节也计入额度，合计上限取单路额度与任务总额度的较小值。
+- 多进程 PTY 需要允许同一沙箱内发送信号。断连时启动器尝试通过 `SIGHUP` 通知会话首进程。超时、超额或取消时立即尝试终止前台组并清理根进程组。
+- 嵌入 macOS 后端的宿主应保留默认的 `SIGCHLD` 处理方式，并将子进程回收交给启动器。交互模式会拒绝自定义处理器和自动回收设置。
+- 允许派生进程时，启动器在回收会话首进程前读取当前用户的进程号列表，筛选该私有会话的成员。对独立作业，启动器取得系统提供的进程身份令牌，再次核对会话归属后尝试终止。身份无法确认时跳过。
+- 上述额外清理依赖 Darwin 的可选接口。多进程 PTY 的退出审计中，`audit_detail.pty_job_cleanup` 为 `attempted` 表示已尝试，`unavailable` 表示系统接口不可用，`incomplete` 表示进程列表可能不全或有操作未完成。缺少接口时仍执行原有的进程组清理，不凭扫描到的进程号发送信号。
+- **后台作业仍可能继续运行。** 已脱离会话、快照后新建或无法核验身份的进程可能未被清理。退出前请在 Shell 内结束或等待后台作业。审计中的 `cleanup.completed` 仅表示根进程组的清理结果。允许派生进程时保留 scratch，`descendant_cleanup` 为 `unconfirmed`。
+
+## Linux
+
 ```bash
 # 在真实终端、已获得 systemd cgroup 委托的会话中运行。
 hypershell run --profile agent-base --workspace /path/to/project -- /bin/bash --noprofile --norc -i

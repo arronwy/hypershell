@@ -262,6 +262,9 @@ pub enum TaskSignal {
     Interrupt,
     Terminate,
     WindowChanged,
+    /// The outer terminal disconnected. Let the controlling shell notify its jobs.
+    #[cfg(target_os = "macos")]
+    Hangup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +438,8 @@ impl TaskControl {
             TaskSignal::Interrupt => 1,
             TaskSignal::Terminate => 2,
             TaskSignal::WindowChanged => 4,
+            #[cfg(target_os = "macos")]
+            TaskSignal::Hangup => 8,
         };
         self.signals.fetch_or(bit, Ordering::Release);
     }
@@ -445,6 +450,8 @@ impl TaskControl {
             (1, TaskSignal::Interrupt),
             (2, TaskSignal::Terminate),
             (4, TaskSignal::WindowChanged),
+            #[cfg(target_os = "macos")]
+            (8, TaskSignal::Hangup),
         ]
         .into_iter()
         .filter_map(move |(bit, signal)| (pending & bit != 0).then_some(signal))

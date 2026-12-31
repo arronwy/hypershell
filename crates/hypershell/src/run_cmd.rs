@@ -29,6 +29,7 @@ use crate::{
 };
 
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+const PTY_SLICE: Duration = Duration::from_millis(10);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
 static FORWARDING: AtomicBool = AtomicBool::new(false);
@@ -169,19 +170,34 @@ impl InterruptibleWriter {
         Ok(())
     }
 
-    fn wait_writable(&self) -> io::Result<()> {
+    fn wait_writable(&self, deadline: Option<Instant>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let deadline = if self._reopened.is_some() {
+            let stall = Instant::now() + SIGNAL_GRACE;
+            Some(deadline.map_or(stall, |end| end.min(stall)))
+        } else {
+            deadline
+        };
         loop {
             // A completed job may replay its signal-handler output into a
             // writable sink, but cancellation still breaks backpressure.
             check_cancelled()?;
             self.check_cancelled()?;
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let mut descriptor = libc::pollfd {
                 fd: self.fd,
                 events: libc::POLLOUT,
                 revents: 0,
             };
+            let slice = if deadline.is_some() {
+                PTY_SLICE
+            } else {
+                WAIT_SLICE
+            };
             // SAFETY: descriptor is one live pollfd with valid writable storage.
-            let ready = unsafe { libc::poll(&mut descriptor, 1, WAIT_SLICE.as_millis() as i32) };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, slice.as_millis() as i32) };
             if ready > 0 {
                 if descriptor.revents & libc::POLLNVAL != 0 {
                     return Err(io::Error::from_raw_os_error(libc::EBADF));
@@ -228,7 +244,7 @@ impl Write for InterruptibleWriter {
                 Ok(written) => return Ok(written),
                 Err(error) => match error.kind() {
                     io::ErrorKind::Interrupted => continue,
-                    io::ErrorKind::WouldBlock => self.wait_writable()?,
+                    io::ErrorKind::WouldBlock => self.wait_writable(None)?,
                     _ => return Err(error),
                 },
             }
@@ -489,8 +505,8 @@ fn run_inner(
     // An interactive terminal expects a TUI-capable payload console: the
     // backend gives the job a PTY as its controlling terminal and this
     // frontend forwards keyboard input and mirrors output while it runs.
-    // Pipes and files keep managed capture, and a declared output limit
-    // forces capture regardless — see the launcher.
+    // Pipes and files keep managed capture. The backend decides whether
+    // the policy and its output limits allow a terminal.
     let interactive = unsafe {
         libc::isatty(libc::STDIN_FILENO) == 1
             && libc::isatty(libc::STDOUT_FILENO) == 1
@@ -506,6 +522,13 @@ fn run_inner(
         )?;
         return Ok(exit_status(126));
     }
+    // A PTY merges streams. Never redirect one terminal's data to another.
+    #[cfg(target_os = "macos")]
+    let interactive = interactive && {
+        let device = fd_stat(libc::STDIN_FILENO)?.st_rdev;
+        fd_stat(libc::STDOUT_FILENO)?.st_rdev == device
+            && fd_stat(libc::STDERR_FILENO)?.st_rdev == device
+    };
     let stdin = if stdin {
         Some(read_bounded_stdin()?)
     } else {
@@ -600,7 +623,34 @@ fn run_job(
     }
     let policy_hash = prepared.policy_hash().to_owned();
     let resource_setup = prepared.enforcement_report().resource_setup_after_exec();
+    // Only a prepared, explicitly enabled Seatbelt PTY may take over the
+    // caller's tty. Check the outer descriptors before starting the payload.
+    #[cfg(target_os = "macos")]
+    let mac_pty = prepared.enforcement_report().details["pty"] == true;
+    #[cfg(target_os = "linux")]
+    let mac_pty = false;
+    #[cfg(target_os = "macos")]
+    let mut terminal_io = if mac_pty {
+        match TerminalIo::start(output, error_output) {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                prepared.discard().map_err(io::Error::other)?;
+                return Err(error);
+            }
+        }
+    } else {
+        TerminalIo::default()
+    };
     let mut forwarding = ForwardingGuard::new();
+    #[cfg(target_os = "macos")]
+    if mac_pty {
+        // A signal during terminal acquisition still belongs to the caller.
+        if let Some(status) = interrupt_status() {
+            drop(terminal_io);
+            prepared.discard().map_err(io::Error::other)?;
+            return Ok(status);
+        }
+    }
     let timeout = prepared.effective_timeout();
     let handle = match runtime.execute(prepared) {
         Ok(handle) => handle,
@@ -609,7 +659,9 @@ fn run_job(
     let mut deadline = None;
     let mut cancellation_requested = false;
     let mut terminal_error = None;
+    let mut hangup_sent = false;
     let mut started = false;
+    #[cfg(target_os = "linux")]
     let mut terminal_io = if interactive {
         TerminalIo::start()
     } else {
@@ -637,6 +689,14 @@ fn run_job(
             if let Err(error) = terminal_io.pump(&handle, output) {
                 // A closed outer TTY can fail the mirror while the shell is
                 // still reacting to HUP. Finish cleanup and the exit audit.
+                if mac_pty
+                    && (matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    ) || matches!(error.raw_os_error(), Some(libc::EIO | libc::ENXIO)))
+                {
+                    PENDING_SIGNALS.fetch_or(HANGUP, Ordering::SeqCst);
+                }
                 terminal_error = Some(error);
                 deadline.get_or_insert_with(|| Instant::now() + SIGNAL_GRACE);
             }
@@ -651,9 +711,12 @@ fn run_job(
             if pending & bit == 0 {
                 continue;
             }
+            if mac_pty && signal == libc::SIGHUP && std::mem::replace(&mut hangup_sent, true) {
+                continue;
+            }
             forward_signal(
                 &handle,
-                if signal == libc::SIGHUP {
+                if signal == libc::SIGHUP && !mac_pty {
                     libc::SIGTERM
                 } else {
                     signal
@@ -670,7 +733,9 @@ fn run_job(
                 .map_err(io::Error::other)?;
             cancellation_requested = true;
         }
-        match runtime.wait(&handle, WAIT_SLICE) {
+        // Keyboard input and output do not wake the runtime completion wait.
+        let slice = if mac_pty { PTY_SLICE } else { WAIT_SLICE };
+        match runtime.wait(&handle, slice) {
             Ok(result) => {
                 if !started {
                     if let Some(pid) = handle.pid() {
@@ -705,10 +770,25 @@ fn run_job(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    let stdout_result =
+        if mac_pty && matches!(result.reason, TerminationReason::RuntimeError { .. }) {
+            // A cleanup failure can replace the captured result with empty
+            // buffers. Restore the caller's tty and preserve the actual error.
+            drop(terminal_io);
+            Ok(())
+        } else if mac_pty {
+            terminal_io.finish(output, &result.stdout)
+        } else {
+            output
+                .write_all(&result.stdout)
+                .and_then(|()| output.flush())
+        };
     // Terminal jobs stream their console live through the mirror; the
     // captured copy would duplicate every byte. A job that never attached a
     // terminal (PTY allocation refused, output limit declared) keeps the
     // captured end-of-job delivery.
+    #[cfg(target_os = "linux")]
     let stdout_result = if interactive && terminal_io.is_live() {
         terminal_io.finish();
         Ok(())
@@ -832,17 +912,54 @@ struct TerminalIo {
     handle: Option<std::sync::Arc<dyn JobTerminal>>,
     tty: Option<TtyGuard>,
     source: Option<StdinSource>,
-    pending: Vec<u8>,
+    pending: std::collections::VecDeque<u8>,
     window: (u16, u16),
+    #[cfg(target_os = "macos")]
+    frame: std::collections::VecDeque<u8>,
+    #[cfg(target_os = "macos")]
+    emitted: usize,
 }
 
 impl TerminalIo {
+    #[cfg(target_os = "macos")]
+    fn start(out: &mut InterruptibleWriter, err: &mut InterruptibleWriter) -> io::Result<Self> {
+        let fd = reopen_tty(libc::STDIN_FILENO, libc::O_RDONLY)?;
+        // Lock the independent open description, never the shell's inherited
+        // one. Keep it in source until after tty has restored the saved state.
+        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::other("terminal is already in use")
+            } else {
+                error
+            });
+        }
+        let foreground = unsafe { libc::tcgetpgrp(fd.as_raw_fd()) };
+        if foreground > 0 && foreground != unsafe { libc::getpgrp() } {
+            return Err(io::Error::other(
+                "terminal belongs to another foreground group",
+            ));
+        }
+        for writer in [out, err] {
+            let reopened = reopen_tty(writer.fd, libc::O_WRONLY)?;
+            writer.fd = reopened.as_raw_fd();
+            writer._reopened = Some(reopened);
+        }
+        let tty = TtyGuard::claim(libc::STDIN_FILENO).ok_or_else(io::Error::last_os_error)?;
+        Ok(Self {
+            source: Some(StdinSource { fd }),
+            tty: Some(tty),
+            ..Self::default()
+        })
+    }
+    #[cfg(target_os = "linux")]
     fn start() -> Self {
         Self {
             source: StdinSource::open(),
             ..Self::default()
         }
     }
+    #[cfg(target_os = "linux")]
     fn is_live(&self) -> bool {
         self.handle.is_some()
     }
@@ -851,6 +968,7 @@ impl TerminalIo {
             self.handle = handle.terminal();
             if self.handle.is_some() {
                 // Only take over keys when input can reach a real job PTY.
+                #[cfg(target_os = "linux")]
                 if self.source.is_some() {
                     self.tty = TtyGuard::claim(libc::STDIN_FILENO);
                 }
@@ -870,15 +988,34 @@ impl TerminalIo {
                 // once the payload consumes. Aligned with the protocol's
                 // MAX_JOB_STDIN_BYTES job-side cap.
                 if self.pending.len() >= PENDING_INPUT_CAP {
+                    // A non-reading job can fill the queue before the
+                    // terminal disconnects. We still need to forward HUP.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mut fd = libc::pollfd {
+                            fd: source.fd.as_raw_fd(),
+                            events: 0,
+                            revents: 0,
+                        };
+                        if unsafe { libc::poll(&mut fd, 1, 0) } > 0
+                            && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                        {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                    }
                     break;
                 }
-                match source.read(&mut chunk) {
+                let available = chunk.len().min(PENDING_INPUT_CAP - self.pending.len());
+                match source.read(&mut chunk[..available]) {
+                    #[cfg(target_os = "macos")]
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    #[cfg(target_os = "linux")]
                     Ok(0) => {
                         self.source = None;
                         break;
                     }
                     Ok(count) => {
-                        self.pending.extend_from_slice(&chunk[..count]);
+                        self.pending.extend(&chunk[..count]);
                     }
                     Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock
@@ -886,6 +1023,9 @@ impl TerminalIo {
                     {
                         break;
                     }
+                    #[cfg(target_os = "macos")]
+                    Err(error) => return Err(error),
+                    #[cfg(target_os = "linux")]
                     Err(_) => {
                         // A closed or unusable caller stdin stops forwarding;
                         // the job keeps running on its terminal.
@@ -896,11 +1036,10 @@ impl TerminalIo {
             }
         }
         while !self.pending.is_empty() {
-            match terminal.write_input(&self.pending) {
+            match terminal.write_input(self.pending.as_slices().0) {
                 Ok(0) => break,
                 Ok(written) => {
-                    let rest = self.pending.split_off(written);
-                    self.pending = rest;
+                    self.pending.drain(..written);
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -908,17 +1047,84 @@ impl TerminalIo {
                 {
                     break;
                 }
+                #[cfg(target_os = "macos")]
+                Err(error)
+                    if error.kind() == io::ErrorKind::BrokenPipe
+                        || error.raw_os_error() == Some(libc::EIO) =>
+                {
+                    // Darwin returns EIO if the job closed the slave. A late
+                    // keystroke does not mean the caller disconnected.
+                    self.pending.clear();
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
-        let mirrored = terminal.take_output();
-        if !mirrored.is_empty() {
-            output.write_all(&mirrored)?;
-            output.flush()?;
+        #[cfg(target_os = "macos")]
+        {
+            // Never wait for a slow terminal while signals still need relaying.
+            if self.frame.is_empty() {
+                self.frame = terminal.take_output().into();
+            }
+            while !self.frame.is_empty() {
+                match output.try_write(self.frame.as_slices().0) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        self.frame.drain(..n);
+                        self.emitted += n;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mirrored = terminal.take_output();
+            if !mirrored.is_empty() {
+                output.write_all(&mirrored)?;
+                output.flush()?;
+            }
         }
         self.refresh_window();
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    fn finish(mut self, output: &mut InterruptibleWriter, stdout: &[u8]) -> io::Result<()> {
+        // The retained result is byte-identical to the mirror. The final
+        // wait can complete before the first pump, or between two frames.
+        let mut tail = stdout
+            .get(self.emitted..)
+            .ok_or_else(|| io::Error::other("invalid PTY output length"))?;
+        // One deadline for the whole replay, including intermittent short writes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tail.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match output.try_write(tail) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => tail = &tail[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    output.wait_writable(Some(deadline))?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(tty) = &mut self.tty {
+            tty.restore()?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
     fn finish(&mut self) {
         // The caller tty is restored by the guard's Drop.
         self.handle = None;
@@ -933,9 +1139,9 @@ impl TerminalIo {
                 && size.ws_col > 0
                 && size.ws_row > 0
                 && (size.ws_row, size.ws_col) != self.window
+                && terminal.resize(size.ws_row, size.ws_col).is_ok()
             {
                 self.window = (size.ws_row, size.ws_col);
-                let _ = terminal.resize(size.ws_row, size.ws_col);
             }
         }
     }
@@ -967,6 +1173,10 @@ impl TtyGuard {
                 cbreak.c_cc[libc::VINTR] = libc::_POSIX_VDISABLE;
                 cbreak.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
             }
+            #[cfg(target_os = "macos")]
+            {
+                cbreak.c_lflag &= !(libc::ISIG | libc::IEXTEN);
+            }
             cbreak.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR | libc::IXON);
             cbreak.c_oflag &= !libc::OPOST;
             cbreak.c_cc[libc::VMIN as usize] = 1;
@@ -977,13 +1187,29 @@ impl TtyGuard {
             Some(Self { fd, saved })
         }
     }
+
+    fn restore(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let when = libc::TCSANOW;
+        #[cfg(target_os = "linux")]
+        let when = libc::TCSADRAIN;
+        while self.fd >= 0 {
+            if unsafe { libc::tcsetattr(self.fd, when, &self.saved) } == 0 {
+                self.fd = -1;
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for TtyGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSADRAIN, &self.saved);
-        }
+        let _ = self.restore();
     }
 }
 
@@ -994,6 +1220,7 @@ struct StdinSource {
 }
 
 impl StdinSource {
+    #[cfg(target_os = "linux")]
     fn open() -> Option<Self> {
         let path = crate::platform::stdio_reopen_path(libc::STDIN_FILENO)?;
         let fd = unsafe {
@@ -1018,4 +1245,71 @@ impl StdinSource {
             Ok(count as usize)
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn tty_name(mut lookup: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    let mut error = lookup();
+    for _ in 0..2 {
+        if error != libc::ERANGE {
+            break;
+        }
+        std::thread::yield_now();
+        error = lookup();
+    }
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn tty_name_retries_only_transient_range_errors() {
+    let mut replies = [libc::ERANGE, 0].into_iter();
+    tty_name(|| replies.next().unwrap()).unwrap();
+    for (errno, attempts) in [(libc::ERANGE, 3), (libc::ENOTTY, 1)] {
+        let mut calls = 0;
+        let error = tty_name(|| {
+            calls += 1;
+            errno
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(errno));
+        assert_eq!(calls, attempts);
+    }
+}
+
+// Darwin /dev/fd duplicates the existing open file description. Reopen only
+// the same tty, without adding access rights or changing the shell's flags.
+#[cfg(target_os = "macos")]
+fn reopen_tty(fd: RawFd, access: libc::c_int) -> io::Result<OwnedFd> {
+    let original = fd_stat(fd)?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || ![libc::O_RDWR, access].contains(&(flags & libc::O_ACCMODE)) {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let mut path = [0; libc::PATH_MAX as usize];
+    // Darwin can briefly return ERANGE for a valid PATH_MAX buffer while
+    // other PTYs are opening. Never skip the device identity check below.
+    tty_name(|| unsafe { libc::ttyname_r(fd, path.as_mut_ptr(), path.len()) })?;
+    let raw = unsafe {
+        libc::open(
+            path.as_ptr(),
+            access | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reopened = unsafe { OwnedFd::from_raw_fd(raw) };
+    let actual = fd_stat(raw)?;
+    if (actual.st_dev, actual.st_ino, actual.st_rdev)
+        != (original.st_dev, original.st_ino, original.st_rdev)
+    {
+        return Err(io::Error::other(
+            "terminal identity changed while reopening",
+        ));
+    }
+    Ok(reopened)
 }

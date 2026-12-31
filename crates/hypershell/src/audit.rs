@@ -243,6 +243,11 @@ impl Audit {
                 resources.stderr_max,
                 result.max_output_bytes,
             );
+            #[cfg(target_os = "macos")]
+            let source = match source {
+                Some("stdout") if result.enforcement.details["pty"] == true => Some("pty"),
+                source => source,
+            };
             self.record(
                 context().with_audit_detail(Some(&json!({"source":source}))),
                 AuditEvent::ResourceLimit {
@@ -254,6 +259,15 @@ impl Audit {
         }
         let mut detail = json!({"preparation_ms":result.preparation_duration.as_millis(),"queue_ms":result.queue_duration.as_millis(),
             "workload_executed":result.workload_executed,"cleanup": result.cleanup});
+        #[cfg(target_os = "macos")]
+        if result.enforcement.details["pty"] == true {
+            detail["pty"] = json!(true);
+            for key in ["descendant_cleanup", "scratch_retained", "pty_job_cleanup"] {
+                if let Some(value) = result.execution.get(key) {
+                    detail[key] = value.clone();
+                }
+            }
+        }
         if let Some(stats) = &result.cgroup_stats {
             detail["cgroup_stats"] = stats.clone();
         }

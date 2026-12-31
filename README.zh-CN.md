@@ -16,7 +16,7 @@ Linux（required 模式）和 Windows 支持为每次工具调用设置[内存�
 | 平台 | 强制机制 |
 |---|---|
 | Linux AArch64 / x86_64 | user/mount namespace、可选 Landlock、seccomp、cgroup v2；静态 musl Runtime |
-| macOS 26 arm64 | 原生 Seatbelt Runtime |
+| macOS 26 arm64 | 原生 Seatbelt Runtime，CLI 支持[按需启用 PTY](docs/pty.md#macos)。PTY 任务可列出 `/dev` 下的设备名。 |
 | Windows 11 x64 | MXC 进程容器，支持离线、宿主网络与受管代理；Job Object 监管 |
 
 Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。各平台如何映射共享策略——资源模式、命令规则、Windows 的 MXC 映射——见[平台执行细节](#平台执行细节)。

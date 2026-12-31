@@ -111,8 +111,8 @@ pub struct JobSpec {
     /// Run the job on an interactive terminal: the backend allocates a
     /// PTY, the payload owns it as its controlling terminal, and the
     /// caller forwards input and mirrors output while the job runs.
-    /// Only honored when no output limit is declared and stdio is not a
-    /// socket capability (the backend keeps managed capture there).
+    /// Backend policy determines eligibility. macOS requires explicit PTY
+    /// permission and accounts for merged output under one byte budget.
     pub interactive_stdio: bool,
 }
 
